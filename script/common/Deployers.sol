@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import {DACFactory} from "dac-cloud/kernel/DACFactory.sol";
+import {CoreModuleFactory} from "dac-cloud/modules/core/CoreModuleFactory.sol";
+import {DACDealFactory} from "dac-cloud/modules/core/deals/factories/DACDealFactory.sol";
+import {AgentDealFactory} from "dac-cloud/modules/core/deals/factories/AgentDealFactory.sol";
+import {TreasuryDealFactory} from "dac-cloud/modules/core/deals/factories/TreasuryDealFactory.sol";
+import {MilestoneEvaluatorFactory} from "dac-cloud/modules/core/evaluators/factories/MilestoneEvaluatorFactory.sol";
+import {RevenueEvaluatorFactory} from "dac-cloud/modules/core/evaluators/factories/RevenueEvaluatorFactory.sol";
+import {
+    CoreManagementProposalFactory
+} from "dac-cloud/modules/core/governance/factories/CoreDealManagementProposalFactory.sol";
+import {DACCellFactory} from "dac-cloud/kernel/factories/DACCellFactory.sol";
+import {DACManagementProposalFactory} from "dac-cloud/kernel/governance/factories/DACManagementProposalFactory.sol";
+import {DealManagerFactory} from "dac-cloud/kernel/factories/DealManagerFactory.sol";
+import {DealCellFactory} from "dac-cloud/kernel/factories/DealCellFactory.sol";
+import {ModuleRegistryFactory} from "dac-cloud/kernel/factories/ModuleRegistryFactory.sol";
+import {NativeAssetControllerFactory} from "dac-cloud/kernel/factories/AssetControllerFactory.sol";
+import {ExistingTokenAssetControllerFactory} from "dac-cloud/kernel/factories/ExistingTokenAssetControllerFactory.sol";
+import {NativeGovernanceSchemaFactory} from "dac-cloud/kernel/governance/factories/NativeGovernanceSchemaFactory.sol";
+import {HybridGovernanceSchemaFactory} from "dac-cloud/kernel/governance/factories/HybridGovernanceSchemaFactory.sol";
+import {GovernanceOracleFactory} from "dac-cloud/kernel/governance/factories/GovernanceOracleFactory.sol";
+import {
+    HybridDACManagementProposalFactory
+} from "dac-cloud/kernel/governance/factories/HybridDACManagementProposalFactory.sol";
+import {WrappedMainTokenFactory} from "dac-cloud/kernel/tokens/factories/WrappedMainTokenFactory.sol";
+import {
+    MainTokenFactory,
+    AgentTokenFactory,
+    StakedAgentFactory
+} from "dac-cloud/kernel/tokens/factories/TokenFactories.sol";
+import {BankrAddresses} from "../../src/BnkrIndexTypes.sol";
+import {BnkrIndexModuleFactory} from "../../src/BnkrIndexModuleFactory.sol";
+import {BnkrIndexProposalFactory} from "../../src/governance/BnkrIndexProposalFactory.sol";
+import {BnkrIndexDeal} from "../../src/deals/BnkrIndexDeal.sol";
+import {BnkrIndexManagerDeal} from "../../src/deals/BnkrIndexManagerDeal.sol";
+import {IndexHolderRewardsFactory} from "../../src/rewards/IndexHolderRewards.sol";
+
+/// @notice Bankr's index contracts and the Uniswap contracts they trade through, on Base mainnet.
+library BaseMainnet {
+    address internal constant PERMIT2 = 0x000000000022D473030F116dDEE9F6B43aC78BA3;
+    address internal constant USDC = 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913;
+    address internal constant WETH = 0x4200000000000000000000000000000000000006;
+
+    function bankr(address rewardsFactory) internal pure returns (BankrAddresses memory) {
+        return BankrAddresses({
+            factory: 0x49a3A6D33110425099A9f070d22f576f592b46eB,
+            rebalancer: 0x6Eb0384bFA45dC637ec27f96Ba8898620a3Dcb66,
+            feeSplitter: 0x9a926c8435074B18D14EC8c11C3912681a112d99,
+            hook: 0x2Fd0ba044Faa96A9d1B0f010C0Dac3F696aA2888,
+            lens: 0x0E19BDeB4EF2443413926b9Daa72E484f63BB72b,
+            router: 0x6fF5693b99212Da76ad316178A184AB56D299b43,
+            permit2: PERMIT2,
+            usdc: USDC,
+            weth: WETH,
+            rewardsFactory: rewardsFactory
+        });
+    }
+}
+
+/// @notice Deployment sequences shared by tests and scripts, so both exercise the
+///         same wiring. Whoever calls them is the deployer: a test contract, or the
+///         broadcasting account inside a script.
+abstract contract Deployers {
+    struct Kernel {
+        DACFactory dacFactory;
+        CoreModuleFactory coreModule;
+        CoreManagementProposalFactory coreDealGovernanceFactory;
+    }
+
+    struct BnkrModule {
+        BnkrIndexModuleFactory module;
+        BnkrIndexProposalFactory proposalFactory;
+        IndexHolderRewardsFactory rewardsFactory;
+        address indexDealImpl;
+        address managerDealImpl;
+    }
+
+    /// @dev The DAC kernel and its core module. Not deployed on Base mainnet yet.
+    function deployKernel(address permit2) internal returns (Kernel memory k) {
+        k.coreDealGovernanceFactory = new CoreManagementProposalFactory();
+        k.coreModule = new CoreModuleFactory(
+            address(new DACDealFactory()),
+            address(new TreasuryDealFactory(permit2)),
+            address(new AgentDealFactory()),
+            address(new MilestoneEvaluatorFactory()),
+            address(new RevenueEvaluatorFactory()),
+            address(k.coreDealGovernanceFactory)
+        );
+
+        k.dacFactory = new DACFactory(
+            [
+                address(new MainTokenFactory()),
+                address(new AgentTokenFactory()),
+                address(new DACCellFactory()),
+                address(new DealManagerFactory()),
+                address(new ModuleRegistryFactory()),
+                address(new NativeAssetControllerFactory()),
+                address(new DACManagementProposalFactory()),
+                address(new NativeGovernanceSchemaFactory()),
+                address(k.coreModule),
+                address(new DealCellFactory()),
+                address(new StakedAgentFactory())
+            ],
+            [
+                address(new ExistingTokenAssetControllerFactory()),
+                address(new HybridDACManagementProposalFactory()),
+                address(new HybridGovernanceSchemaFactory()),
+                address(new WrappedMainTokenFactory()),
+                address(new GovernanceOracleFactory())
+            ]
+        );
+    }
+
+    /// @dev The Bankr index module, bound to one set of Bankr contracts and to the
+    ///      core module whose revenue evaluator its deals use.
+    function deployBnkrModule(address coreModule) internal returns (BnkrModule memory m) {
+        m.rewardsFactory = new IndexHolderRewardsFactory();
+        BankrAddresses memory a = BaseMainnet.bankr(address(m.rewardsFactory));
+
+        m.indexDealImpl = address(new BnkrIndexDeal(a));
+        m.managerDealImpl = address(new BnkrIndexManagerDeal(a));
+        m.proposalFactory = new BnkrIndexProposalFactory();
+        m.module = new BnkrIndexModuleFactory(
+            m.indexDealImpl, m.managerDealImpl, address(m.proposalFactory), coreModule, BaseMainnet.USDC
+        );
+    }
+}

@@ -1,0 +1,35 @@
+[profile.default]
+src = "src"
+out = "out"
+test = "test"
+script = "script"
+libs = ["lib"]
+# Same pins as the kernel (dac-cloud-contracts) so module bytecode links against
+# identically-compiled kernel libraries.
+solc_version = "0.8.33"
+evm_version = "prague"
+# Base's stock tokens are B20 native precompiles. Foundry >= 1.8.4 runs them in a
+# fork once a Base hardfork is selected; older versions revert on every call to
+# them. Mainnet fork tests therefore need this line and a recent Foundry.
+hardfork = "base:Cobalt"
+optimizer = true
+optimizer_runs = 1
+# The kernel sits under lib/ (for now a symlink to the sibling checkout, because
+# its HEAD is not pushed yet). It must be reachable through ONE path only: mixing
+# "../dac-cloud-contracts" and "lib/dac-cloud-contracts" compiles every kernel
+# file twice with different metadata hashes, and the kernel's CREATE2 address
+# prediction then disagrees with the proxy it deploys.
+allow_paths = ["../dac-cloud-contracts"]
+remappings = [
+    "@openzeppelin/contracts/=lib/dac-cloud-contracts/lib/openzeppelin-contracts/contracts/",
+    "@openzeppelin/contracts-upgradeable/=lib/dac-cloud-contracts/lib/openzeppelin-contracts-upgradeable/contracts/",
+    "forge-std/=lib/dac-cloud-contracts/lib/forge-std/src/",
+    "dac-cloud/=lib/dac-cloud-contracts/src/",
+]
+fs_permissions = [{ access = "read-write", path = "./deployments" }]
+
+[rpc_endpoints]
+base = "${BASE_RPC_URL}"
+
+[lint]
+exclude_lints = ["mixed-case-function", "asm-keccak256", "screaming-snake-case-immutable", "incorrect-shift", "mixed-case-variable", "pascal-case-struct"]

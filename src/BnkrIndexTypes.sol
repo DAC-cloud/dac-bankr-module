@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/*//////////////////////////////////////////////////////////////
+                              DEAL KINDS
+//////////////////////////////////////////////////////////////*/
+
+interface IBnkrIndexDeals {
+    function createBnkrIndexDeal() external pure returns (bytes4);
+    function createBnkrIndexManagerDeal() external pure returns (bytes4);
+}
+
+library BnkrDealType {
+    /// Creates a new Bankr index at deal creation, paid by a sponsor.
+    bytes4 internal constant BNKR_INDEX = IBnkrIndexDeals.createBnkrIndexDeal.selector;
+    /// Takes over an index that already exists, once its owner hands the roles over.
+    bytes4 internal constant BNKR_INDEX_MANAGER = IBnkrIndexDeals.createBnkrIndexManagerDeal.selector;
+}
+
+/*//////////////////////////////////////////////////////////////
+                    STAKED-AGENT PROPOSAL TYPES
+//////////////////////////////////////////////////////////////*/
+
+interface IBnkrIndexProposals {
+    function proposeRebalance() external pure returns (bytes4);
+    function cancelPlan() external pure returns (bytes4);
+    function setMode() external pure returns (bytes4);
+    function setFeeRecipient() external pure returns (bytes4);
+    function transferRebalancer() external pure returns (bytes4);
+    function setHolderFeeShare() external pure returns (bytes4);
+    function startProgram() external pure returns (bytes4);
+    function cancelProgram() external pure returns (bytes4);
+    function allowRewardToken() external pure returns (bytes4);
+    function invest() external pure returns (bytes4);
+}
+
+/// Every type is a typed action: the deal builds the Bankr call itself from the
+/// fields below and never forwards calldata.
+library BnkrProposalType {
+    // data = abi.encode(Target[] targets)                      Default quorum, DAC can challenge
+    bytes4 internal constant PROPOSE_REBALANCE = IBnkrIndexProposals.proposeRebalance.selector;
+    // no fields                                                Default quorum, never challengeable (fast safety path)
+    bytes4 internal constant CANCEL_PLAN = IBnkrIndexProposals.cancelPlan.selector;
+    // data = abi.encode(ModeConfig mode)                       High quorum
+    bytes4 internal constant SET_MODE = IBnkrIndexProposals.setMode.selector;
+    // target = new recipient                                   High quorum, DAC can challenge
+    bytes4 internal constant SET_FEE_RECIPIENT = IBnkrIndexProposals.setFeeRecipient.selector;
+    // target = new rebalancer (zero withdraws a pending offer) High quorum, DAC can challenge
+    bytes4 internal constant TRANSFER_REBALANCER = IBnkrIndexProposals.transferRebalancer.selector;
+    // i = share of claimed fees streamed to holders, in bps    High quorum, DAC can challenge
+    bytes4 internal constant SET_HOLDER_FEE_SHARE = IBnkrIndexProposals.setHolderFeeShare.selector;
+    // target = token, data = abi.encode(uint256 amount, uint64 start, uint64 duration)   Default quorum, DAC can challenge
+    // (start = 0 means "when executed"; a fixed start may already be past by then)
+    bytes4 internal constant START_PROGRAM = IBnkrIndexProposals.startProgram.selector;
+    // i = program id (one of the deal's own programs)          Default quorum, DAC can challenge
+    bytes4 internal constant CANCEL_PROGRAM = IBnkrIndexProposals.cancelProgram.selector;
+    // target = token, data = abi.encode(address funder, uint256 minAmount)               Default quorum, DAC can challenge
+    bytes4 internal constant ALLOW_REWARD_TOKEN = IBnkrIndexProposals.allowRewardToken.selector;
+    // i = amount of idle USDC to put into the index            Default quorum, DAC can challenge
+    bytes4 internal constant INVEST = IBnkrIndexProposals.invest.selector;
+}
+
+/*//////////////////////////////////////////////////////////////
+                       DAC-LEVEL DEAL MESSAGES
+//////////////////////////////////////////////////////////////*/
+
+interface IBnkrIndexMessages {
+    function dacCancelPlan() external pure returns (bytes4);
+    function dacSetMode() external pure returns (bytes4);
+    function dacTransferRebalancer() external pure returns (bytes4);
+    function dacSetFeeRecipient() external pure returns (bytes4);
+}
+
+/// Commands the DAC itself can send through the kernel's DEAL_MESSAGE proposal
+/// (`abi.encode(dealId, kind, data)`). They are the main-token holders' direct
+/// lever over the index: stop a plan the agents started, or move the roles out,
+/// without going through the deal's staked agents.
+library BnkrDealMessage {
+    // no data
+    bytes4 internal constant CANCEL_PLAN = IBnkrIndexMessages.dacCancelPlan.selector;
+    // data = abi.encode(ModeConfig mode)
+    bytes4 internal constant SET_MODE = IBnkrIndexMessages.dacSetMode.selector;
+    // data = abi.encode(address newRebalancer)
+    bytes4 internal constant TRANSFER_REBALANCER = IBnkrIndexMessages.dacTransferRebalancer.selector;
+    // data = abi.encode(address newRecipient)
+    bytes4 internal constant SET_FEE_RECIPIENT = IBnkrIndexMessages.dacSetFeeRecipient.selector;
+}
+
+/*//////////////////////////////////////////////////////////////
+                              CONFIG
+//////////////////////////////////////////////////////////////*/
+
+/// Bankr and Uniswap contracts a deal implementation is bound to.
+struct BankrAddresses {
+    address factory;
+    address rebalancer;
+    address feeSplitter;
+    address hook;
+    address lens;
+    address router; // Uniswap Universal Router
+    address permit2;
+    address usdc;
+    address weth;
+    address rewardsFactory; // IndexHolderRewardsFactory
+}
+
+/// Shared by both deal kinds.
+struct RewardsConfig {
+    uint16 holderFeeShareBps; // share of claimed index fees streamed to stakers (0..5000)
+    uint64 poolStreamDuration; // how long each reward-pool claim is streamed (1..365 days)
+    uint16 investToleranceBps; // most a buy may fall short of NAV, index fee included (0..1000)
+}
+
+/// `DealParams.dealConfig` of a BNKR_INDEX_MANAGER deal. The deal activates only
+/// if the live index matches these terms.
+struct AttachConfig {
+    address vault; // may be a predicted address of an index not created yet
+    address currentRebalancer; // hands the roles over, and gets them back if the deal never activates
+    bool requireFeeRecipient; // the deal must already be the fee recipient at activation
+    uint16 expectedFeeBps; // IndexHook.feeBpsOf(vault)
+    uint16 expectedCreatorShareBps; // FeeSplitter.creatorShareBpsOf(vault)
+    address[] expectedComponents; // empty = not checked; order does not matter
+    RewardsConfig rewards;
+}
+
+/// `DealParams.dealConfig` of a BNKR_INDEX deal. The index is created inside
+/// `createDealProposal`, so its ticker is taken the moment it becomes public.
+struct CreateConfig {
+    string name;
+    string symbol;
+    address[] components;
+    uint16[] weightsBps;
+    uint16 feeBps; // fixed for the index's life
+    uint16 holderShareBps; // Bankr's own holder share, also fixed for life
+    uint256 deadMintAmount; // USDC; buys the one burned share and so sets the starting share price
+    uint256 creatorBuyAmount; // USDC; the seed buy
+    uint256 creatorBuyMinShares;
+    bytes32 salt;
+    address sponsor; // pays deadMintAmount + creatorBuyAmount and owns the seed shares
+    RewardsConfig rewards;
+}
