@@ -8,13 +8,15 @@ import {IModuleFactory} from "dac-cloud/interfaces/IModuleFactory.sol";
 import {IDACCell} from "dac-cloud/interfaces/IDACCell.sol";
 import {UUPSProxy} from "dac-cloud/kernel/proxies/UUPSProxy.sol";
 import {CoreEvaluatorType} from "dac-cloud/modules/core/CoreModuleDeals.sol";
-import {BnkrDealType, CreateConfig} from "./BnkrIndexTypes.sol";
+import {BnkrDealType, BnkrEvaluatorType, CreateConfig, TimeUnlockConfig} from "./BnkrIndexTypes.sol";
 import {BnkrIndexDealBase} from "./deals/BnkrIndexDealBase.sol";
+import {TimeUnlockEvaluator} from "./evaluators/TimeUnlockEvaluator.sol";
 
 /// @title BnkrIndexModuleFactory
 /// @notice DAC module for governing Bankr indexes. Two deal kinds, one proposal
-///         factory, no evaluators of its own: deals are evaluated by the core
-///         module's revenue evaluator on the index fees they return to the DAC.
+///         factory, and one evaluator of its own that unlocks rewards with time.
+///         Deals can also use the core module's revenue evaluator, which scores
+///         the index fees they return to the DAC.
 ///
 ///         This factory implements IModuleFactory directly instead of extending
 ///         the kernel's ModuleFactory base, because it has to know who is asking
@@ -81,7 +83,8 @@ contract BnkrIndexModuleFactory is IModuleFactory {
     }
 
     function supportedEvaluatorKinds() external pure returns (bytes4[] memory kinds) {
-        kinds = new bytes4[](0);
+        kinds = new bytes4[](1);
+        kinds[0] = BnkrEvaluatorType.TIME_UNLOCK;
     }
 
     function supportsDealKind(bytes4 dealKind) public pure returns (bool) {
@@ -93,19 +96,27 @@ contract BnkrIndexModuleFactory is IModuleFactory {
         return supportsDealKind(dealKind);
     }
 
-    // Only the combination that has been tested: the core revenue evaluator,
-    // which scores the fees a deal returns through its DealCell.
+    // Only what has been tested with these deals: this module's time-unlock
+    // evaluator, and the core revenue evaluator, which scores the fees a deal
+    // returns through its DealCell.
     function dealAcceptsEvaluator(bytes4 dealKind, bytes4 evaluatorKind, address evaluatorModule)
         external
         view
         returns (bool)
     {
-        return supportsDealKind(dealKind) && evaluatorKind == CoreEvaluatorType.REVENUE_EVALUATOR
-            && evaluatorModule == coreModule;
+        if (!supportsDealKind(dealKind)) return false;
+        return (evaluatorKind == BnkrEvaluatorType.TIME_UNLOCK && evaluatorModule == address(this))
+            || (evaluatorKind == CoreEvaluatorType.REVENUE_EVALUATOR && evaluatorModule == coreModule);
     }
 
-    function evaluatorAcceptsDeal(bytes4, bytes4, address) external pure returns (bool) {
-        return false;
+    // The time-unlock evaluator is offered to this module's own deals only.
+    function evaluatorAcceptsDeal(bytes4 evaluatorKind, bytes4 dealKind, address dealModule)
+        external
+        view
+        returns (bool)
+    {
+        return
+            evaluatorKind == BnkrEvaluatorType.TIME_UNLOCK && dealModule == address(this) && supportsDealKind(dealKind);
     }
 
     function dealAcceptsGovernanceFactory(bytes4 dealKind, address governanceFactory) external view returns (bool) {
@@ -191,11 +202,16 @@ contract BnkrIndexModuleFactory is IModuleFactory {
         emit SponsorshipUsed(c.sponsor, dac, dealAddr, cost);
     }
 
-    function deployEvaluator(address, uint256, address, DealParams calldata, bytes4 evaluatorSelector, bytes calldata)
-        external
-        pure
-        returns (address)
-    {
-        revert EvaluatorKindNotSupported(evaluatorSelector);
+    /// @dev Called by the kernel at deal creation, or later through ADD_EVALUATOR.
+    function deployEvaluator(
+        address dac,
+        uint256 id,
+        address dealCell,
+        DealParams calldata,
+        bytes4 evaluatorSelector,
+        bytes calldata evaluatorConfig
+    ) external returns (address) {
+        require(evaluatorSelector == BnkrEvaluatorType.TIME_UNLOCK, EvaluatorKindNotSupported(evaluatorSelector));
+        return address(new TimeUnlockEvaluator(dac, id, dealCell, abi.decode(evaluatorConfig, (TimeUnlockConfig))));
     }
 }

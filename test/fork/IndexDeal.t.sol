@@ -113,11 +113,11 @@ contract IndexDealTest is BnkrFixture {
         assertEq(IERC20(vault).balanceOf(dealAddr), SEED_SHARES);
         assertEq(USDC.balanceOf(dealAddr), 0);
 
-        // The holders' rewards contract is in place and counted out of votable supply.
+        // The holders' rewards contract is in place: it knows its index and its deal.
         IndexHolderRewards rewards = deal_.rewards();
-        assertEq(address(rewards.stakingToken()), vault);
+        assertEq(rewards.index(), vault);
         assertEq(rewards.deal(), dealAddr);
-        assertEq(rewards.rewardTokens().length, 3);
+        assertEq(rewards.claimDelay(), 1 days);
     }
 
     function test_tickerCannotBeTakenOnceTheDealExists() public {

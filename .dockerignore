@@ -1,0 +1,14 @@
+node_modules
+**/node_modules
+.git
+.env
+.tools
+out
+cache
+broadcast
+deployments
+lib
+abis
+src
+test
+script

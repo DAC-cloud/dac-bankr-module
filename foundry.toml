@@ -26,7 +26,10 @@ remappings = [
     "forge-std/=lib/dac-cloud-contracts/lib/forge-std/src/",
     "dac-cloud/=lib/dac-cloud-contracts/src/",
 ]
-fs_permissions = [{ access = "read-write", path = "./deployments" }]
+fs_permissions = [
+    { access = "read-write", path = "./deployments" },
+    { access = "read", path = "./test/fixtures" },
+]
 
 [rpc_endpoints]
 base = "${BASE_RPC_URL}"

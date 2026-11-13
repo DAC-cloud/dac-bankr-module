@@ -58,7 +58,7 @@ abstract contract BnkrFixture is BaseFork, DacFixture {
     //////////////////////////////////////////////////////////////*/
 
     function defaultRewards() internal pure returns (RewardsConfig memory) {
-        return RewardsConfig({holderFeeShareBps: 2_000, poolStreamDuration: 30 days, investToleranceBps: 200});
+        return RewardsConfig({holderFeeShareBps: 2_000, investToleranceBps: 200, claimDelay: 1 days});
     }
 
     /// @dev Core revenue evaluator on returned USDC fees, with a fixed projection:
@@ -197,13 +197,27 @@ abstract contract BnkrFixture is BaseFork, DacFixture {
         );
     }
 
-    /// @dev Moves index shares from a trader contract to a plain account and stakes them.
-    function stakeFromTrader(Trader trader, IndexHolderRewards rewards, address holder, uint256 shares) internal {
-        address vault = address(rewards.stakingToken());
-        trader.exec(vault, abi.encodeCall(IERC20.transfer, (holder, shares)));
-        vm.startPrank(holder);
-        IERC20(vault).approve(address(rewards), shares);
-        rewards.stake(shares);
-        vm.stopPrank();
+    /// @dev `PUBLISH_EPOCH` for a single reward token, covering every finished block.
+    function publishEpochParams(bytes32 root, address token, uint256 total)
+        internal
+        view
+        returns (ProposalParams memory)
+    {
+        address[] memory tokens = new address[](1);
+        tokens[0] = token;
+        uint256[] memory totals = new uint256[](1);
+        totals[0] = total;
+        return ProposalParams({
+            typ: BnkrProposalType.PUBLISH_EPOCH,
+            target: address(0),
+            i: 0,
+            data: abi.encode(root, uint64(block.number - 1), tokens, totals, "ipfs://allocations")
+        });
+    }
+
+    /// @dev Time passes on the chain: both the clock and the block number move.
+    function skipBlocks(uint256 blocks) internal {
+        vm.roll(block.number + blocks);
+        vm.warp(block.timestamp + blocks * 2);
     }
 }

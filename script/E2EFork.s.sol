@@ -52,7 +52,9 @@ import {IndexHolderRewards} from "../src/rewards/IndexHolderRewards.sol";
 ///         Kernel and module are deployed, a DAC is founded, a founder creates a
 ///         stock index in Bankr's own flow and hands it to a manager deal, the DAC
 ///         activates the deal, the public trades, fees flow, the agents propose a
-///         stock swap and the DAC cancels it by message.
+///         stock swap and the DAC cancels it by message. The script then hands
+///         over to the CLI and the allocations API, which build, publish and
+///         claim a holder-rewards epoch; `verify` reads the end state back.
 contract E2EFork is Script, Deployers {
     // anvil's development accounts 0..3, derived from its well-known mnemonic
     string constant MNEMONIC = "test test test test test test test test test test test junk";
@@ -73,7 +75,6 @@ contract E2EFork is Script, Deployers {
 
     uint256 constant FOUNDER_COMMITMENT = 2_000e6;
     uint256 constant DEAL_FUNDING = 500e6;
-    uint256 constant STAKE = 3_000e18;
 
     // Persisted between stages
     address coreModule;
@@ -255,7 +256,7 @@ contract E2EFork is Script, Deployers {
     }
 
     /// The DAC activates the deal, which takes the role and invests its funding.
-    /// The public buys, a holder stakes, fees are collected, and the agent
+    /// The public buys and simply holds, fees are collected, and the agent
     /// proposes a stock swap.
     function stage4() external {
         vm.startBroadcast(FOUNDER_KEY);
@@ -269,12 +270,6 @@ contract E2EFork is Script, Deployers {
         BankrTrade.swapExactIn(
             IUniversalRouter(bankr.router), key, address(USDC), 5_000e6, 0, block.timestamp + 1 hours
         );
-
-        // A fixed amount: the buy mints at NAV, which moves a little between
-        // this script's dry run and the block the transaction lands in.
-        IndexHolderRewards rewards = BnkrIndexDealBase(deal).rewards();
-        IERC20(vault).approve(address(rewards), STAKE);
-        rewards.stake(STAKE);
 
         BnkrIndexDealBase(deal).claimFees();
         vm.stopBroadcast();
@@ -325,11 +320,12 @@ contract E2EFork is Script, Deployers {
         vm.stopBroadcast();
     }
 
-    /// Final state, read back from the chain.
+    /// Final state, read back from the chain, after the CLI published an epoch
+    /// and a keeper claimed it for the holder.
     function verify() external view {
         BnkrIndexDealBase d = BnkrIndexDealBase(deal);
         IndexHolderRewards rewards = d.rewards();
-        address treasury = DACCell(dac).getAssetController();
+        address trader = vm.addr(TRADER_KEY);
         uint256 returned = IDealCell(dealCell).getReturnedCapital(address(USDC));
 
         require(uint8(d.status()) == uint8(BnkrIndexDealBase.Status.ACTIVE), "deal not active");
@@ -337,18 +333,23 @@ contract E2EFork is Script, Deployers {
         require(IFeeSplitter(bankr.feeSplitter).creatorRecipientOf(vault) == deal, "deal is not the fee recipient");
         require(d.investedShares() > 0 && d.pendingInvestment() == 0, "funding not invested");
         require(returned > 0, "no fees returned to the DAC");
-        require(USDC.balanceOf(address(rewards)) > 0, "no fee stream for holders");
-        require(rewards.totalStaked() > 0, "nobody staked");
         require(IRebalancer(bankr.rebalancer).planOf(vault).status == 6, "plan not cancelled");
 
-        console2.log("index vault            ", vault);
-        console2.log("manager deal           ", deal);
-        console2.log("holder rewards         ", address(rewards));
-        console2.log("DAC shares in the index", d.investedShares());
-        console2.log("USDC fees to treasury  ", returned);
-        console2.log("USDC streaming to stakers", USDC.balanceOf(address(rewards)));
-        console2.log("treasury USDC          ", USDC.balanceOf(treasury));
-        console2.log("staked index shares    ", rewards.totalStaked());
+        // The holder never staked or signed anything: the index token is still in
+        // its wallet, and the reward arrived there.
+        require(rewards.epochCount() == 1, "no epoch published");
+        require(rewards.claimed(1, trader, address(USDC)), "holder's allocation not claimed");
+        require(IERC20(vault).balanceOf(trader) > 3_000e18, "holder no longer holds the index");
+        require(USDC.balanceOf(trader) > 0, "holder received nothing");
+
+        console2.log("index vault              ", vault);
+        console2.log("manager deal             ", deal);
+        console2.log("holder rewards           ", address(rewards));
+        console2.log("DAC shares in the index  ", d.investedShares());
+        console2.log("USDC fees to treasury    ", returned);
+        console2.log("USDC set aside in epoch 1", rewards.epochTotal(1, address(USDC)));
+        console2.log("USDC paid to the holder  ", USDC.balanceOf(trader));
+        console2.log("index shares the holder still holds", IERC20(vault).balanceOf(trader));
         console2.log("E2E OK");
     }
 
@@ -411,7 +412,7 @@ contract E2EFork is Script, Deployers {
             expectedFeeBps: 50,
             expectedCreatorShareBps: 6000,
             expectedComponents: components,
-            rewards: RewardsConfig({holderFeeShareBps: 2_000, poolStreamDuration: 30 days, investToleranceBps: 200})
+            rewards: RewardsConfig({holderFeeShareBps: 2_000, investToleranceBps: 200, claimDelay: 1 hours})
         });
 
         return DealParams({

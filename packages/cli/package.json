@@ -1,0 +1,19 @@
+{
+  "name": "@dac-cloud/bankr-index-cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "bnkr-index": "./src/index.ts"
+  },
+  "scripts": {
+    "start": "tsx src/index.ts",
+    "test": "vitest run --passWithNoTests",
+    "typecheck": "tsc --noEmit -p ."
+  },
+  "dependencies": {
+    "@dac-cloud/bankr-index-core": "workspace:*",
+    "commander": "^12.1.0",
+    "viem": "^2.21.0"
+  }
+}

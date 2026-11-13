@@ -1,0 +1,54 @@
+import { describe, expect, it } from "vitest";
+import { createPublicClient, erc20Abi, http, type Address } from "viem";
+import { base } from "viem/chains";
+import { allocate, BASE_MAINNET, buildTree, computeWeights, fetchTransfersAlchemy, ZERO_ADDRESS } from "../src/index.ts";
+
+// Runs only with an Alchemy Base RPC: BASE_RPC_URL=... pnpm test
+const rpcUrl = process.env.BASE_RPC_URL;
+const AI12 = "0x081e791D7D81C1e109f6Df7B868eC11006764Cd8" as Address; // Bankr's own index
+const TO_BLOCK = 56_526_757n;
+
+describe.skipIf(!rpcUrl?.includes("alchemy"))("a live index, from Alchemy's transfer history", () => {
+  const client = createPublicClient({ chain: base, transport: http(rpcUrl) });
+
+  it("rebuilds every balance, and an epoch from them", async () => {
+    const transfers = await fetchTransfersAlchemy(rpcUrl!, AI12, TO_BLOCK);
+    expect(transfers.length).toBeGreaterThan(10_000);
+
+    // The history is complete if replaying it gives the on-chain supply.
+    const balances = new Map<string, bigint>();
+    for (const t of transfers) {
+      balances.set(t.from, (balances.get(t.from) ?? 0n) - t.value);
+      balances.set(t.to, (balances.get(t.to) ?? 0n) + t.value);
+    }
+    balances.delete(ZERO_ADDRESS);
+    const held = [...balances.values()].reduce((sum, b) => sum + b, 0n);
+    const supply = await client.readContract({ address: AI12, abi: erc20Abi, functionName: "totalSupply", blockNumber: TO_BLOCK });
+    expect(held).toBe(supply);
+    expect([...balances.values()].every((b) => b >= 0n)).toBe(true);
+
+    // One week of blocks (2s each) ending at the pinned block.
+    const fromBlock = TO_BLOCK - 302_400n;
+    const [start, end] = await Promise.all([
+      client.getBlock({ blockNumber: fromBlock }),
+      client.getBlock({ blockNumber: TO_BLOCK + 1n }),
+    ]);
+    const window = { fromBlock, toBlock: TO_BLOCK, start: Number(start.timestamp), end: Number(end.timestamp) };
+    const excluded = [ZERO_ADDRESS, AI12, BASE_MAINNET.poolManager, BASE_MAINNET.hook] as Address[];
+    const weights = computeWeights(transfers, window, excluded);
+
+    expect(weights.byAccount.size).toBeGreaterThan(50);
+    // Nobody can hold more than the whole supply for the whole window.
+    expect(weights.total).toBeLessThanOrEqual(supply * BigInt(window.end - window.start));
+
+    const total = 1_000_000_000n; // 1000 USDC
+    const allocations = allocate(weights, [{ token: BASE_MAINNET.usdc, total }]);
+    const paid = allocations.reduce((sum, a) => sum + a.amount, 0n);
+    expect(paid).toBeLessThanOrEqual(total);
+    expect(total - paid).toBeLessThan(BigInt(weights.byAccount.size)); // rounding dust only
+
+    const root = buildTree(allocations).root;
+    expect(buildTree([...allocations].reverse()).root).toBe(root);
+    console.log(`  ${transfers.length} transfers, ${weights.byAccount.size} holders in the window, root ${root}`);
+  }, 120_000);
+});

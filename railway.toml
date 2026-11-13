@@ -1,0 +1,10 @@
+# Railway service for the allocations API (packages/backend).
+# Variables to set on the service: RPC_URL, DATABASE_URL (reference the
+# Postgres service), UPLOAD_TOKEN. Railway provides PORT.
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "packages/backend/Dockerfile"
+
+[deploy]
+healthcheckPath = "/health"
+restartPolicyType = "ON_FAILURE"

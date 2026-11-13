@@ -18,6 +18,19 @@ library BnkrDealType {
 }
 
 /*//////////////////////////////////////////////////////////////
+                           EVALUATOR KINDS
+//////////////////////////////////////////////////////////////*/
+
+interface IBnkrIndexEvaluators {
+    function createTimeUnlockEvaluator() external pure returns (bytes4);
+}
+
+library BnkrEvaluatorType {
+    /// Unlocks rewards with time alone. `evaluatorConfig` = abi.encode(TimeUnlockConfig).
+    bytes4 internal constant TIME_UNLOCK = IBnkrIndexEvaluators.createTimeUnlockEvaluator.selector;
+}
+
+/*//////////////////////////////////////////////////////////////
                     STAKED-AGENT PROPOSAL TYPES
 //////////////////////////////////////////////////////////////*/
 
@@ -28,9 +41,9 @@ interface IBnkrIndexProposals {
     function setFeeRecipient() external pure returns (bytes4);
     function transferRebalancer() external pure returns (bytes4);
     function setHolderFeeShare() external pure returns (bytes4);
-    function startProgram() external pure returns (bytes4);
-    function cancelProgram() external pure returns (bytes4);
-    function allowRewardToken() external pure returns (bytes4);
+    function publishEpoch() external pure returns (bytes4);
+    function cancelEpoch() external pure returns (bytes4);
+    function fundRewards() external pure returns (bytes4);
     function invest() external pure returns (bytes4);
 }
 
@@ -49,13 +62,14 @@ library BnkrProposalType {
     bytes4 internal constant TRANSFER_REBALANCER = IBnkrIndexProposals.transferRebalancer.selector;
     // i = share of claimed fees streamed to holders, in bps    High quorum, DAC can challenge
     bytes4 internal constant SET_HOLDER_FEE_SHARE = IBnkrIndexProposals.setHolderFeeShare.selector;
-    // target = token, data = abi.encode(uint256 amount, uint64 start, uint64 duration)   Default quorum, DAC can challenge
-    // (start = 0 means "when executed"; a fixed start may already be past by then)
-    bytes4 internal constant START_PROGRAM = IBnkrIndexProposals.startProgram.selector;
-    // i = program id (one of the deal's own programs)          Default quorum, DAC can challenge
-    bytes4 internal constant CANCEL_PROGRAM = IBnkrIndexProposals.cancelProgram.selector;
-    // target = token, data = abi.encode(address funder, uint256 minAmount)               Default quorum, DAC can challenge
-    bytes4 internal constant ALLOW_REWARD_TOKEN = IBnkrIndexProposals.allowRewardToken.selector;
+    // data = abi.encode(bytes32 root, uint64 toBlock, address[] tokens, uint256[] totals, string uri)
+    //                                                          Default quorum, DAC can challenge
+    bytes4 internal constant PUBLISH_EPOCH = IBnkrIndexProposals.publishEpoch.selector;
+    // i = epoch id, still inside its challenge window          Default quorum, never challengeable (fast safety path)
+    bytes4 internal constant CANCEL_EPOCH = IBnkrIndexProposals.cancelEpoch.selector;
+    // target = token, i = amount of the deal's idle balance to add to the holders' budget
+    //                                                          Default quorum, DAC can challenge
+    bytes4 internal constant FUND_REWARDS = IBnkrIndexProposals.fundRewards.selector;
     // i = amount of idle USDC to put into the index            Default quorum, DAC can challenge
     bytes4 internal constant INVEST = IBnkrIndexProposals.invest.selector;
 }
@@ -69,6 +83,7 @@ interface IBnkrIndexMessages {
     function dacSetMode() external pure returns (bytes4);
     function dacTransferRebalancer() external pure returns (bytes4);
     function dacSetFeeRecipient() external pure returns (bytes4);
+    function dacCancelEpoch() external pure returns (bytes4);
 }
 
 /// Commands the DAC itself can send through the kernel's DEAL_MESSAGE proposal
@@ -84,6 +99,8 @@ library BnkrDealMessage {
     bytes4 internal constant TRANSFER_REBALANCER = IBnkrIndexMessages.dacTransferRebalancer.selector;
     // data = abi.encode(address newRecipient)
     bytes4 internal constant SET_FEE_RECIPIENT = IBnkrIndexMessages.dacSetFeeRecipient.selector;
+    // data = abi.encode(uint256 epochId): withdraw a holder-rewards epoch during its challenge window
+    bytes4 internal constant CANCEL_EPOCH = IBnkrIndexMessages.dacCancelEpoch.selector;
 }
 
 /*//////////////////////////////////////////////////////////////
@@ -106,9 +123,18 @@ struct BankrAddresses {
 
 /// Shared by both deal kinds.
 struct RewardsConfig {
-    uint16 holderFeeShareBps; // share of claimed index fees streamed to stakers (0..5000)
-    uint64 poolStreamDuration; // how long each reward-pool claim is streamed (1..365 days)
+    uint16 holderFeeShareBps; // share of claimed index fees added to the holders' budget (0..5000)
     uint16 investToleranceBps; // most a buy may fall short of NAV, index fee included (0..1000)
+    uint64 claimDelay; // challenge window of a holder-rewards epoch, in seconds (0..30 days)
+}
+
+/// `evaluatorConfig` of a TIME_UNLOCK evaluator.
+struct TimeUnlockConfig {
+    uint64 start; // unix time the clock starts; 0 = when the deal is created
+    uint64 cliff; // seconds after start before anything unlocks
+    uint64 duration; // seconds after start by which everything is unlocked; cliff == duration unlocks all at once
+    uint256 rewardShare; // share of the deal's rewards this evaluator unlocks in total (1e18 = all)
+    bool closeWhenDone; // close the deal once everything is unlocked
 }
 
 /// `DealParams.dealConfig` of a BNKR_INDEX_MANAGER deal. The deal activates only

@@ -4,3 +4,5 @@ broadcast/
 .env
 .tools/
 deployments/
+node_modules/
+*.tsbuildinfo

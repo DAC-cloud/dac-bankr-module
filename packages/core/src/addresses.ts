@@ -1,0 +1,16 @@
+import type { Address } from "viem";
+
+/** Bankr's index contracts and the Uniswap contracts they trade through, on Base mainnet. */
+export const BASE_MAINNET = {
+  chainId: 8453,
+  factory: "0x49a3A6D33110425099A9f070d22f576f592b46eB",
+  hook: "0x2Fd0ba044Faa96A9d1B0f010C0Dac3F696aA2888",
+  rebalancer: "0x6Eb0384bFA45dC637ec27f96Ba8898620a3Dcb66",
+  feeSplitter: "0x9a926c8435074B18D14EC8c11C3912681a112d99",
+  lens: "0x0E19BDeB4EF2443413926b9Daa72E484f63BB72b",
+  poolManager: "0x498581fF718922c3f8e6A244956aF099B2652b2b",
+  usdc: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+  weth: "0x4200000000000000000000000000000000000006",
+} as const satisfies Record<string, Address | number>;
+
+export const ZERO_ADDRESS: Address = "0x0000000000000000000000000000000000000000";

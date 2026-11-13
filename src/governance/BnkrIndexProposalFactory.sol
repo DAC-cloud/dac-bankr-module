@@ -10,9 +10,10 @@ import {BnkrProposalType} from "../BnkrIndexTypes.sol";
 ///         High quorum: anything that changes who controls the index or how its
 ///         income is shared. Default quorum: day-to-day management.
 ///
-///         Every type except CANCEL_PLAN is marked challengeable, so on a deal
-///         created with `vetoEnabled` the DAC can hold it with a CAST_VETO_DEAL
-///         proposal. Cancelling a plan is the safety path and must stay fast.
+///         Every type except the two cancellations is marked challengeable, so on a
+///         deal created with `vetoEnabled` the DAC can hold it with a
+///         CAST_VETO_DEAL proposal. Cancelling a rebalance plan or a rewards epoch
+///         is the safety path and must stay fast.
 contract BnkrIndexProposalFactory is DealManagementProposalFactory {
     function moduleManagementProposalQuorum(
         uint256,
@@ -27,10 +28,12 @@ contract BnkrIndexProposalFactory is DealManagementProposalFactory {
         quorum.high = typ == BnkrProposalType.SET_MODE || typ == BnkrProposalType.SET_FEE_RECIPIENT
             || typ == BnkrProposalType.TRANSFER_REBALANCER || typ == BnkrProposalType.SET_HOLDER_FEE_SHARE;
 
-        quorum.allowed = quorum.high || typ == BnkrProposalType.PROPOSE_REBALANCE || typ == BnkrProposalType.CANCEL_PLAN
-            || typ == BnkrProposalType.START_PROGRAM || typ == BnkrProposalType.CANCEL_PROGRAM
-            || typ == BnkrProposalType.ALLOW_REWARD_TOKEN || typ == BnkrProposalType.INVEST;
+        bool cancellation = typ == BnkrProposalType.CANCEL_PLAN || typ == BnkrProposalType.CANCEL_EPOCH;
 
-        quorum.veto = quorum.allowed && typ != BnkrProposalType.CANCEL_PLAN;
+        quorum.allowed = quorum.high || cancellation || typ == BnkrProposalType.PROPOSE_REBALANCE
+            || typ == BnkrProposalType.PUBLISH_EPOCH || typ == BnkrProposalType.FUND_REWARDS
+            || typ == BnkrProposalType.INVEST;
+
+        quorum.veto = quorum.allowed && !cancellation;
     }
 }

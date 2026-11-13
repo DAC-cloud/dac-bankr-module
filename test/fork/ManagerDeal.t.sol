@@ -18,19 +18,24 @@ import {ModeConfig, ModeView, PlanView, Target, IIndexVault} from "../../src/ban
 import {
     AttachConfig,
     RewardsConfig,
+    TimeUnlockConfig,
     BnkrDealType,
+    BnkrEvaluatorType,
     BnkrProposalType,
     BnkrDealMessage
 } from "../../src/BnkrIndexTypes.sol";
 import {BnkrIndexDealBase} from "../../src/deals/BnkrIndexDealBase.sol";
 import {BnkrIndexManagerDeal} from "../../src/deals/BnkrIndexManagerDeal.sol";
 import {IndexHolderRewards} from "../../src/rewards/IndexHolderRewards.sol";
+import {Merkle} from "../base/Merkle.sol";
 
 /// @notice The existing-index deal against live Bankr contracts: a founder creates
 ///         a stock index the normal way, hands it over, and the DAC governs it.
 contract ManagerDealTest is BnkrFixture {
     address indexOwner = makeAddr("index-owner");
     address holder = makeAddr("holder");
+    address holder2 = makeAddr("holder-2");
+    address keeper = makeAddr("keeper");
     address vault;
 
     DealHandle h;
@@ -115,7 +120,7 @@ contract ManagerDealTest is BnkrFixture {
         // 1. The deal exists; nothing has been handed over, so the DAC cannot activate it.
         _createDeal(_attachConfig(), 500e6);
         assertEq(uint8(deal_.status()), uint8(BnkrIndexDealBase.Status.PENDING));
-        assertEq(address(rewards.stakingToken()), vault);
+        assertEq(rewards.index(), vault);
         voteDacProposal(h.approvalProposalId, true);
         vm.expectRevert(BankrErrors.NOT_INDEX_REBALANCER);
         dac.executeDACProposal(h.approvalProposalId);
@@ -136,12 +141,13 @@ contract ManagerDealTest is BnkrFixture {
         assertGt(deal_.investedShares(), 300e18);
         emit log_named_decimal_uint("shares bought with 500 USDC of DAC funding", deal_.investedShares(), 18);
 
-        // 4. The public trades the index; a holder stakes.
+        // 4. The public buys the index and simply holds it. Two holders, 3 to 1.
         Trader buyer = newTrader(10_000e6);
         uint256 bought = buy(buyer, vault, 10_000e6);
-        stakeFromTrader(buyer, rewards, holder, bought);
+        buyer.exec(vault, abi.encodeCall(IERC20.transfer, (holder, bought * 3 / 4)));
+        buyer.exec(vault, abi.encodeCall(IERC20.transfer, (holder2, bought - bought * 3 / 4)));
 
-        // 5. Fees: 20% streamed to stakers, the rest returned to the treasury through the DealCell.
+        // 5. Fees: 20% joins the holders' budget, the rest returns to the treasury through the DealCell.
         uint256 claimable = FEE_SPLITTER.claimable(address(deal_), address(USDC));
         assertEq(claimable, (500e6 + 10_000e6) * 50 / 10_000 * 60 / 100, "60% of the 0.5% fee on both buys");
         address treasury = dac.getAssetController();
@@ -150,12 +156,12 @@ contract ManagerDealTest is BnkrFixture {
         vm.prank(makeAddr("anyone"));
         deal_.claimFees();
 
-        uint256 toHolders = claimable * 2_000 / 10_000;
-        assertEq(USDC.balanceOf(address(rewards)), toHolders);
-        assertEq(USDC.balanceOf(treasury) - treasuryBefore, claimable - toHolders);
+        uint256 feeBudget = claimable * 2_000 / 10_000;
+        assertEq(rewards.budget(address(USDC)), feeBudget);
+        assertEq(USDC.balanceOf(treasury) - treasuryBefore, claimable - feeBudget);
         assertEq(
             IDealCell(h.dealCell).getReturnedCapital(address(USDC)),
-            claimable - toHolders,
+            claimable - feeBudget,
             "counted as returned capital"
         );
         assertEq(USDC.balanceOf(address(deal_)), 0);
@@ -174,7 +180,7 @@ contract ManagerDealTest is BnkrFixture {
         assertEq(REBALANCER.planOf(vault).status, PLAN_CANCELLED);
 
         // 8. One evaluator cycle later the returned fees unlock rewards.
-        vm.warp(block.timestamp + 30 days);
+        skipBlocks(30 days / 2);
         uint256 votableBefore = dealManager.totalReleasedVotable();
         vm.expectEmit(true, true, true, true);
         emit DACEventsLib.DealRewardPoolAllocated(address(dac), h.dealId, h.dealAddr, 25_000e18);
@@ -186,11 +192,11 @@ contract ManagerDealTest is BnkrFixture {
         assertEq(state.rewardsUnlocked, 100_000e18);
         assertEq(deal_.pendingPool(), 25_000e18, "a quarter is the holders' pool");
 
-        // 9. Anyone turns the pool into a 30-day stream for stakers.
-        vm.prank(makeAddr("keeper"));
+        // 9. Anyone moves the pool into the holders' budget.
+        vm.prank(keeper);
         deal_.distributeRewardPool(0);
         assertEq(deal_.pendingPool(), 0);
-        assertEq(mainToken.balanceOf(address(rewards)), 25_000e18);
+        assertEq(rewards.budget(address(mainToken)), 25_000e18);
         assertEq(
             dealManager.totalReleasedVotable(), votableBefore, "MAIN waiting in the rewards contract is not votable"
         );
@@ -200,17 +206,53 @@ contract ManagerDealTest is BnkrFixture {
         IDealCell(h.dealCell).claimMainToken(0);
         assertEq(mainToken.balanceOf(agent), 75_000e18);
 
-        // 11. The holder collects both streams.
-        vm.warp(block.timestamp + 30 days);
-        vm.prank(holder);
-        rewards.exit();
-        assertApproxEqAbs(mainToken.balanceOf(holder), 25_000e18, 1e6);
-        assertApproxEqAbs(USDC.balanceOf(holder), toHolders, 2);
-        assertEq(IERC20(vault).balanceOf(holder), bought, "stake returned");
+        // 11. The agents publish who is owed what for the blocks so far: an
+        //     allocation worked out off-chain from the index's transfer history.
+        bytes32[] memory leaves = new bytes32[](4);
+        leaves[0] = Merkle.leaf(holder, address(USDC), feeBudget * 3 / 4);
+        leaves[1] = Merkle.leaf(holder, address(mainToken), 18_750e18);
+        leaves[2] = Merkle.leaf(holder2, address(USDC), feeBudget - feeBudget * 3 / 4);
+        leaves[3] = Merkle.leaf(holder2, address(mainToken), 6_250e18);
+        _publishTwoTokenEpoch(Merkle.root(leaves), feeBudget, 25_000e18);
+
+        assertEq(rewards.epochCount(), 1);
+        assertEq(rewards.budget(address(USDC)), 0, "set aside for the epoch");
+        assertEq(rewards.budget(address(mainToken)), 0);
+
+        // 12. After the challenge window anyone claims for a holder. The holder
+        //     never moved the index token and sends no transaction.
+        vm.warp(block.timestamp + 1 days);
+        IndexHolderRewards.Claim[] memory claims = new IndexHolderRewards.Claim[](2);
+        claims[0] = IndexHolderRewards.Claim(1, holder, address(USDC), feeBudget * 3 / 4, Merkle.proof(leaves, 0));
+        claims[1] = IndexHolderRewards.Claim(1, holder, address(mainToken), 18_750e18, Merkle.proof(leaves, 1));
+        vm.prank(keeper);
+        rewards.claim(claims);
+
+        assertEq(USDC.balanceOf(holder), feeBudget * 3 / 4);
+        assertEq(mainToken.balanceOf(holder), 18_750e18);
+        assertEq(IERC20(vault).balanceOf(holder), bought * 3 / 4, "the index token stayed in the holder's wallet");
         assertEq(
             dealManager.totalReleasedVotable(),
-            votableBefore + 75_000e18 + mainToken.balanceOf(holder),
+            votableBefore + 75_000e18 + 18_750e18,
             "MAIN becomes votable only once agents and holders have claimed it"
+        );
+    }
+
+    function _publishTwoTokenEpoch(bytes32 root, uint256 usdcTotal, uint256 mainTotal) internal {
+        address[] memory tokens = new address[](2);
+        tokens[0] = address(USDC);
+        tokens[1] = address(mainToken);
+        uint256[] memory totals = new uint256[](2);
+        totals[0] = usdcTotal;
+        totals[1] = mainTotal;
+        passAgentProposal(
+            h.dealAddr,
+            ProposalParams({
+                typ: BnkrProposalType.PUBLISH_EPOCH,
+                target: address(0),
+                i: 0,
+                data: abi.encode(root, uint64(block.number - 1), tokens, totals, "ipfs://allocations")
+            })
         );
     }
 
@@ -487,12 +529,15 @@ contract ManagerDealTest is BnkrFixture {
         );
         _expectCreateRevert(
             ProposalParams({
-                typ: BnkrProposalType.START_PROGRAM,
-                target: address(USDC),
-                i: 0,
-                data: abi.encode(uint256(100e6), uint64(0), uint64(7 days))
+                typ: BnkrProposalType.FUND_REWARDS, target: address(USDC), i: bytes32(uint256(100e6)), data: ""
             }),
             BnkrIndexDealBase.InsufficientIdleBalance.selector
+        );
+
+        // A rewards epoch that hands out more than the holders' budget holds.
+        skipBlocks(10);
+        _expectCreateRevert(
+            publishEpochParams(keccak256("root"), address(USDC), 1e6), IndexHolderRewards.InsufficientBudget.selector
         );
 
         // A holder fee share above the cap, and a zero fee recipient.
@@ -672,29 +717,25 @@ contract ManagerDealTest is BnkrFixture {
                                    FEES
     //////////////////////////////////////////////////////////////*/
 
-    function test_claimFees_holderSliceWaitsUntilItIsWorthAStream() public {
+    function test_claimFees_splitsBetweenTheHoldersBudgetAndTheTreasury() public {
         _activeDeal(0);
-        Trader buyer = newTrader(50_000e6);
+        Trader buyer = newTrader(10_000e6);
 
-        // 200 USDC of volume: the deal's fee is 0.60, the holders' 20% is 0.12,
-        // under the 1 USDC minimum. Nothing is claimed; the fees stay at Bankr.
+        // Any amount, at any time, whoever calls.
         buy(buyer, vault, 200e6);
         deal_.claimFees();
-        assertEq(FEE_SPLITTER.claimable(address(deal_), address(USDC)), 0.6e6);
-        assertEq(rewards.livePrograms().length, 0);
+        assertEq(rewards.budget(address(USDC)), 0.12e6);
+        assertEq(IDealCell(h.dealCell).getReturnedCapital(address(USDC)), 0.48e6);
 
-        // More volume makes the slice big enough.
         buy(buyer, vault, 5_000e6);
+        vm.prank(keeper);
         deal_.claimFees();
+        assertEq(rewards.budget(address(USDC)), 0.12e6 + 3e6);
+        assertEq(IDealCell(h.dealCell).getReturnedCapital(address(USDC)), 0.48e6 + 12e6);
         assertEq(FEE_SPLITTER.claimable(address(deal_), address(USDC)), 0);
-        assertEq(rewards.livePrograms().length, 1);
-        assertEq(USDC.balanceOf(address(rewards)), 15.6e6 * 2_000 / 10_000);
 
-        // At most one new stream a day per token, whoever calls.
-        buy(buyer, vault, 5_000e6);
+        // Nothing to claim is not an error.
         deal_.claimFees();
-        assertEq(rewards.livePrograms().length, 1);
-        assertEq(FEE_SPLITTER.claimable(address(deal_), address(USDC)), 15e6);
     }
 
     function test_holderFeeShare_isGoverned() public {
@@ -704,14 +745,12 @@ contract ManagerDealTest is BnkrFixture {
         );
         assertEq(deal_.holderFeeShareBps(), 0);
 
-        // With no holder share every claim goes straight to the treasury, at any time.
+        // With no holder share every claim goes to the treasury.
         Trader buyer = newTrader(1_000e6);
-        buy(buyer, vault, 200e6);
-        deal_.claimFees();
-        buy(buyer, vault, 200e6);
+        buy(buyer, vault, 400e6);
         deal_.claimFees();
         assertEq(IDealCell(h.dealCell).getReturnedCapital(address(USDC)), 1.2e6);
-        assertEq(rewards.livePrograms().length, 0);
+        assertEq(rewards.budget(address(USDC)), 0);
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -761,7 +800,7 @@ contract ManagerDealTest is BnkrFixture {
     }
 
     /*//////////////////////////////////////////////////////////////
-                          HOLDER PROGRAMS BY PROPOSAL
+                        THE HOLDERS' BUDGET AND EPOCHS
     //////////////////////////////////////////////////////////////*/
 
     function _fundTranche(uint256 amount) internal {
@@ -782,23 +821,19 @@ contract ManagerDealTest is BnkrFixture {
         }
     }
 
-    function test_treasuryTranche_fundsAHolderProgram_orMoreInvestment() public {
+    function test_treasuryTranche_fundsTheHoldersBudget_orMoreInvestment() public {
         _activeDeal(0);
         _fundTranche(1_000e6);
         assertEq(USDC.balanceOf(address(deal_)), 1_000e6, "later tranches wait for a proposal");
 
-        // 600 into a 10-day program for stakers.
+        // 600 for the index's holders.
         passAgentProposal(
             h.dealAddr,
             ProposalParams({
-                typ: BnkrProposalType.START_PROGRAM,
-                target: address(USDC),
-                i: 0,
-                data: abi.encode(uint256(600e6), uint64(0), uint64(10 days))
+                typ: BnkrProposalType.FUND_REWARDS, target: address(USDC), i: bytes32(uint256(600e6)), data: ""
             })
         );
-        assertEq(USDC.balanceOf(address(rewards)), 600e6);
-        uint256 programId = rewards.programCount();
+        assertEq(rewards.budget(address(USDC)), 600e6);
 
         // 400 into the index.
         passAgentProposal(
@@ -807,38 +842,191 @@ contract ManagerDealTest is BnkrFixture {
         );
         assertGt(deal_.investedShares(), 250e18);
         assertEq(USDC.balanceOf(address(deal_)), 0);
-
-        // Governance can stop its own program; the unstreamed rest comes back to the deal.
-        passAgentProposal(
-            h.dealAddr,
-            ProposalParams({typ: BnkrProposalType.CANCEL_PROGRAM, target: address(0), i: bytes32(programId), data: ""})
-        );
-        assertApproxEqAbs(USDC.balanceOf(address(deal_)), 600e6, 1e4);
     }
 
-    function test_allowRewardToken_opensATokenToOutsideSponsors() public {
+    /// One holder is owed the whole amount.
+    function _soloEpoch(address account, uint256 amount) internal view returns (bytes32 root, bytes32[] memory leaves) {
+        leaves = new bytes32[](1);
+        leaves[0] = Merkle.leaf(account, address(USDC), amount);
+        root = Merkle.root(leaves);
+    }
+
+    function test_aSponsorFundsHoldersWithAPlainTransfer() public {
         _activeDeal(0);
         address sponsor = makeAddr("sponsor");
         fundUsdc(sponsor, 500e6);
 
-        vm.startPrank(sponsor);
-        USDC.approve(address(rewards), 500e6);
-        vm.expectRevert(IndexHolderRewards.NotFunder.selector);
-        rewards.openProgram(address(USDC), 500e6, 0, 30 days);
-        vm.stopPrank();
+        // No approval, no call into the module: sending the tokens is enough.
+        vm.prank(sponsor);
+        USDC.transfer(address(rewards), 500e6);
+        assertEq(rewards.budget(address(USDC)), 500e6);
 
-        passAgentProposal(
-            h.dealAddr,
+        skipBlocks(100);
+        (bytes32 root, bytes32[] memory leaves) = _soloEpoch(holder, 500e6);
+        passAgentProposal(h.dealAddr, publishEpochParams(root, address(USDC), 500e6));
+
+        vm.warp(block.timestamp + 1 days);
+        IndexHolderRewards.Claim[] memory claims = new IndexHolderRewards.Claim[](1);
+        claims[0] = IndexHolderRewards.Claim(1, holder, address(USDC), 500e6, Merkle.proof(leaves, 0));
+        rewards.claim(claims);
+        assertEq(USDC.balanceOf(holder), 500e6);
+    }
+
+    function test_epoch_agentsCancelDuringTheChallengeWindow() public {
+        _activeDeal(0);
+        fundUsdc(address(rewards), 100e6);
+        skipBlocks(100);
+
+        // A root that pays the wrong account.
+        (bytes32 wrong, bytes32[] memory wrongLeaves) = _soloEpoch(makeAddr("not-a-holder"), 100e6);
+        passAgentProposal(h.dealAddr, publishEpochParams(wrong, address(USDC), 100e6));
+        uint64 from = rewards.epoch(1).fromBlock;
+
+        // Cancelling is the fast path: it cannot be held up by a DAC challenge.
+        vm.prank(agent);
+        uint256 cancelId = Deal(h.dealAddr)
+            .createStakedAgentProposal(
+                ProposalParams({
+                    typ: BnkrProposalType.CANCEL_EPOCH, target: address(0), i: bytes32(uint256(1)), data: ""
+                })
+            );
+        vm.prank(founder);
+        vm.expectRevert(DACErrorsLib.NotAllowed.selector);
+        dac.createManagementProposal(
             ProposalParams({
-                typ: BnkrProposalType.ALLOW_REWARD_TOKEN,
-                target: address(USDC),
+                typ: DACManagementProposalType.CAST_VETO_DEAL,
+                target: address(0),
                 i: 0,
-                data: abi.encode(address(0), uint256(100e6))
+                data: abi.encode(h.dealId, cancelId)
+            })
+        );
+        _voteAndExecute(cancelId);
+
+        assertTrue(rewards.epoch(1).cancelled);
+        assertEq(rewards.budget(address(USDC)), 100e6, "back in the budget");
+        assertEq(rewards.nextFromBlock(), from, "the blocks are still to be paid for");
+
+        // The wrong root never pays, and the corrected epoch covers the same blocks.
+        vm.warp(block.timestamp + 1 days);
+        IndexHolderRewards.Claim[] memory claims = new IndexHolderRewards.Claim[](1);
+        claims[0] =
+            IndexHolderRewards.Claim(1, makeAddr("not-a-holder"), address(USDC), 100e6, Merkle.proof(wrongLeaves, 0));
+        vm.expectRevert(IndexHolderRewards.EpochIsCancelled.selector);
+        rewards.claim(claims);
+
+        (bytes32 right,) = _soloEpoch(holder, 100e6);
+        passAgentProposal(h.dealAddr, publishEpochParams(right, address(USDC), 100e6));
+        assertEq(rewards.epoch(2).fromBlock, from);
+    }
+
+    function test_epoch_theDacCancelsByMessage() public {
+        _activeDeal(0);
+        fundUsdc(address(rewards), 100e6);
+        skipBlocks(100);
+
+        (bytes32 root,) = _soloEpoch(makeAddr("not-a-holder"), 100e6);
+        passAgentProposal(h.dealAddr, publishEpochParams(root, address(USDC), 100e6));
+
+        // Main-token holders withdraw it without the agents.
+        sendDacMessage(h.dealId, BnkrDealMessage.CANCEL_EPOCH, abi.encode(uint256(1)));
+        assertTrue(rewards.epoch(1).cancelled);
+        assertEq(rewards.budget(address(USDC)), 100e6);
+    }
+
+    function test_epoch_isFinalOnceTheWindowHasPassed() public {
+        _activeDeal(0);
+        fundUsdc(address(rewards), 100e6);
+        skipBlocks(100);
+        (bytes32 root,) = _soloEpoch(holder, 100e6);
+        passAgentProposal(h.dealAddr, publishEpochParams(root, address(USDC), 100e6));
+
+        vm.warp(block.timestamp + 1 days);
+        vm.prank(agent);
+        uint256 cancelId = Deal(h.dealAddr)
+            .createStakedAgentProposal(
+                ProposalParams({
+                    typ: BnkrProposalType.CANCEL_EPOCH, target: address(0), i: bytes32(uint256(1)), data: ""
+                })
+            );
+        vm.warp(block.timestamp + 1);
+        address proposal = Deal(h.dealAddr).getProposal(cancelId);
+        vm.prank(agent);
+        IVoting(proposal).vote(true);
+        vm.expectRevert(IndexHolderRewards.EpochIsFinal.selector);
+        Deal(h.dealAddr).executeStakedAgentProposal(cancelId);
+    }
+
+    function test_epoch_publishingCanBeChallengedByTheDac() public {
+        _activeDeal(0);
+        fundUsdc(address(rewards), 100e6);
+        skipBlocks(100);
+        (bytes32 root,) = _soloEpoch(holder, 100e6);
+
+        vm.prank(agent);
+        uint256 proposalId = Deal(h.dealAddr).createStakedAgentProposal(publishEpochParams(root, address(USDC), 100e6));
+        vm.prank(founder);
+        uint256 challengeId = dac.createManagementProposal(
+            ProposalParams({
+                typ: DACManagementProposalType.CAST_VETO_DEAL,
+                target: address(0),
+                i: 0,
+                data: abi.encode(h.dealId, proposalId)
             })
         );
 
-        vm.prank(sponsor);
-        rewards.openProgram(address(USDC), 500e6, 0, 30 days);
-        assertEq(rewards.liveExternalPrograms(), 1);
+        vm.warp(block.timestamp + 1);
+        address proposal = Deal(h.dealAddr).getProposal(proposalId);
+        vm.prank(agent);
+        IVoting(proposal).vote(true);
+        vm.expectRevert(DACErrorsLib.ProposalNotExecutable.selector);
+        Deal(h.dealAddr).executeStakedAgentProposal(proposalId);
+
+        voteAndExecuteDacProposal(challengeId);
+        vm.expectRevert(DACErrorsLib.ProposalNotExecutable.selector);
+        Deal(h.dealAddr).executeStakedAgentProposal(proposalId);
+        assertEq(rewards.epochCount(), 0);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                         REWARDS THAT UNLOCK WITH TIME
+    //////////////////////////////////////////////////////////////*/
+
+    function test_timeUnlockEvaluator_unlocksWithNoRevenueAtAll() public {
+        // 90% of the rewards, linearly over 90 days, nothing in the first 30.
+        DealParams memory params = dealParams(BnkrDealType.BNKR_INDEX_MANAGER, abi.encode(_attachConfig()), 0);
+        params.evaluatorModuleFactory = address(module);
+        params.evaluatorSelector = BnkrEvaluatorType.TIME_UNLOCK;
+        params.evaluatorConfig = abi.encode(
+            TimeUnlockConfig({start: 0, cliff: 30 days, duration: 90 days, rewardShare: 0.9e18, closeWhenDone: false})
+        );
+        h = createDeal(params);
+        deal_ = BnkrIndexManagerDeal(h.dealAddr);
+        rewards = deal_.rewards();
+        stakeToDeal(agent, h.dealCell, 10_000);
+        _handOver();
+        _activate();
+
+        // Before the cliff an evaluation changes nothing.
+        vm.warp(block.timestamp + 29 days);
+        vm.prank(agent);
+        dealManager.evaluateDeal(h.dealId, 0);
+        assertEq(dealManager.state(h.dealCell).rewardsUnlocked, 0);
+
+        // At 45 days half of the 90% is due: 450,000 MAIN, a quarter of it the holders' pool.
+        vm.warp(block.timestamp + 16 days);
+        vm.prank(agent);
+        dealManager.evaluateDeal(h.dealId, 0);
+        assertApproxEqRel(dealManager.state(h.dealCell).rewardsUnlocked, 450_000e18, 1e12);
+        assertApproxEqRel(deal_.pendingPool(), 112_500e18, 1e12);
+
+        // At the end the rest. The deal stays open: 10% is never unlocked.
+        vm.warp(block.timestamp + 365 days);
+        vm.prank(agent);
+        dealManager.evaluateDeal(h.dealId, 0);
+        assertApproxEqRel(dealManager.state(h.dealCell).rewardsUnlocked, 900_000e18, 1e12);
+        assertFalse(IDealCell(h.dealCell).isClosed());
+
+        deal_.distributeRewardPool(0);
+        assertApproxEqRel(rewards.budget(address(mainToken)), 225_000e18, 1e12);
     }
 }
