@@ -6,3 +6,4 @@ export * from "./merkle.ts";
 export * from "./epoch.ts";
 export * from "./governance.ts";
 export * from "./claims.ts";
+export * from "./token.ts";

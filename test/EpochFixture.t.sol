@@ -88,7 +88,7 @@ contract EpochFixtureTest is Test {
     }
 
     function test_typeNamesMatch() public view {
-        bytes4[10] memory types = [
+        bytes4[11] memory types = [
             BnkrProposalType.PROPOSE_REBALANCE,
             BnkrProposalType.CANCEL_PLAN,
             BnkrProposalType.SET_MODE,
@@ -98,7 +98,8 @@ contract EpochFixtureTest is Test {
             BnkrProposalType.PUBLISH_EPOCH,
             BnkrProposalType.CANCEL_EPOCH,
             BnkrProposalType.FUND_REWARDS,
-            BnkrProposalType.INVEST
+            BnkrProposalType.INVEST,
+            BnkrProposalType.TRANSFER_PROXY
         ];
         bytes[] memory offChainTypes = vm.parseJsonBytesArray(json, ".proposalTypes");
         assertEq(offChainTypes.length, types.length);
@@ -106,12 +107,13 @@ contract EpochFixtureTest is Test {
             assertEq(bytes4(offChainTypes[i]), types[i]);
         }
 
-        bytes4[5] memory messages = [
+        bytes4[6] memory messages = [
             BnkrDealMessage.CANCEL_PLAN,
             BnkrDealMessage.SET_MODE,
             BnkrDealMessage.TRANSFER_REBALANCER,
             BnkrDealMessage.SET_FEE_RECIPIENT,
-            BnkrDealMessage.CANCEL_EPOCH
+            BnkrDealMessage.CANCEL_EPOCH,
+            BnkrDealMessage.TRANSFER_PROXY
         ];
         bytes[] memory offChainMessages = vm.parseJsonBytesArray(json, ".dacMessages");
         assertEq(offChainMessages.length, messages.length);

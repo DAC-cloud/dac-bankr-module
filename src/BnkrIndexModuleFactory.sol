@@ -9,14 +9,17 @@ import {IDACCell} from "dac-cloud/interfaces/IDACCell.sol";
 import {UUPSProxy} from "dac-cloud/kernel/proxies/UUPSProxy.sol";
 import {CoreEvaluatorType} from "dac-cloud/modules/core/CoreModuleDeals.sol";
 import {BnkrDealType, BnkrEvaluatorType, CreateConfig, TimeUnlockConfig} from "./BnkrIndexTypes.sol";
-import {BnkrIndexDealBase} from "./deals/BnkrIndexDealBase.sol";
+import {BnkrRewardsDealBase} from "./deals/BnkrRewardsDealBase.sol";
+import {IDopplerFees} from "./bankr/IDoppler.sol";
+import {BnkrFeeProxy} from "./token/BnkrFeeProxy.sol";
 import {TimeUnlockEvaluator} from "./evaluators/TimeUnlockEvaluator.sol";
 
 /// @title BnkrIndexModuleFactory
-/// @notice DAC module for governing Bankr indexes. Two deal kinds, one proposal
-///         factory, and one evaluator of its own that unlocks rewards with time.
-///         Deals can also use the core module's revenue evaluator, which scores
-///         the index fees they return to the DAC.
+/// @notice DAC module for governing Bankr indexes and the tokens paired with
+///         them. Three deal kinds, one proposal factory, and one evaluator of
+///         its own that unlocks rewards with time. Deals can also use the core
+///         module's revenue evaluator, which scores the income they return to
+///         the DAC.
 ///
 ///         This factory implements IModuleFactory directly instead of extending
 ///         the kernel's ModuleFactory base, because it has to know who is asking
@@ -30,17 +33,24 @@ contract BnkrIndexModuleFactory is IModuleFactory {
 
     address public immutable indexDealImpl;
     address public immutable managerDealImpl;
+    address public immutable tokenDealImpl;
     /// The only deal-proposal factory deals of this module may use.
     address public immutable dealGovernanceFactory;
     /// The only module whose evaluators these deals accept.
     address public immutable coreModule;
     IERC20 public immutable usdc;
+    /// Doppler's pool initializer, which every fee proxy claims from.
+    IDopplerFees public immutable dopplerFees;
 
+    /// True for the fee proxies this factory created. A token deal takes over
+    /// nothing else: only this code is known to leave the previous owner no way back.
+    mapping(address => bool) public isFeeProxy;
     /// sponsor => DAC => proposing agent => USDC the sponsor agreed to pay
     mapping(address => mapping(address => mapping(address => uint256))) public sponsorship;
 
     event SponsorshipAuthorized(address indexed sponsor, address indexed dac, address indexed proposer, uint256 amount);
     event SponsorshipUsed(address indexed sponsor, address indexed dac, address indexed deal, uint256 amount);
+    event FeeProxyCreated(address indexed proxy, address indexed creator);
 
     error DealKindNotSupported(bytes4 dealKind);
     error EvaluatorKindNotSupported(bytes4 evaluatorKind);
@@ -49,12 +59,16 @@ contract BnkrIndexModuleFactory is IModuleFactory {
     constructor(
         address indexDealImpl_,
         address managerDealImpl_,
+        address tokenDealImpl_,
         address dealGovernanceFactory_,
         address coreModule_,
-        address usdc_
+        address usdc_,
+        address dopplerFees_
     ) {
         indexDealImpl = indexDealImpl_;
         managerDealImpl = managerDealImpl_;
+        tokenDealImpl = tokenDealImpl_;
+        dopplerFees = IDopplerFees(dopplerFees_);
         dealGovernanceFactory = dealGovernanceFactory_;
         coreModule = coreModule_;
         usdc = IERC20(usdc_);
@@ -77,9 +91,10 @@ contract BnkrIndexModuleFactory is IModuleFactory {
     }
 
     function supportedDealKinds() external pure returns (bytes4[] memory kinds) {
-        kinds = new bytes4[](2);
+        kinds = new bytes4[](3);
         kinds[0] = BnkrDealType.BNKR_INDEX;
         kinds[1] = BnkrDealType.BNKR_INDEX_MANAGER;
+        kinds[2] = BnkrDealType.BNKR_TOKEN;
     }
 
     function supportedEvaluatorKinds() external pure returns (bytes4[] memory kinds) {
@@ -88,16 +103,18 @@ contract BnkrIndexModuleFactory is IModuleFactory {
     }
 
     function supportsDealKind(bytes4 dealKind) public pure returns (bool) {
-        return dealKind == BnkrDealType.BNKR_INDEX || dealKind == BnkrDealType.BNKR_INDEX_MANAGER;
+        return dealKind == BnkrDealType.BNKR_INDEX || dealKind == BnkrDealType.BNKR_INDEX_MANAGER
+            || dealKind == BnkrDealType.BNKR_TOKEN;
     }
 
-    // Both kinds stream the deal's share of unlocked rewards to index holders.
+    // Every kind streams the deal's share of unlocked rewards to the holders
+    // of the index or token it is about.
     function supportsDealRewardPool(bytes4 dealKind) external pure returns (bool) {
         return supportsDealKind(dealKind);
     }
 
     // Only what has been tested with these deals: this module's time-unlock
-    // evaluator, and the core revenue evaluator, which scores the fees a deal
+    // evaluator, and the core revenue evaluator, which scores the income a deal
     // returns through its DealCell.
     function dealAcceptsEvaluator(bytes4 dealKind, bytes4 evaluatorKind, address evaluatorModule)
         external
@@ -147,6 +164,19 @@ contract BnkrIndexModuleFactory is IModuleFactory {
     }
 
     /*//////////////////////////////////////////////////////////////
+                               FEE PROXIES
+    //////////////////////////////////////////////////////////////*/
+
+    /// @notice Creates a fee proxy owned by the caller. Name its address as the
+    ///         fee recipient when launching a token on Bankr; later, allow a DAC
+    ///         on it and a BNKR_TOKEN deal of that DAC can take it over.
+    function createFeeProxy() external returns (address proxy) {
+        proxy = address(new BnkrFeeProxy(dopplerFees, msg.sender));
+        isFeeProxy[proxy] = true;
+        emit FeeProxyCreated(proxy, msg.sender);
+    }
+
+    /*//////////////////////////////////////////////////////////////
                                 DEPLOYMENT
     //////////////////////////////////////////////////////////////*/
 
@@ -160,13 +190,14 @@ contract BnkrIndexModuleFactory is IModuleFactory {
         address impl;
         if (params.dealKind == BnkrDealType.BNKR_INDEX) impl = indexDealImpl;
         else if (params.dealKind == BnkrDealType.BNKR_INDEX_MANAGER) impl = managerDealImpl;
+        else if (params.dealKind == BnkrDealType.BNKR_TOKEN) impl = tokenDealImpl;
         else revert DealKindNotSupported(params.dealKind);
 
         dealAddr = address(
             new UUPSProxy(
                 impl,
                 abi.encodeCall(
-                    BnkrIndexDealBase.initialize,
+                    BnkrRewardsDealBase.initialize,
                     (
                         id,
                         dac,
@@ -179,7 +210,7 @@ contract BnkrIndexModuleFactory is IModuleFactory {
                 )
             )
         );
-        BnkrIndexDealBase(dealAddr).joinDac(dealCell);
+        BnkrRewardsDealBase(dealAddr).joinDac(dealCell);
 
         if (params.dealKind == BnkrDealType.BNKR_INDEX) {
             _fundCreation(params, dac, dealAddr);

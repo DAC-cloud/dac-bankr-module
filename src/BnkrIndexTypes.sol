@@ -8,6 +8,7 @@ pragma solidity ^0.8.20;
 interface IBnkrIndexDeals {
     function createBnkrIndexDeal() external pure returns (bytes4);
     function createBnkrIndexManagerDeal() external pure returns (bytes4);
+    function createBnkrTokenDeal() external pure returns (bytes4);
 }
 
 library BnkrDealType {
@@ -15,6 +16,8 @@ library BnkrDealType {
     bytes4 internal constant BNKR_INDEX = IBnkrIndexDeals.createBnkrIndexDeal.selector;
     /// Takes over an index that already exists, once its owner hands the roles over.
     bytes4 internal constant BNKR_INDEX_MANAGER = IBnkrIndexDeals.createBnkrIndexManagerDeal.selector;
+    /// Takes over the creator income of a Bankr token: its trading fees and its vested allocation.
+    bytes4 internal constant BNKR_TOKEN = IBnkrIndexDeals.createBnkrTokenDeal.selector;
 }
 
 /*//////////////////////////////////////////////////////////////
@@ -45,6 +48,7 @@ interface IBnkrIndexProposals {
     function cancelEpoch() external pure returns (bytes4);
     function fundRewards() external pure returns (bytes4);
     function invest() external pure returns (bytes4);
+    function transferProxy() external pure returns (bytes4);
 }
 
 /// Every type is a typed action: the deal builds the Bankr call itself from the
@@ -72,6 +76,8 @@ library BnkrProposalType {
     bytes4 internal constant FUND_REWARDS = IBnkrIndexProposals.fundRewards.selector;
     // i = amount of idle USDC to put into the index            Default quorum, DAC can challenge
     bytes4 internal constant INVEST = IBnkrIndexProposals.invest.selector;
+    // target = new owner of the token's fee proxy              High quorum, DAC can challenge (token deals)
+    bytes4 internal constant TRANSFER_PROXY = IBnkrIndexProposals.transferProxy.selector;
 }
 
 /*//////////////////////////////////////////////////////////////
@@ -84,6 +90,7 @@ interface IBnkrIndexMessages {
     function dacTransferRebalancer() external pure returns (bytes4);
     function dacSetFeeRecipient() external pure returns (bytes4);
     function dacCancelEpoch() external pure returns (bytes4);
+    function dacTransferProxy() external pure returns (bytes4);
 }
 
 /// Commands the DAC itself can send through the kernel's DEAL_MESSAGE proposal
@@ -101,6 +108,8 @@ library BnkrDealMessage {
     bytes4 internal constant SET_FEE_RECIPIENT = IBnkrIndexMessages.dacSetFeeRecipient.selector;
     // data = abi.encode(uint256 epochId): withdraw a holder-rewards epoch during its challenge window
     bytes4 internal constant CANCEL_EPOCH = IBnkrIndexMessages.dacCancelEpoch.selector;
+    // data = abi.encode(address newOwner): hand a token deal's fee proxy to another address
+    bytes4 internal constant TRANSFER_PROXY = IBnkrIndexMessages.dacTransferProxy.selector;
 }
 
 /*//////////////////////////////////////////////////////////////
@@ -119,6 +128,7 @@ struct BankrAddresses {
     address usdc;
     address weth;
     address rewardsFactory; // IndexHolderRewardsFactory
+    address dopplerFees; // Doppler's pool initializer: holds the creator fee shares of Bankr tokens
 }
 
 /// Shared by both deal kinds.
@@ -164,4 +174,19 @@ struct CreateConfig {
     bytes32 salt;
     address sponsor; // pays deadMintAmount + creatorBuyAmount and owns the seed shares
     RewardsConfig rewards;
+}
+
+/// `DealParams.dealConfig` of a BNKR_TOKEN deal. The deal activates only if, at
+/// approval, the proxy holds what these terms promise.
+struct TokenDealConfig {
+    address token; // a token launched through Bankr (Doppler)
+    address proxy; // BnkrFeeProxy created through this module; its owner must have allowed this DAC
+    address index; // the Bankr index the token's pool must be quoted in
+    uint256 feeShare; // least share of the pool fee the proxy must hold (1e18 = all; a Bankr creator has 0.95e18)
+    // Zero: the proxy itself is the launch's vesting recipient. Otherwise the
+    // account that was, and that lets the proxy move its vested tokens by allowance.
+    address vestingRecipient;
+    uint256 vestingLocked; // least amount of the token that must still be locked for that recipient
+    uint16 holderFeeShareBps; // share of the trading fees added to the token holders' budget (0..5000)
+    uint64 claimDelay; // challenge window of a holder-rewards epoch, in seconds (0..30 days)
 }

@@ -1,0 +1,261 @@
+import { describe, expect, it } from "vitest";
+import { decodeFunctionData, erc20Abi, getAddress, toFunctionSelector, type Address, type PublicClient } from "viem";
+import {
+  BASE_MAINNET,
+  buildEpoch,
+  checkEpochFile,
+  commitTransactions,
+  computeWeights,
+  DAC_MESSAGE,
+  dopplerFeesAbi,
+  holderScope,
+  mergeTransfers,
+  poolIdOf,
+  PROPOSAL,
+  proposals,
+  recomputeEpoch,
+  tokenExclusions,
+  type Transfer,
+} from "../src/index.ts";
+
+const ZERO = "0x0000000000000000000000000000000000000000" as Address;
+const TOKEN = "0xF77Ed8624B9b07aC71Bdc5FF92832539f9707Ba3" as Address; // Index Maxi
+const INDEX = "0x4dA646F0D27bEc4731e92429e5073E89C94585B4" as Address; // BBULL
+const WRAPPED = getAddress("0x00000000000000000000000000000000000077a9");
+const DEAL = getAddress("0x000000000000000000000000000000000000dea1");
+const REWARDS = getAddress("0x00000000000000000000000000000000000feed5");
+const PROXY = getAddress("0x000000000000000000000000000000000000f00d");
+const DAC = getAddress("0x0000000000000000000000000000000000000dac");
+const TREASURY = getAddress("0x00000000000000000000000000000000007ea5e7");
+const ALICE = getAddress("0x00000000000000000000000000000000000a11ce");
+const BOB = getAddress("0x0000000000000000000000000000000000000b0b");
+
+const MAXI_KEY = { currency0: INDEX, currency1: TOKEN, fee: 8388608, tickSpacing: 200, hooks: BASE_MAINNET.dopplerFees };
+const MAXI_POOL_ID = "0x2c64be26c727753322c0e0d74f5514093f182d16a8f4284ad5cc6e67bff54598";
+
+let logIndex = 0;
+const t = (block: number, timestamp: number, from: Address, to: Address, value: bigint): Transfer => ({
+  blockNumber: BigInt(block),
+  logIndex: logIndex++,
+  timestamp,
+  from,
+  to,
+  value,
+});
+
+describe("poolIdOf", () => {
+  it("gives the id Uniswap v4 uses for Index Maxi's pool", () => {
+    expect(poolIdOf(MAXI_KEY)).toBe(MAXI_POOL_ID);
+  });
+});
+
+describe("token deal proposal types", () => {
+  it("match the selectors in BnkrIndexTypes.sol", () => {
+    expect(PROPOSAL.TRANSFER_PROXY).toBe(toFunctionSelector("transferProxy()"));
+    expect(DAC_MESSAGE.TRANSFER_PROXY).toBe(toFunctionSelector("dacTransferProxy()"));
+    expect(proposals.transferProxy(BOB)).toEqual({
+      typ: PROPOSAL.TRANSFER_PROXY,
+      target: getAddress(BOB),
+      i: `0x${"00".repeat(32)}`,
+      data: "0x",
+    });
+  });
+});
+
+describe("tokenExclusions", () => {
+  it("leaves out the escrow, the pool, Doppler, the proxy, the treasury and the wrapper", () => {
+    const excluded = tokenExclusions({ token: TOKEN, deal: DEAL, rewards: REWARDS, proxy: PROXY, treasury: TREASURY, wrapped: WRAPPED });
+    for (const a of [ZERO, TOKEN, DEAL, REWARDS, PROXY, TREASURY, WRAPPED, BASE_MAINNET.poolManager, BASE_MAINNET.dopplerFees]) {
+      expect(excluded).toContain(getAddress(a));
+    }
+    expect(new Set(excluded).size).toBe(excluded.length);
+  });
+
+  it("has no wrapper to leave out in a DAC with its own main token", () => {
+    const excluded = tokenExclusions({ token: TOKEN, deal: DEAL, rewards: REWARDS, proxy: PROXY, treasury: TREASURY });
+    expect(excluded).not.toContain(getAddress(WRAPPED));
+  });
+});
+
+describe("holding a token and its wrapped form", () => {
+  // Blocks 100..199, one per second: the window runs from second 1000 to second 1100.
+  const window = { fromBlock: 100n, toBlock: 199n, start: 1000, end: 1100 };
+
+  it("costs a holder nothing to wrap in the middle of the window", () => {
+    const token = [
+      t(50, 950, ZERO, ALICE, 10n),
+      t(51, 951, ZERO, BOB, 10n),
+      t(140, 1040, ALICE, WRAPPED, 6n), // Alice wraps 6 to vote
+    ];
+    const wrapped = [t(140, 1040, ZERO, ALICE, 6n)];
+
+    const w = computeWeights(mergeTransfers([token, wrapped]), window, [ZERO, WRAPPED]);
+    expect(w.byAccount.get(ALICE)).toBe(10n * 100n);
+    expect(w.byAccount.get(BOB)).toBe(10n * 100n);
+  });
+
+  it("without the wrapped history the wrapper would take the holder's share", () => {
+    const token = [t(50, 950, ZERO, ALICE, 10n), t(140, 1040, ALICE, WRAPPED, 6n)];
+    const w = computeWeights(token, window, [ZERO, WRAPPED]);
+    expect(w.byAccount.get(ALICE)).toBe(10n * 40n + 4n * 60n);
+  });
+
+  it("keeps chain order when an unwrap and a transfer share a block", () => {
+    const token = [t(50, 950, ZERO, ALICE, 10n), t(60, 960, ALICE, WRAPPED, 10n)];
+    const wrapped = [t(60, 960, ZERO, ALICE, 10n)];
+    // Block 150: Alice unwraps (wrapped burn, then the token back), then sends it all to Bob.
+    wrapped.push(t(150, 1050, ALICE, ZERO, 10n));
+    token.push(t(150, 1050, WRAPPED, ALICE, 10n), t(150, 1050, ALICE, BOB, 10n));
+
+    const w = computeWeights(mergeTransfers([token, wrapped]), window, [ZERO, WRAPPED]);
+    expect(w.byAccount.get(ALICE)).toBe(10n * 50n);
+    expect(w.byAccount.get(BOB)).toBe(10n * 50n);
+  });
+});
+
+/** A client that answers the handful of reads the epoch builder makes. */
+function fakeClient(deal: "token" | "index", wrapped: Address = WRAPPED): PublicClient {
+  const reads: Record<string, unknown> = {
+    index: TOKEN,
+    deal: DEAL,
+    nextFromBlock: 100n,
+    budget: 1_000n,
+    proxy: PROXY,
+    dac: DAC,
+    getAssetController: TREASURY,
+  };
+  return {
+    getBlockNumber: async () => 300n,
+    getChainId: async () => 8453,
+    getBlock: async ({ blockNumber }: { blockNumber: bigint }) => ({ timestamp: 900n + blockNumber }),
+    readContract: async ({ functionName }: { functionName: string }) => {
+      if (functionName === "wrappedToken") {
+        if (deal === "index") {
+          const { ContractFunctionExecutionError, ContractFunctionZeroDataError } = await import("viem");
+          throw new ContractFunctionExecutionError(new ContractFunctionZeroDataError({ functionName }), {
+            abi: [],
+            functionName,
+          });
+        }
+        return wrapped;
+      }
+      if (!(functionName in reads)) throw new Error(`unexpected read ${functionName}`);
+      return reads[functionName];
+    },
+  } as unknown as PublicClient;
+}
+
+describe("holderScope", () => {
+  it("reads a token deal's proxy, treasury and wrapper", async () => {
+    const scope = await holderScope(fakeClient("token"), TOKEN, DEAL, REWARDS);
+    expect(scope.heldAs).toEqual([getAddress(WRAPPED)]);
+    expect(scope.excluded).toContain(getAddress(TREASURY));
+    expect(scope.excluded).toContain(getAddress(PROXY));
+    expect(scope.excluded).toContain(getAddress(WRAPPED));
+  });
+
+  it("has nothing held in another form when the DAC does not wrap the token", async () => {
+    const scope = await holderScope(fakeClient("token", ZERO), TOKEN, DEAL, REWARDS);
+    expect(scope.heldAs).toEqual([]);
+    expect(scope.excluded).toContain(getAddress(TREASURY));
+  });
+
+  it("falls back to the index rules for a deal without a wrapped token", async () => {
+    const scope = await holderScope(fakeClient("index"), INDEX, DEAL, REWARDS);
+    expect(scope.heldAs).toEqual([]);
+    expect(scope.excluded).toContain(getAddress(BASE_MAINNET.hook));
+    expect(scope.excluded).not.toContain(getAddress(TREASURY));
+  });
+
+  it("does not mistake a failing RPC for an index deal", async () => {
+    const client = { readContract: async () => Promise.reject(new Error("socket hang up")) } as unknown as PublicClient;
+    await expect(holderScope(client, TOKEN, DEAL, REWARDS)).rejects.toThrow("socket hang up");
+  });
+});
+
+describe("an epoch for a token whose DAC wraps it", () => {
+  const histories: Record<string, Transfer[]> = {
+    [TOKEN]: [
+      t(50, 950, ZERO, ALICE, 100n),
+      t(51, 951, ZERO, BOB, 100n),
+      t(120, 1020, ALICE, WRAPPED, 100n), // Alice wraps everything
+      t(130, 1030, ZERO, TREASURY, 500n), // the treasury's tokens earn nothing
+    ],
+    [WRAPPED]: [t(120, 1020, ZERO, ALICE, 100n)],
+  };
+  const loadTransfers = async (token: Address) => histories[getAddress(token)] ?? [];
+
+  it("pays the holder who wrapped the same as the one who did not", async () => {
+    const file = await buildEpoch({
+      client: fakeClient("token"),
+      rewards: REWARDS,
+      loadTransfers,
+      totals: [{ token: INDEX, total: 1_000n }],
+      toBlock: 199n,
+    });
+
+    expect(file.heldAs).toEqual([getAddress(WRAPPED)]);
+    expect(file.holders).toBe(2);
+    const amounts = Object.fromEntries(file.allocations.map((a) => [a.account, a.amount]));
+    expect(amounts[getAddress(ALICE)]).toBe("500");
+    expect(amounts[getAddress(BOB)]).toBe("500");
+    checkEpochFile(file);
+
+    // Anyone recomputing it loads the same two histories and gets the same root.
+    const again = await recomputeEpoch(file, fakeClient("token"), loadTransfers);
+    expect(again.matches).toBe(true);
+  });
+});
+
+describe("commitTransactions", () => {
+  const RECIPIENT = "0xa384b2Eb96e10ada169291cD04Ee6A157781146a" as Address;
+
+  function client(feeShare: bigint, total: bigint, released: bigint): PublicClient {
+    return {
+      getChainId: async () => 8453,
+      readContract: async ({ functionName }: { functionName: string }) => {
+        switch (functionName) {
+          case "getState":
+            return [INDEX, 0n, ZERO, "0x", 2, MAXI_KEY, 0];
+          case "getShares":
+            return feeShare;
+          case "vestingOf":
+            return [total, released];
+          case "computeAvailableVestedAmount":
+            return 0n;
+          case "vestingStart":
+            return 1_794_440_545n;
+          case "vestingSchedules":
+            return [2_592_000n, 31_536_000n];
+          default:
+            throw new Error(`unexpected read ${functionName}`);
+        }
+      },
+    } as unknown as PublicClient;
+  }
+
+  it("moves the fee rights and approves exactly what is still locked", async () => {
+    const { transactions, locked } = await commitTransactions(client(95n * 10n ** 16n, 15_000n, 4_000n), {
+      token: TOKEN,
+      proxy: PROXY,
+      recipient: RECIPIENT,
+    });
+    expect(locked).toBe(11_000n);
+    expect(transactions).toHaveLength(2);
+
+    expect(transactions[0]!.to).toBe(BASE_MAINNET.dopplerFees);
+    const move = decodeFunctionData({ abi: dopplerFeesAbi, data: transactions[0]!.data });
+    expect(move.functionName).toBe("updateBeneficiary");
+    expect(move.args).toEqual([MAXI_POOL_ID, getAddress(PROXY)]);
+
+    expect(transactions[1]!.to).toBe(getAddress(TOKEN));
+    const approve = decodeFunctionData({ abi: erc20Abi, data: transactions[1]!.data });
+    expect(approve.functionName).toBe("approve");
+    expect(approve.args).toEqual([getAddress(PROXY), 11_000n]);
+  });
+
+  it("asks for nothing the account does not have", async () => {
+    const { transactions } = await commitTransactions(client(0n, 0n, 0n), { token: TOKEN, proxy: PROXY, recipient: RECIPIENT });
+    expect(transactions).toHaveLength(0);
+  });
+});

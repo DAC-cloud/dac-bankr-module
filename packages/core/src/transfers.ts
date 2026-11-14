@@ -14,6 +14,14 @@ export interface Transfer {
 const byPosition = (a: Transfer, b: Transfer) =>
   a.blockNumber === b.blockNumber ? a.logIndex - b.logIndex : a.blockNumber < b.blockNumber ? -1 : 1;
 
+/**
+ * One history out of several tokens' histories, in chain order. Used when more
+ * than one token counts as the same holding (a token and its wrapped form).
+ */
+export function mergeTransfers(histories: Transfer[][]): Transfer[] {
+  return histories.length === 1 ? histories[0]! : histories.flat().sort(byPosition);
+}
+
 interface AlchemyTransfer {
   blockNum: string;
   uniqueId: string;

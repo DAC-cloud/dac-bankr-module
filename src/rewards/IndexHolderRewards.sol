@@ -7,10 +7,11 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 import {MerkleProof} from "@openzeppelin/contracts/utils/cryptography/MerkleProof.sol";
 
 /// @title IndexHolderRewards
-/// @notice Pays rewards to the holders of one Bankr index without ever touching
-///         their index tokens. Holders keep the Bankr-issued token in their own
-///         wallet; what they are owed is worked out off-chain from the token's
-///         transfer history and published here as Merkle roots.
+/// @notice Pays rewards to the holders of one token, a Bankr index or a token
+///         paired with one, without ever touching their tokens. Holders keep
+///         the Bankr-issued token in their own wallet; what they are owed is
+///         worked out off-chain from the token's transfer history and published
+///         here as Merkle roots.
 ///
 ///         Funding. Whatever is sent to this contract is budget for the holders:
 ///         the deal's share of unlocked rewards, a slice of the index fees, a
@@ -57,7 +58,7 @@ contract IndexHolderRewards is ReentrancyGuard {
         bytes32[] proof;
     }
 
-    /// The index whose holders are paid. Informational: allocations are computed off-chain.
+    /// The token whose holders are paid. Informational: allocations are computed off-chain.
     address public immutable index;
     /// The only address that can publish or cancel epochs.
     address public immutable deal;

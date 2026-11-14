@@ -12,6 +12,7 @@ import {CreateParams, ModeConfig, PlanView, IIndexVault} from "../../src/bankr/I
 import {CreateConfig, RewardsConfig, BnkrDealType, BnkrProposalType} from "../../src/BnkrIndexTypes.sol";
 import {BnkrIndexModuleFactory} from "../../src/BnkrIndexModuleFactory.sol";
 import {BnkrIndexDealBase} from "../../src/deals/BnkrIndexDealBase.sol";
+import {BnkrRewardsDealBase} from "../../src/deals/BnkrRewardsDealBase.sol";
 import {BnkrIndexDeal} from "../../src/deals/BnkrIndexDeal.sol";
 import {IndexHolderRewards} from "../../src/rewards/IndexHolderRewards.sol";
 
@@ -254,7 +255,7 @@ contract IndexDealTest is BnkrFixture {
         assertEq(IERC20(vault).balanceOf(address(deal_)), invested, "the DAC's shares stay with the deal");
         assertEq(deal_.seedShares(), 0);
 
-        vm.expectRevert(BnkrIndexDealBase.NothingToDo.selector);
+        vm.expectRevert(BnkrRewardsDealBase.NothingToDo.selector);
         deal_.claimSeed();
     }
 

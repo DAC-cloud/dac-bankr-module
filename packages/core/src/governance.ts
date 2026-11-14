@@ -33,6 +33,7 @@ export const PROPOSAL = {
   CANCEL_EPOCH: toFunctionSelector("cancelEpoch()"),
   FUND_REWARDS: toFunctionSelector("fundRewards()"),
   INVEST: toFunctionSelector("invest()"),
+  TRANSFER_PROXY: toFunctionSelector("transferProxy()"),
 } as const;
 
 /** DAC-level message kinds (BnkrDealMessage), sent with the kernel's DEAL_MESSAGE proposal. */
@@ -42,6 +43,7 @@ export const DAC_MESSAGE = {
   TRANSFER_REBALANCER: toFunctionSelector("dacTransferRebalancer()"),
   SET_FEE_RECIPIENT: toFunctionSelector("dacSetFeeRecipient()"),
   CANCEL_EPOCH: toFunctionSelector("dacCancelEpoch()"),
+  TRANSFER_PROXY: toFunctionSelector("dacTransferProxy()"),
 } as const;
 
 const uint = (value: bigint): Hex => pad(toHex(value), { size: 32 });
@@ -86,6 +88,8 @@ export const proposals = {
   setHolderFeeShare: (bps: number) => plain(PROPOSAL.SET_HOLDER_FEE_SHARE, zeroAddress, uint(BigInt(bps))),
   setFeeRecipient: (to: Address) => plain(PROPOSAL.SET_FEE_RECIPIENT, getAddress(to)),
   transferRebalancer: (to: Address) => plain(PROPOSAL.TRANSFER_REBALANCER, getAddress(to)),
+  /** Token deals: hand the fee proxy, and with it all future income, to `to`. */
+  transferProxy: (to: Address) => plain(PROPOSAL.TRANSFER_PROXY, getAddress(to)),
 };
 
 /** Calldata for `deal.createStakedAgentProposal(params)`. */

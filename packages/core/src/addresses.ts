@@ -1,6 +1,6 @@
 import type { Address } from "viem";
 
-/** Bankr's index contracts and the Uniswap contracts they trade through, on Base mainnet. */
+/** Bankr's index contracts, the Uniswap contracts they trade through, and Doppler, on Base mainnet. */
 export const BASE_MAINNET = {
   chainId: 8453,
   factory: "0x49a3A6D33110425099A9f070d22f576f592b46eB",
@@ -11,6 +11,11 @@ export const BASE_MAINNET = {
   poolManager: "0x498581fF718922c3f8e6A244956aF099B2652b2b",
   usdc: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
   weth: "0x4200000000000000000000000000000000000006",
+  // Doppler, which Bankr launches its tokens through.
+  dopplerFees: "0xBDF938149ac6a781F94FAa0ed45E6A0e984c6544",
+  dopplerAirlock: "0x660eAaEdEBc968f8f3694354FA8EC0b4c5Ba8D12",
+  dopplerRehypeHook: "0x9982538F41f2ae29ddb9d3D9307010052984FDbB",
 } as const satisfies Record<string, Address | number>;
 
 export const ZERO_ADDRESS: Address = "0x0000000000000000000000000000000000000000";
+export const DEAD_ADDRESS: Address = "0x000000000000000000000000000000000000dEaD";

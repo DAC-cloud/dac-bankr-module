@@ -35,13 +35,16 @@ import {BnkrIndexModuleFactory} from "../../src/BnkrIndexModuleFactory.sol";
 import {BnkrIndexProposalFactory} from "../../src/governance/BnkrIndexProposalFactory.sol";
 import {BnkrIndexDeal} from "../../src/deals/BnkrIndexDeal.sol";
 import {BnkrIndexManagerDeal} from "../../src/deals/BnkrIndexManagerDeal.sol";
+import {BnkrTokenDeal} from "../../src/deals/BnkrTokenDeal.sol";
 import {IndexHolderRewardsFactory} from "../../src/rewards/IndexHolderRewards.sol";
 
-/// @notice Bankr's index contracts and the Uniswap contracts they trade through, on Base mainnet.
+/// @notice Bankr's index contracts, the Uniswap contracts they trade through and
+///         the Doppler contract Bankr tokens earn their fees in, on Base mainnet.
 library BaseMainnet {
     address internal constant PERMIT2 = 0x000000000022D473030F116dDEE9F6B43aC78BA3;
     address internal constant USDC = 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913;
     address internal constant WETH = 0x4200000000000000000000000000000000000006;
+    address internal constant DOPPLER_FEES = 0xBDF938149ac6a781F94FAa0ed45E6A0e984c6544;
 
     function bankr(address rewardsFactory) internal pure returns (BankrAddresses memory) {
         return BankrAddresses({
@@ -54,7 +57,8 @@ library BaseMainnet {
             permit2: PERMIT2,
             usdc: USDC,
             weth: WETH,
-            rewardsFactory: rewardsFactory
+            rewardsFactory: rewardsFactory,
+            dopplerFees: DOPPLER_FEES
         });
     }
 }
@@ -75,6 +79,7 @@ abstract contract Deployers {
         IndexHolderRewardsFactory rewardsFactory;
         address indexDealImpl;
         address managerDealImpl;
+        address tokenDealImpl;
     }
 
     /// @dev The DAC kernel and its core module. Not deployed on Base mainnet yet.
@@ -121,9 +126,16 @@ abstract contract Deployers {
 
         m.indexDealImpl = address(new BnkrIndexDeal(a));
         m.managerDealImpl = address(new BnkrIndexManagerDeal(a));
+        m.tokenDealImpl = address(new BnkrTokenDeal(a));
         m.proposalFactory = new BnkrIndexProposalFactory();
         m.module = new BnkrIndexModuleFactory(
-            m.indexDealImpl, m.managerDealImpl, address(m.proposalFactory), coreModule, BaseMainnet.USDC
+            m.indexDealImpl,
+            m.managerDealImpl,
+            m.tokenDealImpl,
+            address(m.proposalFactory),
+            coreModule,
+            BaseMainnet.USDC,
+            BaseMainnet.DOPPLER_FEES
         );
     }
 }

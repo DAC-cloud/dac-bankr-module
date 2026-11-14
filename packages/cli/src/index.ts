@@ -23,21 +23,30 @@ import {
   chainNow,
   checkEpochFile,
   claimTransaction,
+  commitTransactions,
   dealAbi,
+  dopplerTokenAbi,
   encodeCreateProposal,
+  feeProxyAbi,
   feeSplitterAbi,
   fetchTransfersAlchemy,
   fetchTransfersLogs,
   findBlockByTimestamp,
   hookAbi,
   lensAbi,
+  moduleAbi,
   proposalAbi,
   proposals,
   readEpochs,
+  readFeeShare,
+  readProxy,
+  readTokenPool,
+  readVesting,
   rebalancerAbi,
   recomputeEpoch,
   rewardsAbi,
   statusOf,
+  tokenDealAbi,
   vaultAbi,
   type EpochFile,
   type ProposalParams,
@@ -45,10 +54,10 @@ import {
 
 const program = new Command()
   .name("bnkr-index")
-  .description("Tooling for DAC-governed Bankr indexes: inspect, build reward epochs, propose, claim.")
+  .description("Tooling for DAC-governed Bankr indexes and the tokens paired with them: inspect, hand over, build reward epochs, propose, claim.")
   .option("--rpc <url>", "Base RPC URL (default: $BASE_RPC_URL)")
   .option("--source <kind>", "where transfer history comes from: alchemy | logs (default: by RPC host)")
-  .option("--from-block <n>", "with --source logs: first block to scan (default: the index's creation block)");
+  .option("--from-block <n>", "with --source logs: first block to scan (default: the token's creation block)");
 
 /*//////////////////////////////////////////////////////////////
                               PLUMBING
@@ -83,21 +92,37 @@ async function send(to: Address, data: Hex, what: string): Promise<Hex> {
   return hash;
 }
 
-/** The index token's transfer history up to a block, from Alchemy or from plain logs. */
+/** When a token came to exist: an index states it, a Doppler token's vesting starts at its launch. */
+async function createdAt(client: PublicClient, token: Address): Promise<bigint | undefined> {
+  try {
+    return BigInt(await client.readContract({ address: token, abi: vaultAbi, functionName: "createdAt" }));
+  } catch {}
+  try {
+    return await client.readContract({ address: token, abi: dopplerTokenAbi, functionName: "vestingStart" });
+  } catch {}
+  return undefined;
+}
+
+/** A token's transfer history up to a block, from Alchemy or from plain logs. */
 function transferLoader(client: PublicClient) {
   const opts = program.opts();
   const kind: string = opts.source ?? (rpcUrl().includes("alchemy.com") ? "alchemy" : "logs");
   if (kind !== "alchemy" && kind !== "logs") throw new Error(`unknown --source ${kind}`);
 
-  return async (index: Address, toBlock: bigint) => {
-    if (kind === "alchemy") return fetchTransfersAlchemy(rpcUrl(), index, toBlock);
-    const fromBlock = opts.fromBlock
-      ? BigInt(opts.fromBlock)
-      : await findBlockByTimestamp(
-          client,
-          BigInt(await client.readContract({ address: index, abi: vaultAbi, functionName: "createdAt" })),
-        );
-    return fetchTransfersLogs(client, index, fromBlock, toBlock);
+  // A wrapped token says nothing about its age; it is never older than the
+  // token it wraps, which is always loaded first.
+  let lastStart: bigint | undefined;
+
+  return async (token: Address, toBlock: bigint) => {
+    if (kind === "alchemy") return fetchTransfersAlchemy(rpcUrl(), token, toBlock);
+    let fromBlock: bigint | undefined = opts.fromBlock ? BigInt(opts.fromBlock) : undefined;
+    if (fromBlock === undefined) {
+      const created = await createdAt(client, token);
+      fromBlock = created !== undefined ? await findBlockByTimestamp(client, created) : lastStart;
+    }
+    if (fromBlock === undefined) throw new Error(`cannot tell when ${token} was created: pass --from-block`);
+    lastStart = fromBlock;
+    return fetchTransfersLogs(client, token, fromBlock, toBlock);
   };
 }
 
@@ -113,6 +138,92 @@ async function tokenLabel(client: PublicClient, token: Address): Promise<{ symbo
 
 const MODES = ["Off", "Manual", "Auto"];
 const STATUSES = ["PENDING", "ACTIVE", "RECLAIMED"];
+const ZERO = "0x0000000000000000000000000000000000000000";
+
+const percent = (wad: bigint) => `${formatUnits(wad * 100n, 18)}%`;
+const date = (unix: number) => new Date(unix * 1000).toISOString().slice(0, 16).replace("T", " ") + "Z";
+
+/** A token deal has a `token`; an index deal does not. */
+async function isTokenDeal(client: PublicClient, deal: Address): Promise<boolean> {
+  try {
+    await client.readContract({ address: deal, abi: tokenDealAbi, functionName: "token" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function printRewards(client: PublicClient, rewards: Address, tokens: Address[]): Promise<void> {
+  const rewardsRead = { address: rewards, abi: rewardsAbi } as const;
+  const [claimDelay, nextFromBlock] = await Promise.all([
+    client.readContract({ ...rewardsRead, functionName: "claimDelay" }),
+    client.readContract({ ...rewardsRead, functionName: "nextFromBlock" }),
+  ]);
+  console.log(`rewards ${rewards}`);
+  console.log(`  challenge window  ${claimDelay}s; next epoch starts at block ${nextFromBlock}`);
+  console.log("  budget (not yet in any epoch)");
+  for (const token of tokens) {
+    const [budget, label] = await Promise.all([
+      client.readContract({ ...rewardsRead, functionName: "budget", args: [token] }),
+      tokenLabel(client, token),
+    ]);
+    console.log(`    ${label.symbol.padEnd(8)} ${formatUnits(budget, label.decimals)}`);
+  }
+
+  const now = await chainNow(client);
+  for (const e of await readEpochs(client, rewards)) {
+    console.log(`  epoch ${e.epochId}  blocks ${e.fromBlock}..${e.toBlock}  ${statusOf(e, now)}  ${e.root}`);
+  }
+}
+
+async function printTokenDeal(client: PublicClient, deal: Address, extraTokens: Address[]): Promise<void> {
+  const read = { address: deal, abi: tokenDealAbi } as const;
+  const [status, token, proxy, index, feeShare, recipient, wrapped, dac, rewards, holderShare, pendingPool] = await Promise.all([
+    client.readContract({ ...read, functionName: "status" }),
+    client.readContract({ ...read, functionName: "token" }),
+    client.readContract({ ...read, functionName: "proxy" }),
+    client.readContract({ ...read, functionName: "index" }),
+    client.readContract({ ...read, functionName: "feeShare" }),
+    client.readContract({ ...read, functionName: "vestingRecipient" }),
+    client.readContract({ ...read, functionName: "wrappedToken" }),
+    client.readContract({ ...read, functionName: "dac" }),
+    client.readContract({ ...read, functionName: "rewards" }),
+    client.readContract({ ...read, functionName: "holderFeeShareBps" }),
+    client.readContract({ ...read, functionName: "pendingPool" }),
+  ]);
+  const [owner, label, pool] = await Promise.all([
+    client.readContract({ address: proxy, abi: feeProxyAbi, functionName: "owner" }),
+    tokenLabel(client, token),
+    readTokenPool(client, token),
+  ]);
+  const held = await readFeeShare(client, pool, proxy);
+
+  console.log(`token deal ${deal}  ${STATUSES[status] ?? status}`);
+  console.log(`  DAC               ${dac}`);
+  console.log(`  token             ${label.symbol}  ${token}`);
+  console.log(`  paired index      ${index}`);
+  console.log(`  fee proxy         ${proxy}  (${owner === deal ? "owned by this deal" : `owned by ${owner}`})`);
+  console.log(`  fee share         ${percent(held)} at the proxy, ${percent(feeShare)} promised`);
+  if (recipient === ZERO) {
+    const v = await readVesting(client, token, proxy);
+    console.log(`  vesting           ${formatUnits(v.locked, label.decimals)} locked at the proxy, ${formatUnits(v.available, label.decimals)} claimable now`);
+  } else {
+    const [locked, allowance, pullable] = await client.readContract({
+      address: proxy,
+      abi: feeProxyAbi,
+      functionName: "vestingCover",
+      args: [token, recipient],
+    });
+    const gap = locked > allowance ? `  NOT COVERED: ${formatUnits(locked - allowance, label.decimals)} of it has no allowance` : "";
+    console.log(`  vesting           by allowance from ${recipient}`);
+    console.log(`                    ${formatUnits(locked, label.decimals)} locked, ${formatUnits(pullable, label.decimals)} ready to pull${gap}`);
+  }
+  console.log(`  holder fee share  ${holderShare} bps`);
+  console.log(`  treasury gets     ${wrapped === ZERO ? "the token as it is" : `the token wrapped as the DAC's main token ${wrapped}`}`);
+  console.log(`  reward pool       ${formatUnits(pendingPool, 18)} MAIN unlocked, not yet moved to the budget`);
+
+  await printRewards(client, rewards, [...new Set([token, index, ...(wrapped === ZERO ? [] : [wrapped]), ...extraTokens])]);
+}
 
 /*//////////////////////////////////////////////////////////////
                                INSPECT
@@ -161,6 +272,9 @@ program
   .action(async (dealArg: string, opts: { token?: string[] }) => {
     const client = publicClient();
     const deal = getAddress(dealArg);
+    const extra = (opts.token ?? []).map((t) => getAddress(t));
+    if (await isTokenDeal(client, deal)) return printTokenDeal(client, deal, extra);
+
     const read = { address: deal, abi: dealAbi } as const;
     const [status, vault, rewards, handoverFrom, feeShare, invested, pendingInvestment, pendingPool] = await Promise.all([
       client.readContract({ ...read, functionName: "status" }),
@@ -180,27 +294,150 @@ program
     console.log(`  DAC shares held   ${formatUnits(invested, 18)}  (USDC still to invest: ${formatUnits(pendingInvestment, 6)})`);
     console.log(`  reward pool       ${formatUnits(pendingPool, 18)} MAIN unlocked, not yet moved to the budget`);
 
-    const rewardsRead = { address: rewards, abi: rewardsAbi } as const;
-    const [claimDelay, nextFromBlock] = await Promise.all([
-      client.readContract({ ...rewardsRead, functionName: "claimDelay" }),
-      client.readContract({ ...rewardsRead, functionName: "nextFromBlock" }),
-    ]);
-    console.log(`rewards ${rewards}`);
-    console.log(`  challenge window  ${claimDelay}s; next epoch starts at block ${nextFromBlock}`);
-    console.log("  budget (not yet in any epoch)");
-    const tokens = [BASE_MAINNET.usdc, BASE_MAINNET.weth, ...(opts.token ?? []).map((t) => getAddress(t))] as Address[];
-    for (const token of tokens) {
-      const [budget, label] = await Promise.all([
-        client.readContract({ ...rewardsRead, functionName: "budget", args: [token] }),
-        tokenLabel(client, token),
-      ]);
-      console.log(`    ${label.symbol.padEnd(8)} ${formatUnits(budget, label.decimals)}`);
-    }
+    await printRewards(client, rewards, [BASE_MAINNET.usdc, BASE_MAINNET.weth, ...extra]);
+  });
 
-    const now = await chainNow(client);
-    for (const e of await readEpochs(client, rewards)) {
-      console.log(`  epoch ${e.epochId}  blocks ${e.fromBlock}..${e.toBlock}  ${statusOf(e, now)}  ${e.root}`);
+/*//////////////////////////////////////////////////////////////
+                       TOKENS PAIRED WITH AN INDEX
+//////////////////////////////////////////////////////////////*/
+
+const token = program
+  .command("token")
+  .description("a Bankr token's creator income: fee proxies, and handing the income to a DAC");
+
+token
+  .command("show <token>")
+  .description("show a Bankr token's pool, and what an account earns from it")
+  .option("--account <address>", "whose fee share and vesting to show (a creator, or a fee proxy)")
+  .action(async (tokenArg: string, opts: { account?: string }) => {
+    const client = publicClient();
+    const address = getAddress(tokenArg);
+    const [pool, label] = await Promise.all([readTokenPool(client, address), tokenLabel(client, address)]);
+    const quote = await tokenLabel(client, pool.quote);
+
+    console.log(`${label.symbol}  ${address}`);
+    console.log(`  quoted in         ${quote.symbol}  ${pool.quote}`);
+    console.log(`  liquidity         ${pool.locked ? "locked for good" : "NOT locked"}`);
+    console.log(`  pool id           ${pool.poolId}`);
+    if (!opts.account) return;
+
+    const account = getAddress(opts.account);
+    const [share, v] = await Promise.all([readFeeShare(client, pool, account), readVesting(client, address, account)]);
+    console.log(`account ${account}`);
+    console.log(`  fee share         ${percent(share)} of the pool fee`);
+    console.log(`  vesting           ${formatUnits(v.total, label.decimals)} in all, ${formatUnits(v.released, label.decimals)} released, ${formatUnits(v.available, label.decimals)} claimable now`);
+    console.log(`                    cliff ${date(v.cliffAt)}, fully vested ${date(v.endsAt)}`);
+  });
+
+const proxyCommand = token.command("proxy").description("fee proxies: the launch recipient that stands in for a DAC");
+
+proxyCommand
+  .command("create")
+  .description("create a fee proxy owned by you; name its address as the fee recipient when you launch on Bankr")
+  .requiredOption("--module <address>", "the Bankr index module factory")
+  .action(async (opts: { module: string }) => {
+    const module = getAddress(opts.module);
+    const hash = await send(module, encodeFunctionData({ abi: moduleAbi, functionName: "createFeeProxy" }), "fee proxy created");
+    const receipt = await publicClient().getTransactionReceipt({ hash });
+    const [created] = parseEventLogs({ abi: moduleAbi, logs: receipt.logs, eventName: "FeeProxyCreated" });
+    if (!created) throw new Error("no FeeProxyCreated event: is --module the module factory?");
+    console.log(`proxy ${created.args.proxy}`);
+    console.log("launch the token on Bankr with this address as the fee recipient");
+  });
+
+proxyCommand
+  .command("show <proxy>")
+  .description("show who owns a fee proxy and, for a token, what it holds")
+  .option("--token <address>", "a token the proxy earns from")
+  .option("--recipient <address>", "with --token: an account that passes its vested tokens on by allowance")
+  .action(async (proxyArg: string, opts: { token?: string; recipient?: string }) => {
+    const client = publicClient();
+    const proxy = getAddress(proxyArg);
+    const state = await readProxy(client, proxy);
+
+    console.log(`fee proxy ${proxy}`);
+    console.log(`  owner             ${state.owner}${state.attached ? "  (a DAC's deal took it over)" : "  (no DAC attached)"}`);
+    if (!state.attached) console.log(`  allowed DAC       ${state.allowedDac === ZERO ? "none" : state.allowedDac}`);
+    if (!opts.token) return;
+
+    const address = getAddress(opts.token);
+    const [pool, label] = await Promise.all([readTokenPool(client, address), tokenLabel(client, address)]);
+    const [share, v] = await Promise.all([readFeeShare(client, pool, proxy), readVesting(client, address, proxy)]);
+    console.log(`${label.symbol}  ${address}`);
+    console.log(`  fee share         ${percent(share)} of the pool fee`);
+    console.log(`  vesting           ${formatUnits(v.locked, label.decimals)} locked, ${formatUnits(v.available, label.decimals)} claimable now (cliff ${date(v.cliffAt)})`);
+    if (opts.recipient) {
+      const recipient = getAddress(opts.recipient);
+      const [locked, allowance, pullable] = await client.readContract({
+        address: proxy,
+        abi: feeProxyAbi,
+        functionName: "vestingCover",
+        args: [address, recipient],
+      });
+      console.log(`  by allowance from ${recipient}`);
+      console.log(`                    ${formatUnits(locked, label.decimals)} locked there, allowance ${formatUnits(allowance, label.decimals)}, ${formatUnits(pullable, label.decimals)} ready to pull`);
+      if (allowance < locked) console.log(`                    NOT COVERED: ${formatUnits(locked - allowance, label.decimals)} has no allowance`);
     }
+  });
+
+proxyCommand
+  .command("allow <proxy> <dac>")
+  .description("name the DAC that may take the proxy over (the zero address withdraws the offer)")
+  .action(async (proxyArg: string, dacArg: string) => {
+    await send(
+      getAddress(proxyArg),
+      encodeFunctionData({ abi: feeProxyAbi, functionName: "allow", args: [getAddress(dacArg)] }),
+      "DAC allowed",
+    );
+  });
+
+proxyCommand
+  .command("collect <proxy> <token>")
+  .description("claim the proxy's trading fees and vested tokens to its owner (anyone can, until a DAC attaches)")
+  .action(async (proxyArg: string, tokenArg: string) => {
+    const hash = await send(
+      getAddress(proxyArg),
+      encodeFunctionData({ abi: feeProxyAbi, functionName: "collect", args: [getAddress(tokenArg)] }),
+      "collected",
+    );
+    const receipt = await publicClient().getTransactionReceipt({ hash });
+    const [collected] = parseEventLogs({ abi: feeProxyAbi, logs: receipt.logs, eventName: "Collected" });
+    if (collected) {
+      const { quoteFees, tokenFees, vested } = collected.args;
+      console.log(`  fees: ${quoteFees} of the quote token, ${tokenFees} of the token; vested: ${vested} (raw amounts)`);
+    }
+  });
+
+token
+  .command("commit <token>")
+  .description("for a token launched to your own account: the two transactions that commit its income to a fee proxy")
+  .requiredOption("--proxy <address>", "the fee proxy")
+  .requiredOption("--recipient <address>", "the account the token was launched to")
+  .option("--send", "send them now with PRIVATE_KEY, which must be the recipient's")
+  .action(async (tokenArg: string, opts: { proxy: string; recipient: string; send?: boolean }) => {
+    const client = publicClient();
+    const { transactions, feeShare, locked } = await commitTransactions(client, {
+      token: getAddress(tokenArg),
+      proxy: getAddress(opts.proxy),
+      recipient: getAddress(opts.recipient),
+    });
+    console.error(`fee share at the recipient: ${percent(feeShare)}; vested tokens still locked: ${locked}`);
+    if (transactions.length === 0) {
+      console.error("nothing to commit: this account has no fee share and no locked vesting in the token");
+      return;
+    }
+    if (!opts.send) {
+      console.log(JSON.stringify({ transactions }, null, 2));
+      return;
+    }
+    for (const t of transactions) await send(t.to, t.data, t.description);
+  });
+
+token
+  .command("claim <deal>")
+  .description("have a token deal collect its fees and vested tokens and pass them on; anyone can send it")
+  .action(async (dealArg: string) => {
+    await send(getAddress(dealArg), encodeFunctionData({ abi: tokenDealAbi, functionName: "claim" }), "claimed");
   });
 
 /*//////////////////////////////////////////////////////////////
@@ -211,8 +448,8 @@ const epoch = program.command("epoch").description("build, check and publish hol
 
 epoch
   .command("build")
-  .description("work out who held the index since the last epoch and what each is owed")
-  .requiredOption("--rewards <address>", "the index's IndexHolderRewards contract")
+  .description("work out who held the index (or token) since the last epoch and what each is owed")
+  .requiredOption("--rewards <address>", "the deal's IndexHolderRewards contract")
   .requiredOption("--token <address=amount...>", "token and raw amount to distribute; `all` for the whole budget")
   .option("--to-block <n>", "last block of the epoch (default: a few blocks behind the head)")
   .option("--exclude <address...>", "more addresses that are not holders")
@@ -371,6 +608,11 @@ withDeal(proposeCommand.command("invest <amount>").description("put idle USDC of
 withDeal(proposeCommand.command("holder-fee-share <bps>").description("set the share of claimed fees that goes to holders")).action(
   async (bps: string, opts: { deal: string; dry?: boolean }) =>
     propose(getAddress(opts.deal), proposals.setHolderFeeShare(Number(bps)), opts.dry),
+);
+
+withDeal(proposeCommand.command("transfer-proxy <to>").description("token deals: hand the fee proxy and its income to another address")).action(
+  async (to: string, opts: { deal: string; dry?: boolean }) =>
+    propose(getAddress(opts.deal), proposals.transferProxy(getAddress(to)), opts.dry),
 );
 
 const proposal = program.command("proposal").description("vote on and execute a deal's proposals");

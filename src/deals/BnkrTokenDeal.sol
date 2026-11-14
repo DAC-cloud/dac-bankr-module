@@ -1,0 +1,275 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {DealManagementProposal} from "dac-cloud/kernel/governance/DealManagementProposal.sol";
+import {DealParams, ProposalParams, VotingConfig} from "dac-cloud/interfaces/Structs.sol";
+import {DACErrorsLib} from "dac-cloud/interfaces/DACErrorsLib.sol";
+import {IIndexFactory, PoolKey} from "../bankr/IBankr.sol";
+import {IDopplerFees, IDopplerToken, DopplerPool} from "../bankr/IDoppler.sol";
+import {BnkrFeeProxy} from "../token/BnkrFeeProxy.sol";
+import {BankrAddresses, TokenDealConfig, BnkrProposalType, BnkrDealMessage} from "../BnkrIndexTypes.sol";
+import {BnkrRewardsDealBase} from "./BnkrRewardsDealBase.sol";
+
+interface IFeeProxyRegistry {
+    function isFeeProxy(address proxy) external view returns (bool);
+}
+
+interface IWrappedMainToken {
+    function underlying() external view returns (address);
+    function wrap(uint256 amount) external returns (uint256 wrappedAmount);
+}
+
+/// @title BnkrTokenDeal
+/// @notice Brings a Bankr token's creator income under DAC governance: the
+///         creator's share of the trading fees, and the vested allocation.
+///
+///         The income sits behind a fee proxy (`BnkrFeeProxy`) whose owner named
+///         this DAC. The deal takes the proxy over in the same transaction in
+///         which the DAC approves it, and only if the proxy then holds what the
+///         terms promised. Before that nothing has moved, so a deal the DAC
+///         turns down leaves nothing to undo.
+///
+///         What the deal earns:
+///           trading fees   paid in the token and in the index it is paired
+///                          with. A governed share goes to the token's holders;
+///                          the rest goes to the DAC treasury.
+///           vested tokens  all of them go to the DAC treasury.
+///
+///         When the DAC's main token wraps this token (a DAC created on the
+///         token itself), the treasury's part of the token is wrapped first: in
+///         such a DAC the wrapped token is what agent rewards are paid from.
+contract BnkrTokenDeal is BnkrRewardsDealBase {
+    using SafeERC20 for IERC20;
+
+    enum Status {
+        PENDING,
+        ACTIVE
+    }
+
+    uint256 internal constant WAD = 1e18;
+
+    IIndexFactory public immutable INDEX_FACTORY;
+    IDopplerFees public immutable FEES;
+
+    /// The token whose creator income this deal takes. Its holders are the ones `rewards` pays.
+    address public token;
+    BnkrFeeProxy public proxy;
+    /// The Bankr index the token's pool is quoted in. Half of the fees arrive in it.
+    address public index;
+    uint256 public feeShare;
+    address public vestingRecipient;
+    uint256 public vestingLocked;
+    /// True when the DAC's main token is this token, wrapped.
+    bool public mainTokenWrapsToken;
+    Status public status;
+
+    event TokenBound(address indexed token, address indexed proxy, address indexed rewards);
+    event Activated(address indexed token, address indexed proxy);
+    event VestedClaimed(uint256 amount);
+    event ProxyTransferred(address indexed to);
+
+    error NotAFeeProxy();
+    error PairMismatch();
+    error FeeShareMissing();
+    error VestingMissing();
+    error VestingNotCovered();
+    error ProxyNotOwned();
+
+    constructor(BankrAddresses memory a) BnkrRewardsDealBase(a.rewardsFactory) {
+        INDEX_FACTORY = IIndexFactory(a.factory);
+        FEES = IDopplerFees(a.dopplerFees);
+    }
+
+    /// @notice The DAC's main token when it is this token, wrapped; zero
+    ///         otherwise. Whoever works out holder rewards counts a balance of
+    ///         it as a balance of the token: wrapping to vote must not cost a
+    ///         holder their rewards.
+    function wrappedToken() external view returns (address) {
+        return mainTokenWrapsToken ? mainTokenAddr : address(0);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                               DEAL CREATION
+    //////////////////////////////////////////////////////////////*/
+
+    function _beforeInitialize(DealParams calldata params, VotingConfig calldata) internal pure override {
+        // The deal brings income in; it has no use for DAC capital.
+        require(params.fundingAmount == 0, DACErrorsLib.ConfigMismatchParams());
+    }
+
+    function _afterInitialize(DealParams calldata params, VotingConfig calldata) internal override {
+        TokenDealConfig memory c = abi.decode(params.dealConfig, (TokenDealConfig));
+
+        // Only a proxy this module made: its code is what guarantees that the
+        // previous owner keeps no way back in.
+        require(IFeeProxyRegistry(moduleFactory).isFeeProxy(c.proxy), NotAFeeProxy());
+        require(c.feeShare > 0 && c.feeShare <= WAD, DACErrorsLib.ConfigMismatchParams());
+        _requirePair(c.token, c.index);
+
+        token = c.token;
+        proxy = BnkrFeeProxy(payable(c.proxy));
+        index = c.index;
+        feeShare = c.feeShare;
+        vestingRecipient = c.vestingRecipient;
+        vestingLocked = c.vestingLocked;
+
+        // A native DAC's main token has no `underlying`, hence the try.
+        try IWrappedMainToken(mainTokenAddr).underlying() returns (address underlying) {
+            mainTokenWrapsToken = underlying == c.token;
+        } catch {}
+
+        address r = address(_setUpRewards(c.token, c.holderFeeShareBps, c.claimDelay));
+
+        managedEntity = c.token;
+        _registerRelatedContract(c.token, bytes32("TOKEN"), false, true);
+        _registerRelatedContract(c.proxy, bytes32("FEE_PROXY"), false, true);
+        // Controlled: main token passing through here on its way to the treasury
+        // must not count as votable supply, nor be delegated.
+        _registerRelatedContract(address(this), bytes32("TOKEN_DEAL"), true, false);
+
+        emit TokenBound(c.token, c.proxy, r);
+    }
+
+    /// @dev The token must trade in a Doppler pool that is quoted in a Bankr
+    ///      index and whose liquidity is locked for good.
+    function _requirePair(address token_, address index_) internal view returns (bytes32 poolId) {
+        (address numeraire,,,, uint8 poolStatus, PoolKey memory key,) = FEES.getState(token_);
+        require(
+            numeraire == index_ && poolStatus == DopplerPool.STATUS_LOCKED && INDEX_FACTORY.isVault(index_),
+            PairMismatch()
+        );
+        return DopplerPool.id(key);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                                ACTIVATION
+    //////////////////////////////////////////////////////////////*/
+
+    // The kernel creates the approval proposal exactly once, so everything here
+    // is a plain state check: nothing that depends on prices can revert it.
+    function _beforeApprove(uint256 trancheId) internal override {
+        if (trancheId != 0) return;
+        require(status == Status.PENDING, DACErrorsLib.NotAllowed());
+        status = Status.ACTIVE;
+
+        // Reverts unless the proxy's owner named this DAC. A deal that follows
+        // an earlier one is simply handed the proxy and owns it already.
+        if (proxy.owner() != address(this)) proxy.attach(id);
+
+        bytes32 poolId = _requirePair(token, index);
+        require(FEES.getShares(poolId, address(proxy)) >= feeShare, FeeShareMissing());
+
+        address recipient = vestingRecipient;
+        if (recipient == address(0)) {
+            (uint256 total, uint256 released) = IDopplerToken(token).vestingOf(address(proxy), 0);
+            require(total - released >= vestingLocked, VestingMissing());
+        } else {
+            // The account still holds the vesting; its allowance to the proxy has
+            // to cover all that is locked, and no more than was ever allocated.
+            (uint256 total,) = IDopplerToken(token).vestingOf(recipient, 0);
+            (uint256 locked, uint256 allowance,) = proxy.vestingCover(token, recipient);
+            require(locked >= vestingLocked, VestingMissing());
+            require(allowance >= locked && allowance <= total, VestingNotCovered());
+        }
+
+        emit Activated(token, address(proxy));
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                                  INCOME
+    //////////////////////////////////////////////////////////////*/
+
+    /// @notice Collects the trading fees and the vested tokens the proxy is owed
+    ///         and passes them on. Anyone may call it: every destination is fixed.
+    function claim() external nonReentrant {
+        require(status == Status.ACTIVE, DACErrorsLib.NotAllowed());
+        BnkrFeeProxy p = proxy;
+        // Once the DAC has handed the proxy on, its income is no longer this deal's.
+        require(p.owner() == address(this), ProxyNotOwned());
+
+        (address quote, uint256 quoteFees, uint256 tokenFees, uint256 vested) = p.collect(token);
+        if (vestingRecipient != address(0)) vested += p.pullVested(token, vestingRecipient);
+
+        _distribute(quote, quoteFees, 0);
+        _distribute(token, tokenFees, vested);
+        if (vested > 0) emit VestedClaimed(vested);
+    }
+
+    /// @dev `fees` are shared with the holders; `vested` goes to the treasury whole.
+    function _distribute(address currency, uint256 fees, uint256 vested) internal {
+        if (fees == 0 && vested == 0) return;
+
+        uint256 feesToTreasury = _shareWithHolders(currency, fees);
+        uint256 toTreasury = feesToTreasury + vested;
+        if (currency == token && mainTokenWrapsToken && toTreasury > 0) {
+            IERC20(currency).forceApprove(mainTokenAddr, toTreasury);
+            _returnToTreasury(mainTokenAddr, IWrappedMainToken(mainTokenAddr).wrap(toTreasury));
+        } else {
+            _returnToTreasury(currency, toTreasury);
+        }
+
+        if (fees > 0) emit FeesClaimed(currency, fees, fees - feesToTreasury, feesToTreasury);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                          STAKED-AGENT GOVERNANCE
+    //////////////////////////////////////////////////////////////*/
+
+    function _isModuleProposal(bytes4 typ) internal pure returns (bool) {
+        return typ == BnkrProposalType.TRANSFER_PROXY || _isRewardsProposal(typ);
+    }
+
+    function _checkStackedAgentProposalSupported(ProposalParams calldata params) internal pure override returns (bool) {
+        return _isModuleProposal(params.typ);
+    }
+
+    function _beforeCreateProposal(ProposalParams calldata params) internal view override {
+        if (!_isModuleProposal(params.typ)) return;
+        require(status == Status.ACTIVE, DACErrorsLib.NotAllowed());
+
+        if (params.typ == BnkrProposalType.TRANSFER_PROXY) {
+            require(params.target != address(0), DACErrorsLib.NotAllowed());
+        } else {
+            _checkRewardsProposal(params);
+        }
+    }
+
+    function _executeModuleManagementProposal(DealManagementProposal proposal) internal override {
+        bytes4 typ = proposal.typ();
+        require(status == Status.ACTIVE, DACErrorsLib.NotAllowed());
+
+        if (typ == BnkrProposalType.TRANSFER_PROXY) {
+            _transferProxy(proposal.target());
+        } else {
+            require(_executeRewardsProposal(typ, proposal), DACErrorsLib.UnsupportedProposal());
+        }
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                            DAC-LEVEL MESSAGES
+    //////////////////////////////////////////////////////////////*/
+
+    // Reached through a DAC `DEAL_MESSAGE` proposal; see BnkrIndexDealBase for
+    // the pattern. Returning false makes the kernel reject the message.
+    function _onMessageDeal(bytes4 kind, bytes calldata data) internal override returns (bool) {
+        if (status != Status.ACTIVE) return false;
+
+        if (kind == BnkrDealMessage.TRANSFER_PROXY) {
+            _transferProxy(abi.decode(data, (address)));
+        } else if (kind == BnkrDealMessage.CANCEL_EPOCH) {
+            _cancelEpoch(abi.decode(data, (uint256)));
+        } else {
+            return false;
+        }
+        return true;
+    }
+
+    /// @dev Hands the proxy, and with it all future income, to `to`: a deal that
+    ///      follows this one, or anybody the DAC chooses.
+    function _transferProxy(address to) internal {
+        proxy.transferOwnership(to);
+        emit ProxyTransferred(to);
+    }
+}

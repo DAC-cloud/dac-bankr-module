@@ -89,3 +89,66 @@ export const vaultAbi = parseAbi([
   "function circulatingSupply() view returns (uint256)",
   "event Transfer(address indexed from, address indexed to, uint256 value)",
 ]);
+
+/** BnkrTokenDeal (src/deals/BnkrTokenDeal.sol): what differs from an index deal. */
+export const tokenDealAbi = parseAbi([
+  "function status() view returns (uint8)",
+  "function token() view returns (address)",
+  "function proxy() view returns (address)",
+  "function index() view returns (address)",
+  "function feeShare() view returns (uint256)",
+  "function vestingRecipient() view returns (address)",
+  "function vestingLocked() view returns (uint256)",
+  "function mainTokenWrapsToken() view returns (bool)",
+  "function wrappedToken() view returns (address)",
+  "function dac() view returns (address)",
+  "function rewards() view returns (address)",
+  "function holderFeeShareBps() view returns (uint16)",
+  "function pendingPool() view returns (uint256)",
+  "function claim()",
+]);
+
+/** BnkrFeeProxy (src/token/BnkrFeeProxy.sol). */
+export const feeProxyAbi = parseAbi([
+  "function owner() view returns (address)",
+  "function allowedDac() view returns (address)",
+  "function attached() view returns (bool)",
+  "function vestedForwarded(address token) view returns (uint256)",
+  "function vestingCover(address token, address recipient) view returns (uint256 locked, uint256 allowance, uint256 pullable)",
+  "function allow(address dac)",
+  "function transferOwnership(address to)",
+  "function collect(address token) returns (address quote, uint256 quoteFees, uint256 tokenFees, uint256 vested)",
+  "function pullVested(address token, address recipient) returns (uint256 amount)",
+  "event Collected(address indexed token, address indexed quote, uint256 quoteFees, uint256 tokenFees, uint256 vested)",
+  "event VestedPulled(address indexed token, address indexed recipient, uint256 amount)",
+]);
+
+/** BnkrIndexModuleFactory: the part that makes fee proxies. */
+export const moduleAbi = parseAbi([
+  "function createFeeProxy() returns (address proxy)",
+  "function isFeeProxy(address proxy) view returns (bool)",
+  "event FeeProxyCreated(address indexed proxy, address indexed creator)",
+]);
+
+/** Doppler's pool initializer, where a Bankr token's creator fee share lives. */
+export const dopplerFeesAbi = parseAbi([
+  "struct PoolKey { address currency0; address currency1; uint24 fee; int24 tickSpacing; address hooks; }",
+  "function getState(address asset) view returns (address numeraire, uint256 totalTokensOnBondingCurve, address dopplerHook, bytes graduationDopplerHookCalldata, uint8 status, PoolKey poolKey, int24 farTick)",
+  "function getShares(bytes32 poolId, address beneficiary) view returns (uint256)",
+  "function updateBeneficiary(bytes32 poolId, address newBeneficiary)",
+  "function collectFees(bytes32 poolId) returns (uint128 fees0, uint128 fees1)",
+]);
+
+/** A token launched through Doppler: its built-in vesting. */
+export const dopplerTokenAbi = parseAbi([
+  "function vestingStart() view returns (uint256)",
+  "function vestingSchedules(uint256 scheduleId) view returns (uint64 cliff, uint64 duration)",
+  "function vestingOf(address beneficiary, uint256 scheduleId) view returns (uint256 totalAmount, uint256 releasedAmount)",
+  "function computeAvailableVestedAmount(address beneficiary) view returns (uint256)",
+]);
+
+/** The kernel's DACCell: only what the tooling reads. */
+export const dacAbi = parseAbi([
+  "function getAssetController() view returns (address)",
+  "function getMainToken() view returns (address)",
+]);

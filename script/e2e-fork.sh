@@ -103,7 +103,7 @@ UPLOAD_TOKEN=e2e-token cli epoch upload "$EPOCH" --api "$API"
 
 echo
 echo "=== the agents publish it by proposal"
-PROPOSAL_ID=$(PRIVATE_KEY=$AGENT_KEY cli epoch propose "$EPOCH" --deal "$DEAL" | tee /dev/stderr | sed -n 's/^proposal id //p')
+PROPOSAL_ID=$(PRIVATE_KEY=$AGENT_KEY cli epoch propose "$EPOCH" --deal "$DEAL" | tee >(cat >&2) | sed -n 's/^proposal id //p')
 tick
 PRIVATE_KEY=$AGENT_KEY cli proposal vote "$DEAL" "$PROPOSAL_ID"
 PRIVATE_KEY=$AGENT_KEY cli proposal execute "$DEAL" "$PROPOSAL_ID"

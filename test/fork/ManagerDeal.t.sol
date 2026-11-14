@@ -25,6 +25,7 @@ import {
     BnkrDealMessage
 } from "../../src/BnkrIndexTypes.sol";
 import {BnkrIndexDealBase} from "../../src/deals/BnkrIndexDealBase.sol";
+import {BnkrRewardsDealBase} from "../../src/deals/BnkrRewardsDealBase.sol";
 import {BnkrIndexManagerDeal} from "../../src/deals/BnkrIndexManagerDeal.sol";
 import {IndexHolderRewards} from "../../src/rewards/IndexHolderRewards.sol";
 import {Merkle} from "../base/Merkle.sol";
@@ -525,13 +526,13 @@ contract ManagerDealTest is BnkrFixture {
         // Money the deal does not have.
         _expectCreateRevert(
             ProposalParams({typ: BnkrProposalType.INVEST, target: address(0), i: bytes32(uint256(1e6)), data: ""}),
-            BnkrIndexDealBase.InsufficientIdleBalance.selector
+            BnkrRewardsDealBase.InsufficientIdleBalance.selector
         );
         _expectCreateRevert(
             ProposalParams({
                 typ: BnkrProposalType.FUND_REWARDS, target: address(USDC), i: bytes32(uint256(100e6)), data: ""
             }),
-            BnkrIndexDealBase.InsufficientIdleBalance.selector
+            BnkrRewardsDealBase.InsufficientIdleBalance.selector
         );
 
         // A rewards epoch that hands out more than the holders' budget holds.
@@ -778,7 +779,7 @@ contract ManagerDealTest is BnkrFixture {
         assertEq(deal_.pendingInvestment(), 0);
         assertGt(deal_.investedShares(), 300e18);
 
-        vm.expectRevert(BnkrIndexDealBase.NothingToDo.selector);
+        vm.expectRevert(BnkrRewardsDealBase.NothingToDo.selector);
         deal_.invest();
     }
 

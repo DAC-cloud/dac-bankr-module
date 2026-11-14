@@ -1,0 +1,556 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import "forge-std/Test.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {TokenFixture} from "./TokenFixture.sol";
+import {DealParams, ProposalParams} from "dac-cloud/interfaces/Structs.sol";
+import {IDealCell} from "dac-cloud/interfaces/IDealCell.sol";
+import {Deal} from "dac-cloud/kernel/Deal.sol";
+import {DACErrorsLib} from "dac-cloud/interfaces/DACErrorsLib.sol";
+import {DACManagementProposalType} from "dac-cloud/kernel/governance/DACManagementProposals.sol";
+import {TokenDealConfig, BnkrDealType, BnkrProposalType, BnkrDealMessage} from "../../src/BnkrIndexTypes.sol";
+import {BnkrTokenDeal} from "../../src/deals/BnkrTokenDeal.sol";
+import {BnkrFeeProxy} from "../../src/token/BnkrFeeProxy.sol";
+import {IndexHolderRewards} from "../../src/rewards/IndexHolderRewards.sol";
+import {IDopplerToken, BankrLaunch} from "../../script/common/BankrLaunch.sol";
+import {Merkle} from "../base/Merkle.sol";
+
+/// @notice The token deal against live Doppler and Bankr contracts, in a DAC
+///         whose main token is its own. A creator launches a token to a fee
+///         proxy; the DAC takes the proxy over and governs what it earns.
+contract TokenDealTest is TokenFixture {
+    address keeper = makeAddr("keeper");
+    address holder = makeAddr("holder");
+
+    BnkrFeeProxy proxy;
+    IDopplerToken token;
+    address tokenAddr;
+    address treasury;
+    /// Index tokens bought up front: the index needs fresh prices, the token's pool does not.
+    uint256 indexHeld;
+
+    DealHandle h;
+    BnkrTokenDeal deal_;
+    IndexHolderRewards rewards;
+
+    function setUp() public {
+        setUpModule();
+        setUpTrader();
+        treasury = dac.getAssetController();
+
+        proxy = createProxy(creator);
+        token = launchFor(address(proxy), "COMM");
+        tokenAddr = address(token);
+        indexHeld = buyIndex(900e6);
+        // Let the launch protections run out (80% opening fee, 2% balance cap).
+        skip(10 minutes);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                                 HELPERS
+    //////////////////////////////////////////////////////////////*/
+
+    function _createDeal(TokenDealConfig memory c) internal {
+        h = createDeal(tokenDealParams(c));
+        deal_ = BnkrTokenDeal(h.dealAddr);
+        rewards = deal_.rewards();
+        stakeToDeal(agent, h.dealCell, 10_000);
+    }
+
+    function _allow() internal {
+        vm.prank(creator);
+        proxy.allow(address(dac));
+    }
+
+    function _activate() internal {
+        voteAndExecuteDacProposal(h.approvalProposalId);
+    }
+
+    function _activeDeal() internal {
+        _createDeal(proxyLaunchConfig(tokenAddr, address(proxy)));
+        _allow();
+        _activate();
+    }
+
+    /// @dev Trades a third of the index bought in `setUp`, both ways.
+    function _trade() internal returns (uint256 indexIn, uint256 tokenSold) {
+        indexIn = indexHeld / 3;
+        tokenSold = tradeBothWays(tokenAddr, indexIn);
+    }
+
+    function _expectCreateRevert(TokenDealConfig memory c, bytes4 err) internal {
+        DealParams memory p = tokenDealParams(c);
+        vm.expectRevert(err);
+        vm.prank(agent);
+        dealManager.createDealProposal(p);
+    }
+
+    function _expectActivationRevert(bytes4 err) internal {
+        voteDacProposal(h.approvalProposalId, true);
+        vm.expectRevert(err);
+        dac.executeDACProposal(h.approvalProposalId);
+    }
+
+    /// @dev A second token, launched to the creator's own account the usual way.
+    function _launchToCreator() internal returns (IDopplerToken t) {
+        t = launchFor(creator, "OWN");
+        skip(10 minutes);
+    }
+
+    function _allowanceConfig(address t) internal view returns (TokenDealConfig memory c) {
+        c = proxyLaunchConfig(t, address(proxy));
+        c.vestingRecipient = creator;
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                              FULL LIFECYCLE
+    //////////////////////////////////////////////////////////////*/
+
+    function test_lifecycle_attachFeesVestingRewards() public {
+        // 1. Before any DAC is involved the creator is paid.
+        (uint256 indexIn,) = _trade();
+        proxy.collect(tokenAddr);
+        assertApproxEqRel(bal(BBULL, creator), indexIn * 665 / 100_000, 0.1e18);
+        uint256 creatorIndex = bal(BBULL, creator);
+        uint256 creatorToken = token.balanceOf(creator);
+
+        // 2. An agent proposes the deal. The creator has not named this DAC, so
+        //    the DAC cannot activate it, and nothing has changed hands.
+        _createDeal(proxyLaunchConfig(tokenAddr, address(proxy)));
+        assertEq(uint8(deal_.status()), uint8(BnkrTokenDeal.Status.PENDING));
+        assertEq(rewards.index(), tokenAddr);
+        assertFalse(deal_.mainTokenWrapsToken());
+        _expectActivationRevert(BnkrFeeProxy.NotADealOfTheAllowedDac.selector);
+        assertEq(proxy.owner(), creator);
+
+        // 3. The creator names the DAC; the same approval now takes the proxy over.
+        _allow();
+        dac.executeDACProposal(h.approvalProposalId);
+        assertEq(uint8(deal_.status()), uint8(BnkrTokenDeal.Status.ACTIVE));
+        assertEq(proxy.owner(), address(deal_));
+        assertTrue(proxy.attached());
+
+        // 4. Trading fees: a fifth to the token's holders, the rest to the treasury, in kind.
+        (indexIn,) = _trade();
+        vm.prank(keeper);
+        deal_.claim();
+        uint256 indexToHolders = bal(BBULL, address(rewards));
+        uint256 indexToTreasury = bal(BBULL, treasury);
+        uint256 tokenToHolders = token.balanceOf(address(rewards));
+        uint256 tokenToTreasury = token.balanceOf(treasury);
+        assertApproxEqRel(indexToHolders + indexToTreasury, indexIn * 665 / 100_000, 0.1e18);
+        assertApproxEqAbs(indexToHolders, (indexToHolders + indexToTreasury) / 5, 1);
+        assertApproxEqAbs(tokenToHolders, (tokenToHolders + tokenToTreasury) / 5, 1);
+        assertGt(tokenToTreasury, 0);
+        // Returned through the DealCell: this is what an evaluator counts as revenue.
+        assertEq(IDealCell(h.dealCell).getReturnedCapital(BBULL), indexToTreasury);
+        assertEq(IDealCell(h.dealCell).getReturnedCapital(tokenAddr), tokenToTreasury);
+        // Nothing stays on the deal or the proxy, and the creator earns nothing more.
+        assertEq(bal(BBULL, address(deal_)) + token.balanceOf(address(deal_)), 0);
+        assertEq(bal(BBULL, address(proxy)) + token.balanceOf(address(proxy)), 0);
+        assertEq(bal(BBULL, creator), creatorIndex);
+        assertEq(token.balanceOf(creator), creatorToken);
+
+        // 5. The vested allocation goes to the treasury whole.
+        vm.warp(token.vestingStart() + 30 days);
+        deal_.claim();
+        assertEq(token.balanceOf(treasury) - tokenToTreasury, BankrLaunch.VESTED * 30 / 365);
+        assertEq(token.balanceOf(address(rewards)), tokenToHolders);
+
+        // 6. The holders' share is paid out by a Merkle epoch, like for an index.
+        skipBlocks(10);
+        bytes32[] memory leaves = new bytes32[](2);
+        leaves[0] = Merkle.leaf(holder, BBULL, indexToHolders);
+        leaves[1] = Merkle.leaf(holder, tokenAddr, tokenToHolders);
+        address[] memory tokens = new address[](2);
+        tokens[0] = BBULL;
+        tokens[1] = tokenAddr;
+        uint256[] memory totals = new uint256[](2);
+        totals[0] = indexToHolders;
+        totals[1] = tokenToHolders;
+        passAgentProposal(
+            h.dealAddr,
+            ProposalParams({
+                typ: BnkrProposalType.PUBLISH_EPOCH,
+                target: address(0),
+                i: 0,
+                data: abi.encode(Merkle.root(leaves), uint64(block.number - 1), tokens, totals, "ipfs://allocations")
+            })
+        );
+        skip(1 days + 1);
+        IndexHolderRewards.Claim[] memory claims = new IndexHolderRewards.Claim[](2);
+        claims[0] = IndexHolderRewards.Claim(1, holder, BBULL, indexToHolders, Merkle.proof(leaves, 0));
+        claims[1] = IndexHolderRewards.Claim(1, holder, tokenAddr, tokenToHolders, Merkle.proof(leaves, 1));
+        vm.prank(keeper);
+        rewards.claim(claims);
+        assertEq(bal(BBULL, holder), indexToHolders);
+        assertEq(token.balanceOf(holder), tokenToHolders);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                                 CREATION
+    //////////////////////////////////////////////////////////////*/
+
+    function test_create_recordsTheTerms() public {
+        _createDeal(proxyLaunchConfig(tokenAddr, address(proxy)));
+
+        assertEq(deal_.token(), tokenAddr);
+        assertEq(address(deal_.proxy()), address(proxy));
+        assertEq(deal_.index(), BBULL);
+        assertEq(deal_.feeShare(), CREATOR_SHARE);
+        assertEq(deal_.vestingRecipient(), address(0));
+        assertEq(deal_.vestingLocked(), BankrLaunch.VESTED);
+        assertEq(deal_.holderFeeShareBps(), 2_000);
+        assertEq(rewards.claimDelay(), 1 days);
+        assertEq(deal_.managedEntity(), tokenAddr);
+        assertEq(deal_.moduleFactory(), address(module));
+    }
+
+    function test_create_refusesAnAddressThatIsNotAModuleProxy() public {
+        TokenDealConfig memory c = proxyLaunchConfig(tokenAddr, creator);
+        _expectCreateRevert(c, BnkrTokenDeal.NotAFeeProxy.selector);
+    }
+
+    function test_create_refusesATokenNotPairedWithTheIndex() public {
+        TokenDealConfig memory c = proxyLaunchConfig(tokenAddr, address(proxy));
+        c.index = BSTACK;
+        _expectCreateRevert(c, BnkrTokenDeal.PairMismatch.selector);
+
+        // A token Doppler has no pool for.
+        c = proxyLaunchConfig(address(USDC), address(proxy));
+        _expectCreateRevert(c, BnkrTokenDeal.PairMismatch.selector);
+    }
+
+    function test_create_refusesBadTerms() public {
+        TokenDealConfig memory c = proxyLaunchConfig(tokenAddr, address(proxy));
+        c.feeShare = 0;
+        _expectCreateRevert(c, DACErrorsLib.ConfigMismatchParams.selector);
+
+        c = proxyLaunchConfig(tokenAddr, address(proxy));
+        c.feeShare = 1e18 + 1;
+        _expectCreateRevert(c, DACErrorsLib.ConfigMismatchParams.selector);
+
+        c = proxyLaunchConfig(tokenAddr, address(proxy));
+        c.holderFeeShareBps = 5_001;
+        _expectCreateRevert(c, DACErrorsLib.ConfigMismatchParams.selector);
+    }
+
+    function test_create_takesNoFunding() public {
+        DealParams memory p =
+            dealParams(BnkrDealType.BNKR_TOKEN, abi.encode(proxyLaunchConfig(tokenAddr, address(proxy))), 100e6);
+        vm.expectRevert(DACErrorsLib.ConfigMismatchParams.selector);
+        vm.prank(agent);
+        dealManager.createDealProposal(p);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                                ACTIVATION
+    //////////////////////////////////////////////////////////////*/
+
+    function test_activate_requiresTheFeeShare() public {
+        // Launched to the creator's own account; the fee rights never moved to the proxy.
+        IDopplerToken own = _launchToCreator();
+        TokenDealConfig memory c = proxyLaunchConfig(address(own), address(proxy));
+        c.vestingLocked = 0;
+        _createDeal(c);
+        _allow();
+
+        _expectActivationRevert(BnkrTokenDeal.FeeShareMissing.selector);
+        // The whole approval rolled back, the takeover included.
+        assertEq(proxy.owner(), creator);
+        assertFalse(proxy.attached());
+    }
+
+    function test_activate_requiresTheVesting() public {
+        // The fee rights are there, but the vesting is with the creator, not the proxy.
+        IDopplerToken own = _launchToCreator();
+        bytes32 id = poolId(address(own));
+        vm.prank(creator);
+        FEES.updateBeneficiary(id, address(proxy));
+        _createDeal(proxyLaunchConfig(address(own), address(proxy)));
+        _allow();
+
+        _expectActivationRevert(BnkrTokenDeal.VestingMissing.selector);
+    }
+
+    function test_activate_feesOnlyWhenTheTermsAskForNoVesting() public {
+        IDopplerToken own = _launchToCreator();
+        bytes32 id = poolId(address(own));
+        vm.prank(creator);
+        FEES.updateBeneficiary(id, address(proxy));
+        TokenDealConfig memory c = proxyLaunchConfig(address(own), address(proxy));
+        c.vestingLocked = 0;
+        _createDeal(c);
+        _allow();
+
+        _activate();
+        assertEq(uint8(deal_.status()), uint8(BnkrTokenDeal.Status.ACTIVE));
+    }
+
+    function test_activate_onlyOnce() public {
+        _activeDeal();
+        assertEq(uint8(deal_.status()), uint8(BnkrTokenDeal.Status.ACTIVE));
+        // The kernel never repeats the approval; the proxy would refuse a second takeover anyway.
+        vm.expectRevert(BnkrFeeProxy.AlreadyAttached.selector);
+        vm.prank(address(deal_));
+        proxy.attach(h.dealId);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                     EXISTING TOKEN: THE ALLOWANCE ROUTE
+    //////////////////////////////////////////////////////////////*/
+
+    function test_allowance_feesAndVestingReachTheTreasury() public {
+        IDopplerToken own = _launchToCreator();
+        address ownAddr = address(own);
+        bytes32 id = poolId(ownAddr);
+
+        // The creator's two ordinary transactions.
+        vm.startPrank(creator);
+        FEES.updateBeneficiary(id, address(proxy));
+        IERC20(ownAddr).approve(address(proxy), BankrLaunch.VESTED);
+        vm.stopPrank();
+
+        _createDeal(_allowanceConfig(ownAddr));
+        _allow();
+        _activate();
+
+        tradeBothWays(ownAddr, indexHeld / 3);
+        vm.warp(own.vestingStart() + 30 days);
+        uint256 creatorHeld = own.balanceOf(creator);
+        deal_.claim();
+
+        uint256 vested = BankrLaunch.VESTED * 30 / 365;
+        uint256 toHolders = own.balanceOf(address(rewards));
+        // The treasury got the vested tokens whole plus its four fifths of the fees.
+        assertGt(toHolders, 0);
+        assertApproxEqAbs(own.balanceOf(treasury), vested + toHolders * 4, 4);
+        assertEq(own.balanceOf(creator), creatorHeld);
+        assertGt(bal(BBULL, treasury), 0);
+    }
+
+    function test_allowance_activationNeedsTheWholeRemainderCovered() public {
+        IDopplerToken own = _launchToCreator();
+        address ownAddr = address(own);
+        bytes32 id = poolId(ownAddr);
+        vm.startPrank(creator);
+        FEES.updateBeneficiary(id, address(proxy));
+        IERC20(ownAddr).approve(address(proxy), BankrLaunch.VESTED - 1);
+        vm.stopPrank();
+        _createDeal(_allowanceConfig(ownAddr));
+        _allow();
+
+        _expectActivationRevert(BnkrTokenDeal.VestingNotCovered.selector);
+
+        // An unlimited approval is not accepted either: the pull would refuse it later.
+        vm.prank(creator);
+        IERC20(ownAddr).approve(address(proxy), type(uint256).max);
+        vm.expectRevert(BnkrTokenDeal.VestingNotCovered.selector);
+        dac.executeDACProposal(h.approvalProposalId);
+
+        vm.prank(creator);
+        IERC20(ownAddr).approve(address(proxy), BankrLaunch.VESTED);
+        dac.executeDACProposal(h.approvalProposalId);
+        assertEq(uint8(deal_.status()), uint8(BnkrTokenDeal.Status.ACTIVE));
+    }
+
+    function test_allowance_withdrawnLaterTheFeesStillCome() public {
+        IDopplerToken own = _launchToCreator();
+        address ownAddr = address(own);
+        bytes32 id = poolId(ownAddr);
+        vm.startPrank(creator);
+        FEES.updateBeneficiary(id, address(proxy));
+        IERC20(ownAddr).approve(address(proxy), BankrLaunch.VESTED);
+        vm.stopPrank();
+        _createDeal(_allowanceConfig(ownAddr));
+        _allow();
+        _activate();
+
+        // The creator goes back on the vesting. The fee rights cannot be taken back.
+        vm.prank(creator);
+        IERC20(ownAddr).approve(address(proxy), 0);
+        tradeBothWays(ownAddr, indexHeld / 3);
+        vm.warp(own.vestingStart() + 30 days);
+        deal_.claim();
+
+        uint256 toHolders = own.balanceOf(address(rewards));
+        assertGt(toHolders, 0);
+        assertApproxEqAbs(own.balanceOf(treasury), toHolders * 4, 4); // fees only
+        (uint256 locked, uint256 allowance,) = proxy.vestingCover(ownAddr, creator);
+        assertGt(locked, 0);
+        assertEq(allowance, 0);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                                  INCOME
+    //////////////////////////////////////////////////////////////*/
+
+    function test_claim_onlyWhileActive() public {
+        _createDeal(proxyLaunchConfig(tokenAddr, address(proxy)));
+        vm.expectRevert(DACErrorsLib.NotAllowed.selector);
+        deal_.claim();
+    }
+
+    function test_claim_nobodyCanPushIncomePastTheSplit() public {
+        _activeDeal();
+        _trade();
+        vm.warp(token.vestingStart() + 30 days);
+
+        // Once a deal owns the proxy, only the deal can make it pay out...
+        vm.expectRevert(BnkrFeeProxy.NotOwner.selector);
+        vm.prank(stranger);
+        proxy.collect(tokenAddr);
+
+        // ...and vested tokens released ahead of the claim are still vested tokens.
+        vm.prank(stranger);
+        token.releaseFor(address(proxy), 0);
+        deal_.claim();
+
+        uint256 toHolders = token.balanceOf(address(rewards));
+        assertGt(toHolders, 0);
+        assertApproxEqAbs(token.balanceOf(treasury), BankrLaunch.VESTED * 30 / 365 + toHolders * 4, 4);
+    }
+
+    function test_claim_withNothingNewDoesNothing() public {
+        _activeDeal();
+        deal_.claim();
+        assertEq(bal(BBULL, treasury), 0);
+        assertEq(token.balanceOf(treasury), 0);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                          STAKED-AGENT GOVERNANCE
+    //////////////////////////////////////////////////////////////*/
+
+    function test_proposal_holderShareAndFunding() public {
+        _activeDeal();
+
+        passAgentProposal(
+            h.dealAddr,
+            ProposalParams({
+                typ: BnkrProposalType.SET_HOLDER_FEE_SHARE, target: address(0), i: bytes32(uint256(5_000)), data: ""
+            })
+        );
+        assertEq(deal_.holderFeeShareBps(), 5_000);
+        _trade();
+        deal_.claim();
+        assertApproxEqAbs(bal(BBULL, address(rewards)), bal(BBULL, treasury), 1);
+
+        // Tokens somebody sent to the deal can be added to the holders' budget.
+        fundUsdc(address(deal_), 250e6);
+        passAgentProposal(
+            h.dealAddr,
+            ProposalParams({
+                typ: BnkrProposalType.FUND_REWARDS, target: address(USDC), i: bytes32(uint256(250e6)), data: ""
+            })
+        );
+        assertEq(USDC.balanceOf(address(rewards)), 250e6);
+    }
+
+    function test_proposal_indexActionsAreNotThisDealsBusiness() public {
+        _activeDeal();
+        vm.expectRevert();
+        vm.prank(agent);
+        Deal(h.dealAddr)
+            .createStakedAgentProposal(
+                ProposalParams({typ: BnkrProposalType.CANCEL_PLAN, target: address(0), i: 0, data: ""})
+            );
+    }
+
+    function test_proposal_transferProxyEndsTheIncome() public {
+        _activeDeal();
+        address successor = makeAddr("successor");
+
+        passAgentProposal(
+            h.dealAddr, ProposalParams({typ: BnkrProposalType.TRANSFER_PROXY, target: successor, i: 0, data: ""})
+        );
+        assertEq(proxy.owner(), successor);
+
+        vm.expectRevert(BnkrTokenDeal.ProxyNotOwned.selector);
+        deal_.claim();
+
+        // The new owner is paid from now on.
+        _trade();
+        vm.prank(successor);
+        proxy.collect(tokenAddr);
+        assertGt(bal(BBULL, successor), 0);
+    }
+
+    function test_proposal_transferProxyNeedsATarget() public {
+        _activeDeal();
+        vm.expectRevert(DACErrorsLib.NotAllowed.selector);
+        vm.prank(agent);
+        Deal(h.dealAddr)
+            .createStakedAgentProposal(
+                ProposalParams({typ: BnkrProposalType.TRANSFER_PROXY, target: address(0), i: 0, data: ""})
+            );
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                            DAC-LEVEL MESSAGES
+    //////////////////////////////////////////////////////////////*/
+
+    function test_message_dacHandsTheProxyToAFollowingDeal() public {
+        _activeDeal();
+        DealHandle memory first = h;
+
+        // A second deal for the same token and proxy.
+        _createDeal(proxyLaunchConfig(tokenAddr, address(proxy)));
+        // It cannot take the proxy by itself: the first deal owns it.
+        _expectActivationRevert(BnkrFeeProxy.AlreadyAttached.selector);
+
+        // The DAC tells the first deal to hand it over; the second then activates.
+        sendDacMessage(first.dealId, BnkrDealMessage.TRANSFER_PROXY, abi.encode(h.dealAddr));
+        assertEq(proxy.owner(), h.dealAddr);
+        dac.executeDACProposal(h.approvalProposalId);
+        assertEq(uint8(deal_.status()), uint8(BnkrTokenDeal.Status.ACTIVE));
+
+        _trade();
+        deal_.claim();
+        assertGt(IDealCell(h.dealCell).getReturnedCapital(BBULL), 0);
+        assertEq(IDealCell(first.dealCell).getReturnedCapital(BBULL), 0);
+    }
+
+    function test_message_cancelsAnEpoch() public {
+        _activeDeal();
+        _trade();
+        deal_.claim();
+        skipBlocks(10);
+        uint256 budget = bal(BBULL, address(rewards));
+        bytes32[] memory leaves = new bytes32[](1);
+        leaves[0] = Merkle.leaf(stranger, BBULL, budget);
+        passAgentProposal(h.dealAddr, publishEpochParams(Merkle.root(leaves), BBULL, budget));
+        assertEq(rewards.budget(BBULL), 0);
+
+        sendDacMessage(h.dealId, BnkrDealMessage.CANCEL_EPOCH, abi.encode(uint256(1)));
+        assertEq(rewards.budget(BBULL), budget);
+    }
+
+    function test_message_unknownOrEarlyIsRejected() public {
+        _createDeal(proxyLaunchConfig(tokenAddr, address(proxy)));
+        _allow();
+
+        // Before activation the deal takes no orders.
+        _expectMessageRejected(BnkrDealMessage.TRANSFER_PROXY, abi.encode(stranger));
+
+        _activate();
+        // A kind this deal does not know, such as one meant for an index deal.
+        _expectMessageRejected(BnkrDealMessage.CANCEL_PLAN, "");
+    }
+
+    function _expectMessageRejected(bytes4 kind, bytes memory data) internal {
+        vm.prank(founder);
+        uint256 id = dac.createManagementProposal(
+            ProposalParams({
+                typ: DACManagementProposalType.DEAL_MESSAGE,
+                target: address(0),
+                i: 0,
+                data: abi.encode(h.dealId, kind, data)
+            })
+        );
+        voteDacProposal(id, true);
+        vm.expectRevert(DACErrorsLib.MessageNotAccepted.selector);
+        dac.executeDACProposal(id);
+    }
+}

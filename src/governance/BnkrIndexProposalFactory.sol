@@ -7,8 +7,9 @@ import {BnkrProposalType} from "../BnkrIndexTypes.sol";
 
 /// @notice Quorum rules for the module's staked-agent proposals.
 ///
-///         High quorum: anything that changes who controls the index or how its
-///         income is shared. Default quorum: day-to-day management.
+///         High quorum: anything that changes who controls the index or a
+///         token's income, or how income is shared. Default quorum: day-to-day
+///         management.
 ///
 ///         Every type except the two cancellations is marked challengeable, so on a
 ///         deal created with `vetoEnabled` the DAC can hold it with a
@@ -26,7 +27,8 @@ contract BnkrIndexProposalFactory is DealManagementProposalFactory {
         bytes4 typ = params.typ;
 
         quorum.high = typ == BnkrProposalType.SET_MODE || typ == BnkrProposalType.SET_FEE_RECIPIENT
-            || typ == BnkrProposalType.TRANSFER_REBALANCER || typ == BnkrProposalType.SET_HOLDER_FEE_SHARE;
+            || typ == BnkrProposalType.TRANSFER_REBALANCER || typ == BnkrProposalType.SET_HOLDER_FEE_SHARE
+            || typ == BnkrProposalType.TRANSFER_PROXY;
 
         bool cancellation = typ == BnkrProposalType.CANCEL_PLAN || typ == BnkrProposalType.CANCEL_EPOCH;
 

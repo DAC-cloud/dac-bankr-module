@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# End-to-end run of the token product against a local anvil fork of Base
+# mainnet: every step is a real transaction, the CLI and the allocations API
+# are the ones used in production.
+#
+#   BASE_RPC_URL=<archive-capable Base RPC> ./script/e2e-token-fork.sh
+#
+# Needs Foundry >= 1.8.4 and `pnpm install`. Set FOUNDRY_BIN to the directory
+# holding forge/cast/anvil if they are not on PATH. The token is paired with a
+# crypto index, so this run does not depend on stock-market hours.
+
+BIN="${FOUNDRY_BIN:-./.tools/foundry-v1.9.0}"
+PORT="${E2E_PORT:-8548}"
+RPC="http://127.0.0.1:$PORT"
+STATE="deployments/e2e-token-fork.json"
+EPOCH="deployments/e2e-token-epoch.json"
+
+USDC=0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913
+BBULL=0x4dA646F0D27bEc4731e92429e5073E89C94585B4
+POOL_MANAGER=0x498581fF718922c3f8e6A244956aF099B2652b2b   # holds millions of USDC
+WARMUP=60                                                    # as in E2ETokenFork.s.sol
+
+# anvil's development accounts, from its well-known mnemonic
+MNEMONIC="test test test test test test test test test test test junk"
+key() { "$BIN/cast" wallet private-key "$MNEMONIC" "$1"; }
+CREATOR_KEY=$(key 0)
+AGENT_KEY=$(key 1)
+KEEPER_KEY=$(key 5)
+MEMBER=$("$BIN/cast" wallet address "$(key 2)")
+TRADER=$("$BIN/cast" wallet address "$(key 3)")
+CREATOR=$("$BIN/cast" wallet address "$CREATOR_KEY")
+
+mkdir -p deployments
+rm -f "$STATE" "$EPOCH"
+
+"$BIN/anvil" --fork-url "$BASE_RPC_URL" --hardfork base:Cobalt --port "$PORT" --auto-impersonate --silent &
+ANVIL_PID=$!
+trap 'kill $ANVIL_PID 2>/dev/null || true' EXIT
+
+for _ in $(seq 1 100); do
+    "$BIN/cast" block-number --rpc-url "$RPC" >/dev/null 2>&1 && break
+    sleep 0.3
+done
+echo "anvil fork of Base at block $("$BIN/cast" block-number --rpc-url "$RPC")"
+
+# Test USDC for the trader, taken from the v4 PoolManager.
+"$BIN/cast" rpc --rpc-url "$RPC" anvil_setBalance "$POOL_MANAGER" 0x56BC75E2D63100000 >/dev/null
+"$BIN/cast" send "$USDC" "transfer(address,uint256)" "$TRADER" 5000000000 --from "$POOL_MANAGER" --unlocked --rpc-url "$RPC" >/dev/null
+
+advance() {
+    "$BIN/cast" rpc --rpc-url "$RPC" evm_increaseTime "$1" >/dev/null
+    "$BIN/cast" rpc --rpc-url "$RPC" evm_mine >/dev/null
+}
+
+stage() {
+    echo
+    echo "=== $1: $2"
+    "$BIN/forge" script script/E2ETokenFork.s.sol:E2ETokenFork --sig "$1()" --rpc-url "$RPC" --broadcast --slow 2>&1 \
+        | grep -E "Error|error|revert|ONCHAIN EXECUTION COMPLETE|Paid:|gas used" | grep -v "^$" | tail -4
+    advance 2
+}
+
+read_state() { python3 -I -c "import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])" "$STATE" "$1"; }
+write_state() {
+    python3 -I -c "
+import json, sys
+path, key, value = sys.argv[1:4]
+state = json.load(open(path))
+state[key] = value
+json.dump(state, open(path, 'w'), indent=2)" "$STATE" "$1" "$2"
+}
+balance() { "$BIN/cast" call "$1" "balanceOf(address)(uint256)" "$2" --rpc-url "$RPC" | cut -d' ' -f1; }
+cli() { pnpm -s bnkr-index --rpc "$RPC" "$@"; }
+
+stage stage1 "deploy the DAC kernel and the Bankr index module"
+MODULE=$(read_state module)
+
+echo
+echo "=== the creator makes a fee proxy"
+PROXY=$(PRIVATE_KEY=$CREATOR_KEY cli token proxy create --module "$MODULE" | tee >(cat >&2) | sed -n 's/^proxy //p')
+write_state proxy "$PROXY"
+advance 2
+
+stage stage2 "a trader buys the index; the token is launched with the proxy as fee recipient"
+TOKEN=$(read_state token)
+
+# Bankr's launch protections: an 80% opening fee and a 2% balance cap, gone within minutes.
+advance 600
+
+stage stage3 "people buy and sell the token"
+
+echo
+echo "=== the token and the proxy, as the CLI sees them"
+cli token show "$TOKEN" --account "$PROXY"
+cli token proxy show "$PROXY" --token "$TOKEN"
+
+echo
+echo "=== no DAC yet: anyone can trigger the payout, and the creator is paid"
+PRIVATE_KEY=$KEEPER_KEY cli token proxy collect "$PROXY" "$TOKEN"
+echo "  creator now holds $(balance "$BBULL" "$CREATOR") index tokens (raw)"
+advance 2
+
+stage stage4 "the creator forms a DAC on the token; a holder wraps to vote"
+DAC=$(read_state dac)
+stage stage5 "DAC proposals: approve the module, admit an agent"
+advance $((WARMUP + 2))
+stage stage6 "the holders pass both"
+
+echo
+echo "=== the creator names the DAC on the proxy"
+PRIVATE_KEY=$CREATOR_KEY cli token proxy allow "$PROXY" "$DAC"
+advance 2
+
+stage stage7 "the agent proposes the token deal"
+advance $((WARMUP + 2))
+stage stage8 "the holders approve it; the approval takes the proxy over"
+stage stage9 "more trading, now for the DAC"
+DEAL=$(read_state deal)
+REWARDS=$("$BIN/cast" call "$DEAL" "rewards()(address)" --rpc-url "$RPC")
+
+echo
+echo "=== a keeper has the deal collect: fees to holders and treasury"
+PRIVATE_KEY=$KEEPER_KEY cli token claim "$DEAL"
+advance 2
+
+echo
+echo "=== the deal, as the CLI sees it"
+cli deal "$DEAL"
+
+# ─── Holder rewards: allocations API and CLI ─────────────────────────────────
+
+API_PORT="${E2E_API_PORT:-8792}"
+API="http://127.0.0.1:$API_PORT"
+
+echo
+echo "=== allocations API"
+# Started as one process, so stopping it by pid leaves nothing behind.
+RPC_URL="$RPC" PORT="$API_PORT" UPLOAD_TOKEN=e2e-token node --import tsx packages/backend/src/server.ts >/dev/null 2>&1 &
+API_PID=$!
+trap 'kill $ANVIL_PID $API_PID 2>/dev/null || true' EXIT
+curl -s --retry 40 --retry-delay 1 --retry-connrefused -o /dev/null "$API/health"
+echo "listening on $API"
+
+echo
+echo "=== build the epoch: who held the token, wrapped or not, and for how long"
+cli epoch build --rewards "$REWARDS" --token "$TOKEN=all" --token "$BBULL=all" --uri "$API/v1/8453/$REWARDS/epochs" --out "$EPOCH"
+UPLOAD_TOKEN=e2e-token cli epoch upload "$EPOCH" --api "$API"
+
+echo
+echo "=== the agents publish it by proposal"
+PROPOSAL_ID=$(PRIVATE_KEY=$AGENT_KEY cli epoch propose "$EPOCH" --deal "$DEAL" | tee >(cat >&2) | sed -n 's/^proposal id //p')
+advance 2
+PRIVATE_KEY=$AGENT_KEY cli proposal vote "$DEAL" "$PROPOSAL_ID"
+PRIVATE_KEY=$AGENT_KEY cli proposal execute "$DEAL" "$PROPOSAL_ID"
+
+echo
+echo "=== anyone can recompute it from the chain"
+cli epoch verify "$EPOCH"
+
+echo
+echo "=== the holder who wrapped to vote, during the challenge window (from the API)"
+curl -s "$API/v1/8453/$REWARDS/accounts/$MEMBER" | python3 -I -c "import json,sys; d=json.load(sys.stdin); print('  totals:', d['totals'])"
+
+# One hour later the window is over.
+advance 3600
+
+echo
+echo "=== a keeper claims for the holder, with the transaction the API hands out"
+PRIVATE_KEY=$KEEPER_KEY cli claim "$MEMBER" --rewards "$REWARDS" --api "$API" --send
+
+# ─── A month later: the vesting cliff has passed ─────────────────────────────
+
+advance $((31 * 24 * 3600))
+
+echo
+echo "=== the deal collects again: the vested tokens go to the treasury"
+PRIVATE_KEY=$KEEPER_KEY cli token claim "$DEAL"
+advance 2
+
+stage stage10 "the agent's rewards are evaluated and paid from the treasury"
+
+echo
+echo "=== final state"
+"$BIN/forge" script script/E2ETokenFork.s.sol:E2ETokenFork --sig "verify()" --rpc-url "$RPC" 2>&1 | grep -A20 "== Logs ==" || {
+    echo "verification failed"
+    exit 1
+}

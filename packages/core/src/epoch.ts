@@ -1,8 +1,16 @@
-import { getAddress, type Address, type Hex, type PublicClient } from "viem";
-import { rewardsAbi } from "./abi.ts";
-import { BASE_MAINNET, ZERO_ADDRESS } from "./addresses.ts";
+import {
+  BaseError,
+  ContractFunctionRevertedError,
+  ContractFunctionZeroDataError,
+  getAddress,
+  type Address,
+  type Hex,
+  type PublicClient,
+} from "viem";
+import { dacAbi, rewardsAbi, tokenDealAbi } from "./abi.ts";
+import { BASE_MAINNET, DEAD_ADDRESS, ZERO_ADDRESS } from "./addresses.ts";
 import { buildTree } from "./merkle.ts";
-import type { Transfer } from "./transfers.ts";
+import { mergeTransfers, type Transfer } from "./transfers.ts";
 import { allocate, computeWeights, type Allocation } from "./twab.ts";
 
 /**
@@ -14,15 +22,20 @@ export interface EpochFile {
   chainId: number;
   /** IndexHolderRewards contract the epoch is published to. */
   rewards: Address;
-  /** The index (vault share token) whose holders are paid. */
+  /** The token whose holders are paid: an index, or a token paired with one. */
   index: Address;
+  /**
+   * Other tokens a balance of which counts as a balance of `index`: its wrapped
+   * form, in a DAC built on the token. Absent when there is none.
+   */
+  heldAs?: Address[];
   /** Block range the epoch covers, both inclusive. */
   fromBlock: string;
   toBlock: string;
   /** Timestamps of `fromBlock` and of `toBlock + 1`: holding time is measured between them. */
   windowStart: number;
   windowEnd: number;
-  /** Addresses that hold index tokens without being holders. */
+  /** Addresses that hold the token without being holders. */
   excluded: Address[];
   /** How much of each token the epoch distributes. */
   totals: { token: Address; total: string }[];
@@ -37,8 +50,8 @@ export interface EpochFile {
 export interface BuildEpochInput {
   client: PublicClient;
   rewards: Address;
-  /** Returns the index token's whole transfer history up to `toBlock`. */
-  loadTransfers: (index: Address, toBlock: bigint) => Promise<Transfer[]>;
+  /** Returns a token's whole transfer history up to `toBlock`. */
+  loadTransfers: (token: Address, toBlock: bigint) => Promise<Transfer[]>;
   totals: { token: Address; total: bigint }[];
   /** Last block of the epoch. Default: a few blocks behind the head. */
   toBlock?: bigint;
@@ -50,6 +63,84 @@ export interface BuildEpochInput {
 /** Addresses that are never holders: burns, the index itself, its manager, Bankr's plumbing. */
 export function defaultExclusions(index: Address, deal: Address, rewards: Address): Address[] {
   return [ZERO_ADDRESS, index, deal, rewards, BASE_MAINNET.poolManager, BASE_MAINNET.hook].map((a) => getAddress(a));
+}
+
+/**
+ * The same for a token paired with an index. The token contract holds the
+ * unvested allocation, the pool manager the liquidity, Doppler's contracts the
+ * fees in transit; the DAC's treasury and the wrapper hold tokens for others.
+ */
+export function tokenExclusions(scope: {
+  token: Address;
+  deal: Address;
+  rewards: Address;
+  proxy: Address;
+  treasury: Address;
+  /** The DAC's main token when it wraps the token. */
+  wrapped?: Address;
+}): Address[] {
+  const list: Address[] = [
+    ZERO_ADDRESS,
+    DEAD_ADDRESS,
+    scope.token,
+    scope.deal,
+    scope.rewards,
+    scope.proxy,
+    scope.treasury,
+    BASE_MAINNET.poolManager,
+    BASE_MAINNET.dopplerFees,
+    BASE_MAINNET.dopplerAirlock,
+    BASE_MAINNET.dopplerRehypeHook,
+  ];
+  if (scope.wrapped) list.push(scope.wrapped);
+  return [...new Set(list.map((a) => getAddress(a)))];
+}
+
+/** True when a call failed because the contract has no such function, not because the RPC did. */
+function isMissingFunction(error: unknown): boolean {
+  return (
+    error instanceof BaseError &&
+    error.walk((e) => e instanceof ContractFunctionRevertedError || e instanceof ContractFunctionZeroDataError) !== null
+  );
+}
+
+/**
+ * Who is not a holder, and what else counts as holding the token, read from
+ * the deal behind a rewards contract. An index deal and a token deal differ.
+ */
+export async function holderScope(
+  client: PublicClient,
+  held: Address,
+  deal: Address,
+  rewards: Address,
+): Promise<{ heldAs: Address[]; excluded: Address[] }> {
+  let wrapped: Address;
+  try {
+    wrapped = await client.readContract({ address: deal, abi: tokenDealAbi, functionName: "wrappedToken" });
+  } catch (error) {
+    if (!isMissingFunction(error)) throw error;
+    return { heldAs: [], excluded: defaultExclusions(held, deal, rewards) };
+  }
+
+  const [proxy, dac] = await Promise.all([
+    client.readContract({ address: deal, abi: tokenDealAbi, functionName: "proxy" }),
+    client.readContract({ address: deal, abi: tokenDealAbi, functionName: "dac" }),
+  ]);
+  const treasury = await client.readContract({ address: dac, abi: dacAbi, functionName: "getAssetController" });
+  const heldAs = wrapped === ZERO_ADDRESS ? [] : [getAddress(wrapped)];
+  return { heldAs, excluded: tokenExclusions({ token: held, deal, rewards, proxy, treasury, wrapped: heldAs[0] }) };
+}
+
+/** The histories of the token and of everything that counts as holding it, as one. */
+async function loadHoldings(
+  loadTransfers: BuildEpochInput["loadTransfers"],
+  tokens: Address[],
+  toBlock: bigint,
+): Promise<Transfer[]> {
+  const histories: Transfer[][] = [];
+  // One after another: transfer history is the heaviest thing asked of the RPC.
+  for (const token of tokens) histories.push(await loadTransfers(token, toBlock));
+  return mergeTransfers(histories);
 }
 
 const CONFIRMATIONS = 5n;
@@ -90,8 +181,9 @@ export async function buildEpoch(input: BuildEpochInput): Promise<EpochFile> {
     end: Number(endBlock.timestamp),
   };
 
-  const excluded = [...new Set([...defaultExclusions(index, deal, rewards), ...(input.exclude ?? []).map((a) => getAddress(a))])];
-  const transfers = await input.loadTransfers(index, toBlock);
+  const scope = await holderScope(client, index, deal, rewards);
+  const excluded = [...new Set([...scope.excluded, ...(input.exclude ?? []).map((a) => getAddress(a))])];
+  const transfers = await loadHoldings(input.loadTransfers, [index, ...scope.heldAs], toBlock);
   const weights = computeWeights(transfers, window, excluded);
   const allocations = allocate(weights, input.totals);
 
@@ -100,6 +192,7 @@ export async function buildEpoch(input: BuildEpochInput): Promise<EpochFile> {
     chainId,
     rewards: getAddress(rewards),
     index: getAddress(index),
+    ...(scope.heldAs.length ? { heldAs: scope.heldAs } : {}),
     fromBlock: fromBlock.toString(),
     toBlock: toBlock.toString(),
     windowStart: window.start,
@@ -164,7 +257,7 @@ export async function recomputeEpoch(
     client.getBlock({ blockNumber: toBlock + 1n }),
   ]);
 
-  const transfers = await loadTransfers(file.index, toBlock);
+  const transfers = await loadHoldings(loadTransfers, [file.index, ...(file.heldAs ?? [])], toBlock);
   const weights = computeWeights(
     transfers,
     { fromBlock, toBlock, start: Number(startBlock.timestamp), end: Number(endBlock.timestamp) },

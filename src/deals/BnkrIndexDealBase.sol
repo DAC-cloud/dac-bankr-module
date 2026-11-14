@@ -3,7 +3,6 @@ pragma solidity ^0.8.20;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
-import {Deal} from "dac-cloud/kernel/Deal.sol";
 import {DealManagementProposal} from "dac-cloud/kernel/governance/DealManagementProposal.sol";
 import {IDealCell} from "dac-cloud/interfaces/IDealCell.sol";
 import {IDealCellAdapter} from "dac-cloud/kernel/interfaces/IDealCellAdapter.sol";
@@ -21,7 +20,8 @@ import {
     Target
 } from "../bankr/IBankr.sol";
 import {BnkrIndexLib} from "../libraries/BnkrIndexLib.sol";
-import {IndexHolderRewards, IndexHolderRewardsFactory} from "../rewards/IndexHolderRewards.sol";
+import {IndexHolderRewards} from "../rewards/IndexHolderRewards.sol";
+import {BnkrRewardsDealBase} from "./BnkrRewardsDealBase.sol";
 import {BankrAddresses, RewardsConfig, BnkrProposalType, BnkrDealMessage} from "../BnkrIndexTypes.sol";
 
 /// @title BnkrIndexDealBase
@@ -40,7 +40,7 @@ import {BankrAddresses, RewardsConfig, BnkrProposalType, BnkrDealMessage} from "
 ///
 ///         What the two kinds differ in is only how the index gets here:
 ///         `_setUpIndex` (at deal creation) and `_takeRoles` (at activation).
-abstract contract BnkrIndexDealBase is Deal {
+abstract contract BnkrIndexDealBase is BnkrRewardsDealBase {
     using SafeERC20 for IERC20;
 
     enum Status {
@@ -49,10 +49,8 @@ abstract contract BnkrIndexDealBase is Deal {
         RECLAIMED
     }
 
-    uint256 internal constant BPS = 10_000;
     uint8 internal constant MODE_MANUAL = 1;
 
-    uint16 public constant MAX_HOLDER_FEE_SHARE_BPS = 5_000;
     uint16 public constant MAX_INVEST_TOLERANCE_BPS = 1_000;
 
     IIndexFactory public immutable FACTORY;
@@ -64,19 +62,14 @@ abstract contract BnkrIndexDealBase is Deal {
     address public immutable PERMIT2;
     IERC20 public immutable USDC;
     address public immutable WETH;
-    IndexHolderRewardsFactory public immutable REWARDS_FACTORY;
 
-    /// The index this deal governs.
+    /// The index this deal governs. Its holders are the ones `rewards` pays.
     address public vault;
-    /// Merkle rewards for the index's holders. Whatever this deal sends there
-    /// can only leave as holder claims; this deal publishes the epochs.
-    IndexHolderRewards public rewards;
     /// Who handed the index over: the previous owner, or the sponsor that paid
     /// for its creation. Roles go back here if the deal never activates.
     address public handoverFrom;
     Status public status;
 
-    uint16 public holderFeeShareBps;
     uint16 public investToleranceBps;
 
     /// Index shares bought with DAC funding. They are DAC capital and go back to
@@ -84,9 +77,6 @@ abstract contract BnkrIndexDealBase is Deal {
     uint256 public investedShares;
     /// USDC funding still waiting to be put into the index.
     uint256 public pendingInvestment;
-    /// MainToken the evaluator credited to this deal and nobody has moved to the
-    /// holders' budget yet.
-    uint256 public pendingPool;
     /// Seed shares from index creation. They belong to the sponsor.
     uint256 public seedShares;
     /// Bankr locks everything the index's creator holds until this time.
@@ -99,25 +89,16 @@ abstract contract BnkrIndexDealBase is Deal {
     event Invested(uint256 usdcIn, uint256 sharesOut);
     event InvestmentDeferred(uint256 usdcPending);
     event InvestmentReturned(uint256 shares);
-    event FeesClaimed(address indexed token, uint256 amount, uint256 toHolders, uint256 toTreasury);
-    event RewardPoolAllocated(uint256 amount);
-    event RewardPoolDistributed(uint256 amount);
-    event RewardsFunded(address indexed token, uint256 amount);
-    event EpochPublished(uint256 indexed epochId, bytes32 root);
-    event EpochCancelled(uint256 indexed epochId);
     event RebalanceProposed(uint64 indexed planId);
     event PlanCancelled();
     event ModeRequested(ModeConfig mode);
     event FeeRecipientSet(address indexed to);
     event RebalancerTransferStarted(address indexed to);
-    event HolderFeeShareSet(uint16 bps);
 
     error RebalancerRoleMissing();
-    error NothingToDo();
-    error InsufficientIdleBalance();
     error DryRunOk();
 
-    constructor(BankrAddresses memory a) {
+    constructor(BankrAddresses memory a) BnkrRewardsDealBase(a.rewardsFactory) {
         FACTORY = IIndexFactory(a.factory);
         REBALANCER = IRebalancer(a.rebalancer);
         FEE_SPLITTER = IFeeSplitter(a.feeSplitter);
@@ -127,19 +108,6 @@ abstract contract BnkrIndexDealBase is Deal {
         PERMIT2 = a.permit2;
         USDC = IERC20(a.usdc);
         WETH = a.weth;
-        REWARDS_FACTORY = IndexHolderRewardsFactory(a.rewardsFactory);
-    }
-
-    function initialize(
-        uint256 _id,
-        address _dac,
-        address _governanceFactory,
-        address _agentToken,
-        address _mainToken,
-        address _proposer,
-        address _factory
-    ) external initializer {
-        __Deal_init(_id, _dac, _governanceFactory, _agentToken, _mainToken, _proposer, _factory);
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -167,21 +135,15 @@ abstract contract BnkrIndexDealBase is Deal {
     function _afterInitialize(DealParams calldata params, VotingConfig calldata) internal override {
         RewardsConfig memory rc = _setUpIndex(params);
         require(
-            vault != address(0) && handoverFrom != address(0) && rc.holderFeeShareBps <= MAX_HOLDER_FEE_SHARE_BPS
-                && rc.investToleranceBps <= MAX_INVEST_TOLERANCE_BPS,
+            vault != address(0) && handoverFrom != address(0) && rc.investToleranceBps <= MAX_INVEST_TOLERANCE_BPS,
             DACErrorsLib.ConfigMismatchParams()
         );
-        holderFeeShareBps = rc.holderFeeShareBps;
         investToleranceBps = rc.investToleranceBps;
 
-        // The rewards contract checks the challenge window's bounds itself.
-        IndexHolderRewards r = IndexHolderRewards(REWARDS_FACTORY.deploy(vault, rc.claimDelay));
-        rewards = r;
+        IndexHolderRewards r = _setUpRewards(vault, rc.holderFeeShareBps, rc.claimDelay);
 
         managedEntity = vault;
         _registerRelatedContract(vault, bytes32("INDEX_VAULT"), false, true);
-        // Controlled: MainToken waiting to be claimed must not count as votable supply.
-        _registerRelatedContract(address(r), bytes32("HOLDER_REWARDS"), true, false);
 
         emit IndexBound(vault, address(r), handoverFrom);
     }
@@ -330,40 +292,10 @@ abstract contract BnkrIndexDealBase is Deal {
         if (FEE_SPLITTER.claimable(address(this), token) == 0) return;
 
         uint256 amount = FEE_SPLITTER.claim(token);
-        uint256 toHolders = amount * holderFeeShareBps / BPS;
-        if (toHolders > 0) IERC20(token).safeTransfer(address(rewards), toHolders);
+        uint256 rest = _shareWithHolders(token, amount);
+        _returnToTreasury(token, rest);
 
-        uint256 rest = amount - toHolders;
-        IERC20(token).forceApprove(dealCell, rest);
-        IDealCellAdapter(dealCell).transferCapital(token, rest);
-
-        emit FeesClaimed(token, amount, toHolders, rest);
-    }
-
-    /*//////////////////////////////////////////////////////////////
-                    PERFORMANCE REWARDS FOR INDEX HOLDERS
-    //////////////////////////////////////////////////////////////*/
-
-    // Runs inside DealManager.evaluateDeal, which is non-reentrant, and so is the
-    // claim path. Only record here; `distributeRewardPool` claims separately.
-    function _onDealRewardAllocated(uint256 amount) internal override {
-        pendingPool += amount;
-        emit RewardPoolAllocated(amount);
-    }
-
-    /// @notice Claims the deal's share of unlocked rewards into the holders'
-    ///         budget. Anyone may call it: the destination is fixed.
-    function distributeRewardPool(uint256 evaluatorId) external nonReentrant {
-        IDealCell(dealCell).claimMainToken(evaluatorId);
-    }
-
-    function _afterClaimMainToken(address grantee, uint256 amount) internal override {
-        if (grantee != address(this) || amount == 0) return;
-
-        pendingPool = pendingPool > amount ? pendingPool - amount : 0;
-        IERC20(mainTokenAddr).safeTransfer(address(rewards), amount);
-
-        emit RewardPoolDistributed(amount);
+        emit FeesClaimed(token, amount, amount - rest, rest);
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -373,9 +305,7 @@ abstract contract BnkrIndexDealBase is Deal {
     function _isModuleProposal(bytes4 typ) internal pure returns (bool) {
         return typ == BnkrProposalType.PROPOSE_REBALANCE || typ == BnkrProposalType.CANCEL_PLAN
             || typ == BnkrProposalType.SET_MODE || typ == BnkrProposalType.SET_FEE_RECIPIENT
-            || typ == BnkrProposalType.TRANSFER_REBALANCER || typ == BnkrProposalType.SET_HOLDER_FEE_SHARE
-            || typ == BnkrProposalType.PUBLISH_EPOCH || typ == BnkrProposalType.CANCEL_EPOCH
-            || typ == BnkrProposalType.FUND_REWARDS || typ == BnkrProposalType.INVEST;
+            || typ == BnkrProposalType.TRANSFER_REBALANCER || typ == BnkrProposalType.INVEST || _isRewardsProposal(typ);
     }
 
     function _checkStackedAgentProposalSupported(ProposalParams calldata params) internal pure override returns (bool) {
@@ -394,20 +324,12 @@ abstract contract BnkrIndexDealBase is Deal {
             abi.decode(params.data, (ModeConfig));
         } else if (typ == BnkrProposalType.SET_FEE_RECIPIENT) {
             require(params.target != address(0), DACErrorsLib.NotAllowed());
-        } else if (typ == BnkrProposalType.SET_HOLDER_FEE_SHARE) {
-            require(uint256(params.i) <= MAX_HOLDER_FEE_SHARE_BPS, DACErrorsLib.NotAllowed());
-        } else if (typ == BnkrProposalType.PUBLISH_EPOCH) {
-            (bytes32 root, uint64 toBlock, address[] memory tokens, uint256[] memory totals,) =
-                abi.decode(params.data, (bytes32, uint64, address[], uint256[], string));
-            rewards.checkEpoch(root, toBlock, tokens, totals);
-        } else if (typ == BnkrProposalType.FUND_REWARDS) {
-            require(
-                uint256(params.i) > 0 && _idleBalance(params.target) >= uint256(params.i), InsufficientIdleBalance()
-            );
         } else if (typ == BnkrProposalType.INVEST) {
             require(
                 uint256(params.i) > 0 && _idleBalance(address(USDC)) >= uint256(params.i), InsufficientIdleBalance()
             );
+        } else {
+            _checkRewardsProposal(params);
         }
     }
 
@@ -427,30 +349,13 @@ abstract contract BnkrIndexDealBase is Deal {
             _setFeeRecipient(proposal.target());
         } else if (typ == BnkrProposalType.TRANSFER_REBALANCER) {
             _transferRebalancer(proposal.target());
-        } else if (typ == BnkrProposalType.SET_HOLDER_FEE_SHARE) {
-            uint256 bps = uint256(proposal.i());
-            require(bps <= MAX_HOLDER_FEE_SHARE_BPS, DACErrorsLib.NotAllowed());
-            holderFeeShareBps = uint16(bps);
-            emit HolderFeeShareSet(uint16(bps));
-        } else if (typ == BnkrProposalType.PUBLISH_EPOCH) {
-            (bytes32 root, uint64 toBlock, address[] memory tokens, uint256[] memory totals, string memory uri) =
-                abi.decode(proposal.data(), (bytes32, uint64, address[], uint256[], string));
-            emit EpochPublished(rewards.publishEpoch(root, toBlock, tokens, totals, uri), root);
-        } else if (typ == BnkrProposalType.CANCEL_EPOCH) {
-            _cancelEpoch(uint256(proposal.i()));
-        } else if (typ == BnkrProposalType.FUND_REWARDS) {
-            address token = proposal.target();
-            uint256 amount = uint256(proposal.i());
-            require(_idleBalance(token) >= amount, InsufficientIdleBalance());
-            IERC20(token).safeTransfer(address(rewards), amount);
-            emit RewardsFunded(token, amount);
         } else if (typ == BnkrProposalType.INVEST) {
             uint256 amount = uint256(proposal.i());
             require(_idleBalance(address(USDC)) >= amount, InsufficientIdleBalance());
             pendingInvestment += amount;
             _tryInvest();
         } else {
-            revert DACErrorsLib.UnsupportedProposal();
+            require(_executeRewardsProposal(typ, proposal), DACErrorsLib.UnsupportedProposal());
         }
     }
 
@@ -500,12 +405,6 @@ abstract contract BnkrIndexDealBase is Deal {
         emit FeeRecipientSet(to);
     }
 
-    /// @dev Only inside the epoch's challenge window; the rewards contract enforces it.
-    function _cancelEpoch(uint256 epochId) internal {
-        rewards.cancelEpoch(epochId);
-        emit EpochCancelled(epochId);
-    }
-
     /// @dev `to` has to accept at Bankr. Zero withdraws a pending offer.
     function _transferRebalancer(address to) internal {
         REBALANCER.transferRebalancer(vault, to);
@@ -533,7 +432,7 @@ abstract contract BnkrIndexDealBase is Deal {
 
     /// @dev What a proposal may spend: the balance minus USDC already earmarked
     ///      for investment. Index shares are never spendable this way.
-    function _idleBalance(address token) internal view returns (uint256) {
+    function _idleBalance(address token) internal view override returns (uint256) {
         if (token == vault) return 0;
         uint256 balance = IERC20(token).balanceOf(address(this));
         if (token != address(USDC)) return balance;
