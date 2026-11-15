@@ -68,6 +68,7 @@ contract BnkrTokenDeal is BnkrRewardsDealBase {
     event TokenBound(address indexed token, address indexed proxy, address indexed rewards);
     event Activated(address indexed token, address indexed proxy);
     event VestedClaimed(uint256 amount);
+    event VestedPullFailed(address indexed vestingRecipient);
     event ProxyTransferred(address indexed to);
 
     error NotAFeeProxy();
@@ -76,6 +77,7 @@ contract BnkrTokenDeal is BnkrRewardsDealBase {
     error VestingMissing();
     error VestingNotCovered();
     error ProxyNotOwned();
+    error ProxyNotAttached();
 
     constructor(BankrAddresses memory a) BnkrRewardsDealBase(a.rewardsFactory) {
         INDEX_FACTORY = IIndexFactory(a.factory);
@@ -114,6 +116,9 @@ contract BnkrTokenDeal is BnkrRewardsDealBase {
         feeShare = c.feeShare;
         vestingRecipient = c.vestingRecipient;
         vestingLocked = c.vestingLocked;
+        // Terms that cannot be met, or a token without this vesting ledger, must
+        // fail here, before anybody votes.
+        _requireUnvested();
 
         // A native DAC's main token has no `underlying`, hence the try.
         try IWrappedMainToken(mainTokenAddr).underlying() returns (address underlying) {
@@ -155,26 +160,45 @@ contract BnkrTokenDeal is BnkrRewardsDealBase {
         status = Status.ACTIVE;
 
         // Reverts unless the proxy's owner named this DAC. A deal that follows
-        // an earlier one is simply handed the proxy and owns it already.
+        // an earlier one is handed the proxy by the DAC and owns it already.
         if (proxy.owner() != address(this)) proxy.attach(id);
+        // Attached, the proxy pays out only when this deal asks. One that was
+        // handed over without attaching would let anybody push income here
+        // outside `claim`, past the split.
+        require(proxy.attached(), ProxyNotAttached());
 
         bytes32 poolId = _requirePair(token, index);
         require(FEES.getShares(poolId, address(proxy)) >= feeShare, FeeShareMissing());
 
-        address recipient = vestingRecipient;
-        if (recipient == address(0)) {
-            (uint256 total, uint256 released) = IDopplerToken(token).vestingOf(address(proxy), 0);
-            require(total - released >= vestingLocked, VestingMissing());
-        } else {
+        (address holder, uint256 total) = _requireUnvested();
+        if (holder != address(0) && holder != address(proxy)) {
             // The account still holds the vesting; its allowance to the proxy has
-            // to cover all that is locked, and no more than was ever allocated.
-            (uint256 total,) = IDopplerToken(token).vestingOf(recipient, 0);
-            (uint256 locked, uint256 allowance,) = proxy.vestingCover(token, recipient);
-            require(locked >= vestingLocked, VestingMissing());
+            // to cover all that is unreleased, and no more than was ever allocated.
+            (uint256 locked, uint256 allowance,) = proxy.vestingCover(token, holder);
             require(allowance >= locked && allowance <= total, VestingNotCovered());
         }
 
         emit Activated(token, address(proxy));
+    }
+
+    /// @dev Reverts unless at least `vestingLocked` of the allocation has not
+    ///      vested yet. That amount depends on time alone. Anybody can release
+    ///      what has vested, so counting what is merely unreleased would let
+    ///      anybody fail the check for the DAC.
+    /// @return holder whose allocation the terms are about: the proxy, or the
+    ///         account on the allowance route; zero when the terms are about
+    ///         the fees alone, which any Doppler token can meet
+    /// @return total the size of that allocation
+    function _requireUnvested() internal view returns (address holder, uint256 total) {
+        address recipient = vestingRecipient;
+        if (vestingLocked == 0 && recipient == address(0)) return (address(0), 0);
+
+        holder = recipient == address(0) ? address(proxy) : recipient;
+        IDopplerToken t = IDopplerToken(token);
+        uint256 released;
+        (total, released) = t.vestingOf(holder, 0);
+        uint256 unvested = total - released - t.computeAvailableVestedAmount(holder, 0);
+        require(unvested >= vestingLocked, VestingMissing());
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -190,7 +214,17 @@ contract BnkrTokenDeal is BnkrRewardsDealBase {
         require(p.owner() == address(this), ProxyNotOwned());
 
         (address quote, uint256 quoteFees, uint256 tokenFees, uint256 vested) = p.collect(token);
-        if (vestingRecipient != address(0)) vested += p.pullVested(token, vestingRecipient);
+
+        address recipient = vestingRecipient;
+        if (recipient != address(0)) {
+            // That account keeps its keys. Whatever it does to its allowance or
+            // its tokens can hold back the vested tokens, never the fees.
+            try p.pullVested(token, recipient) returns (uint256 pulled) {
+                vested += pulled;
+            } catch {
+                emit VestedPullFailed(recipient);
+            }
+        }
 
         _distribute(quote, quoteFees, 0);
         _distribute(token, tokenFees, vested);
@@ -254,16 +288,17 @@ contract BnkrTokenDeal is BnkrRewardsDealBase {
     // Reached through a DAC `DEAL_MESSAGE` proposal; see BnkrIndexDealBase for
     // the pattern. Returning false makes the kernel reject the message.
     function _onMessageDeal(bytes4 kind, bytes calldata data) internal override returns (bool) {
+        // The DAC can take the proxy out of any deal that holds it, active or
+        // not: a deal that was handed the proxy and is never approved must not
+        // keep it for good.
+        if (kind == BnkrDealMessage.TRANSFER_PROXY) {
+            if (proxy.owner() != address(this)) return false;
+            _transferProxy(abi.decode(data, (address)));
+            return true;
+        }
         if (status != Status.ACTIVE) return false;
 
-        if (kind == BnkrDealMessage.TRANSFER_PROXY) {
-            _transferProxy(abi.decode(data, (address)));
-        } else if (kind == BnkrDealMessage.CANCEL_EPOCH) {
-            _cancelEpoch(abi.decode(data, (uint256)));
-        } else {
-            return false;
-        }
-        return true;
+        return _onRewardsMessage(kind, data);
     }
 
     /// @dev Hands the proxy, and with it all future income, to `to`: a deal that

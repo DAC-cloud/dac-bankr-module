@@ -8,7 +8,7 @@ import {
   type Hex,
   type PublicClient,
 } from "viem";
-import { dopplerFeesAbi, dopplerTokenAbi, feeProxyAbi } from "./abi.ts";
+import { dopplerFeesAbi, dopplerTokenAbi, feeProxyAbi, moduleAbi } from "./abi.ts";
 import { BASE_MAINNET } from "./addresses.ts";
 
 /** A Uniswap v4 pool key, as Doppler stores it. */
@@ -90,16 +90,25 @@ export interface ProxyState {
   owner: Address;
   allowedDac: Address;
   attached: boolean;
+  /** The module factory the proxy says made it. */
+  module: Address;
+  /** Whether that factory confirms it. A contract can name any factory; only the factory's word counts. */
+  genuine: boolean;
 }
 
+/** Reads a fee proxy. Throws if the address does not answer as one. */
 export async function readProxy(client: PublicClient, proxy: Address): Promise<ProxyState> {
   const read = { address: proxy, abi: feeProxyAbi } as const;
-  const [owner, allowedDac, attached] = await Promise.all([
+  const [owner, allowedDac, attached, module] = await Promise.all([
     client.readContract({ ...read, functionName: "owner" }),
     client.readContract({ ...read, functionName: "allowedDac" }),
     client.readContract({ ...read, functionName: "attached" }),
+    client.readContract({ ...read, functionName: "MODULE" }),
   ]);
-  return { owner, allowedDac, attached };
+  const genuine = await client
+    .readContract({ address: module, abi: moduleAbi, functionName: "isFeeProxy", args: [proxy] })
+    .catch(() => false);
+  return { owner, allowedDac, attached, module, genuine };
 }
 
 /** A beneficiary's share of a token's pool fee; 1e18 is all of it (a Bankr creator has 0.95e18). */

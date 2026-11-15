@@ -193,7 +193,7 @@ abstract contract BnkrIndexDealBase is BnkrRewardsDealBase {
     ///         approval deadline has passed anyone can, since the destination is fixed.
     function reclaim() external nonReentrant {
         require(status == Status.PENDING, DACErrorsLib.NotAllowed());
-        address to = handoverFrom;
+        address to = _reclaimTo();
         require(
             msg.sender == to || block.timestamp > IDealCell(dealCell).approveDeadline(), DACErrorsLib.NotAuthorized()
         );
@@ -204,6 +204,11 @@ abstract contract BnkrIndexDealBase is BnkrRewardsDealBase {
         BnkrIndexLib.releaseRoles(REBALANCER, FEE_SPLITTER, vault, to, address(USDC), WETH);
 
         emit Reclaimed(to);
+    }
+
+    /// @dev Who gets the index back when the deal never activates.
+    function _reclaimTo() internal view virtual returns (address) {
+        return handoverFrom;
     }
 
     /// @notice Sends the creation seed shares to the sponsor that paid for them.
@@ -377,10 +382,8 @@ abstract contract BnkrIndexDealBase is BnkrRewardsDealBase {
             _transferRebalancer(abi.decode(data, (address)));
         } else if (kind == BnkrDealMessage.SET_FEE_RECIPIENT) {
             _setFeeRecipient(abi.decode(data, (address)));
-        } else if (kind == BnkrDealMessage.CANCEL_EPOCH) {
-            _cancelEpoch(abi.decode(data, (uint256)));
         } else {
-            return false;
+            return _onRewardsMessage(kind, data);
         }
         return true;
     }

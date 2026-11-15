@@ -10,4 +10,8 @@ RUN pnpm install --frozen-lockfile --prod --filter @dac-cloud/bankr-index-backen
 
 ENV NODE_ENV=production
 EXPOSE 8080
-CMD ["pnpm", "--filter", "@dac-cloud/bankr-index-backend", "start"]
+# The server itself as the container's process, not behind a package manager:
+# it gets the stop signal directly. It needs no write access and no privileges.
+WORKDIR /app/packages/backend
+USER node
+CMD ["node", "--import", "tsx", "src/server.ts"]

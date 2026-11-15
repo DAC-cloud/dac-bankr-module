@@ -44,6 +44,7 @@ export const DAC_MESSAGE = {
   SET_FEE_RECIPIENT: toFunctionSelector("dacSetFeeRecipient()"),
   CANCEL_EPOCH: toFunctionSelector("dacCancelEpoch()"),
   TRANSFER_PROXY: toFunctionSelector("dacTransferProxy()"),
+  PUBLISH_EPOCH: toFunctionSelector("dacPublishEpoch()"),
 } as const;
 
 const uint = (value: bigint): Hex => pad(toHex(value), { size: 32 });
@@ -55,15 +56,32 @@ const plain = (typ: Hex, target: Address = zeroAddress, i: Hex = zeroHash, data:
 });
 
 export const proposals = {
-  /** Publish a rewards epoch from its file. */
+  /**
+   * Publish a rewards epoch from its file. The contract accepts it only for the
+   * exact block range the file was worked out for.
+   */
   publishEpoch(file: EpochFile): ProposalParams {
     return plain(
       PROPOSAL.PUBLISH_EPOCH,
       zeroAddress,
       zeroHash,
       encodeAbiParameters(
-        [{ type: "bytes32" }, { type: "uint64" }, { type: "address[]" }, { type: "uint256[]" }, { type: "string" }],
-        [file.root, BigInt(file.toBlock), file.totals.map((t) => t.token), file.totals.map((t) => BigInt(t.total)), file.uri],
+        [
+          { type: "bytes32" },
+          { type: "uint64" },
+          { type: "uint64" },
+          { type: "address[]" },
+          { type: "uint256[]" },
+          { type: "string" },
+        ],
+        [
+          file.root,
+          BigInt(file.fromBlock),
+          BigInt(file.toBlock),
+          file.totals.map((t) => t.token),
+          file.totals.map((t) => BigInt(t.total)),
+          file.uri,
+        ],
       ),
     );
   },

@@ -53,6 +53,13 @@ interface IBnkrIndexProposals {
 
 /// Every type is a typed action: the deal builds the Bankr call itself from the
 /// fields below and never forwards calldata.
+///
+/// "DAC can challenge" means the type is open to the kernel's CAST_VETO_DEAL on
+/// a deal created with `vetoEnabled`. The kernel sets no waiting time: the veto
+/// holds a proposal only if it is cast before the agents execute it, and staked
+/// agents who reach the quorum can execute as soon as they have voted. A DAC
+/// that needs more than that should rely on what a deal's agents stake, or on
+/// its own DEAL_MESSAGE kinds below.
 library BnkrProposalType {
     // data = abi.encode(Target[] targets)                      Default quorum, DAC can challenge
     bytes4 internal constant PROPOSE_REBALANCE = IBnkrIndexProposals.proposeRebalance.selector;
@@ -66,7 +73,7 @@ library BnkrProposalType {
     bytes4 internal constant TRANSFER_REBALANCER = IBnkrIndexProposals.transferRebalancer.selector;
     // i = share of claimed fees streamed to holders, in bps    High quorum, DAC can challenge
     bytes4 internal constant SET_HOLDER_FEE_SHARE = IBnkrIndexProposals.setHolderFeeShare.selector;
-    // data = abi.encode(bytes32 root, uint64 toBlock, address[] tokens, uint256[] totals, string uri)
+    // data = abi.encode(bytes32 root, uint64 fromBlock, uint64 toBlock, address[] tokens, uint256[] totals, string uri)
     //                                                          Default quorum, DAC can challenge
     bytes4 internal constant PUBLISH_EPOCH = IBnkrIndexProposals.publishEpoch.selector;
     // i = epoch id, still inside its challenge window          Default quorum, never challengeable (fast safety path)
@@ -91,6 +98,7 @@ interface IBnkrIndexMessages {
     function dacSetFeeRecipient() external pure returns (bytes4);
     function dacCancelEpoch() external pure returns (bytes4);
     function dacTransferProxy() external pure returns (bytes4);
+    function dacPublishEpoch() external pure returns (bytes4);
 }
 
 /// Commands the DAC itself can send through the kernel's DEAL_MESSAGE proposal
@@ -108,8 +116,12 @@ library BnkrDealMessage {
     bytes4 internal constant SET_FEE_RECIPIENT = IBnkrIndexMessages.dacSetFeeRecipient.selector;
     // data = abi.encode(uint256 epochId): withdraw a holder-rewards epoch during its challenge window
     bytes4 internal constant CANCEL_EPOCH = IBnkrIndexMessages.dacCancelEpoch.selector;
-    // data = abi.encode(address newOwner): hand a token deal's fee proxy to another address
+    // data = abi.encode(address newOwner): hand a token deal's fee proxy to another address.
+    // The one message a deal takes before it is active, so a proxy never stays in a deal nobody approved.
     bytes4 internal constant TRANSFER_PROXY = IBnkrIndexMessages.dacTransferProxy.selector;
+    // data = the same as a PUBLISH_EPOCH proposal's: publish a holder-rewards epoch without the
+    // deal's staked agents, who may all have left once the kernel closed the deal
+    bytes4 internal constant PUBLISH_EPOCH = IBnkrIndexMessages.dacPublishEpoch.selector;
 }
 
 /*//////////////////////////////////////////////////////////////
@@ -131,7 +143,7 @@ struct BankrAddresses {
     address dopplerFees; // Doppler's pool initializer: holds the creator fee shares of Bankr tokens
 }
 
-/// Shared by both deal kinds.
+/// Shared by the two index deal kinds.
 struct RewardsConfig {
     uint16 holderFeeShareBps; // share of claimed index fees added to the holders' budget (0..5000)
     uint16 investToleranceBps; // most a buy may fall short of NAV, index fee included (0..1000)
@@ -140,18 +152,22 @@ struct RewardsConfig {
 
 /// `evaluatorConfig` of a TIME_UNLOCK evaluator.
 struct TimeUnlockConfig {
-    uint64 start; // unix time the clock starts; 0 = when the deal is created
+    uint64 start; // unix time the clock starts; 0 = when the deal is created. A past time counts as already elapsed.
     uint64 cliff; // seconds after start before anything unlocks
     uint64 duration; // seconds after start by which everything is unlocked; cliff == duration unlocks all at once
     uint256 rewardShare; // share of the deal's rewards this evaluator unlocks in total (1e18 = all)
-    bool closeWhenDone; // close the deal once everything is unlocked
+    // Close the deal once everything is unlocked. The kernel closes a deal by itself
+    // when all of its rewards are converted, so this matters for a share below 1e18.
+    bool closeWhenDone;
 }
 
 /// `DealParams.dealConfig` of a BNKR_INDEX_MANAGER deal. The deal activates only
 /// if the live index matches these terms.
 struct AttachConfig {
     address vault; // may be a predicted address of an index not created yet
-    address currentRebalancer; // hands the roles over, and gets them back if the deal never activates
+    // Hands the roles over, and gets them back if the deal never activates. For an
+    // index that exists it must be the index's rebalancer when the deal is created.
+    address currentRebalancer;
     bool requireFeeRecipient; // the deal must already be the fee recipient at activation
     uint16 expectedFeeBps; // IndexHook.feeBpsOf(vault)
     uint16 expectedCreatorShareBps; // FeeSplitter.creatorShareBpsOf(vault)
@@ -186,7 +202,9 @@ struct TokenDealConfig {
     // Zero: the proxy itself is the launch's vesting recipient. Otherwise the
     // account that was, and that lets the proxy move its vested tokens by allowance.
     address vestingRecipient;
-    uint256 vestingLocked; // least amount of the token that must still be locked for that recipient
+    // Least amount of the token that must not have vested yet for that recipient when
+    // the deal activates. Vesting runs with time, so name what will be left by then.
+    uint256 vestingLocked;
     uint16 holderFeeShareBps; // share of the trading fees added to the token holders' budget (0..5000)
     uint64 claimDelay; // challenge window of a holder-rewards epoch, in seconds (0..30 days)
 }

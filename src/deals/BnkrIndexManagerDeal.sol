@@ -16,7 +16,9 @@ import {BnkrIndexDealBase} from "./BnkrIndexDealBase.sol";
 ///         fee recipient. The deal accepts the role in the same transaction in
 ///         which the DAC approves it, and only if the live index matches the terms
 ///         the DAC voted on. Until then the owner keeps the role and can withdraw
-///         the offer at Bankr; the deal never holds it without being active.
+///         the offer at Bankr. What the deal may hold before it is active, the
+///         fee-recipient role and the fees paid to it meanwhile, `reclaim` gives
+///         back to whoever holds the index.
 contract BnkrIndexManagerDeal is BnkrIndexDealBase {
     bool public requireFeeRecipient;
     uint16 public expectedFeeBps;
@@ -27,6 +29,7 @@ contract BnkrIndexManagerDeal is BnkrIndexDealBase {
     error FeeRecipientMissing();
     error IndexTermsMismatch();
     error ComponentsMismatch();
+    error NotTheRebalancer();
 
     constructor(BankrAddresses memory a) BnkrIndexDealBase(a) {}
 
@@ -37,6 +40,13 @@ contract BnkrIndexManagerDeal is BnkrIndexDealBase {
     function _setUpIndex(DealParams calldata params) internal override returns (RewardsConfig memory) {
         AttachConfig memory c = abi.decode(params.dealConfig, (AttachConfig));
 
+        // Whoever proposes the deal writes this field, and `reclaim` pays the
+        // index's fees to it. For an index that exists it has to be the party
+        // that really holds the index.
+        require(
+            !FACTORY.isVault(c.vault) || REBALANCER.rebalancerOf(c.vault) == c.currentRebalancer, NotTheRebalancer()
+        );
+
         vault = c.vault;
         handoverFrom = c.currentRebalancer;
         requireFeeRecipient = c.requireFeeRecipient;
@@ -45,6 +55,15 @@ contract BnkrIndexManagerDeal is BnkrIndexDealBase {
         _expectedComponents = c.expectedComponents;
 
         return c.rewards;
+    }
+
+    // This deal takes the rebalancer role only when it activates. Until then
+    // whoever holds that role holds the index, and is the one to give the rest
+    // back to. The terms' `currentRebalancer` stands in only for an index that
+    // does not exist, or one created with this deal as its rebalancer.
+    function _reclaimTo() internal view override returns (address) {
+        address live = REBALANCER.rebalancerOf(vault);
+        return live == address(0) || live == address(this) ? handoverFrom : live;
     }
 
     function _takeRoles() internal override {

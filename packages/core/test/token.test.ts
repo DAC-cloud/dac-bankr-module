@@ -17,6 +17,7 @@ import {
   tokenExclusions,
   type Transfer,
 } from "../src/index.ts";
+import { FakeChain } from "./fake.ts";
 
 const ZERO = "0x0000000000000000000000000000000000000000" as Address;
 const TOKEN = "0xF77Ed8624B9b07aC71Bdc5FF92832539f9707Ba3" as Address; // Index Maxi
@@ -174,22 +175,18 @@ describe("holderScope", () => {
 });
 
 describe("an epoch for a token whose DAC wraps it", () => {
-  const histories: Record<string, Transfer[]> = {
-    [TOKEN]: [
-      t(50, 950, ZERO, ALICE, 100n),
-      t(51, 951, ZERO, BOB, 100n),
-      t(120, 1020, ALICE, WRAPPED, 100n), // Alice wraps everything
-      t(130, 1030, ZERO, TREASURY, 500n), // the treasury's tokens earn nothing
-    ],
-    [WRAPPED]: [t(120, 1020, ZERO, ALICE, 100n)],
-  };
-  const loadTransfers = async (token: Address) => histories[getAddress(token)] ?? [];
+  const chain = new FakeChain("token", TOKEN, WRAPPED)
+    .move(TOKEN, 50, ZERO, ALICE, 100n)
+    .move(TOKEN, 51, ZERO, BOB, 100n)
+    .move(TOKEN, 120, ALICE, WRAPPED, 100n) // Alice wraps everything
+    .move(WRAPPED, 120, ZERO, ALICE, 100n)
+    .move(TOKEN, 130, ZERO, TREASURY, 500n); // the treasury's tokens earn nothing
 
   it("pays the holder who wrapped the same as the one who did not", async () => {
     const file = await buildEpoch({
-      client: fakeClient("token"),
+      client: chain.client(),
       rewards: REWARDS,
-      loadTransfers,
+      loadTransfers: chain.loadTransfers,
       totals: [{ token: INDEX, total: 1_000n }],
       toBlock: 199n,
     });
@@ -202,7 +199,8 @@ describe("an epoch for a token whose DAC wraps it", () => {
     checkEpochFile(file);
 
     // Anyone recomputing it loads the same two histories and gets the same root.
-    const again = await recomputeEpoch(file, fakeClient("token"), loadTransfers);
+    const again = await recomputeEpoch(file, chain.client(), chain.loadTransfers);
+    expect(again.problems).toEqual([]);
     expect(again.matches).toBe(true);
   });
 });

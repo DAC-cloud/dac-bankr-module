@@ -34,6 +34,9 @@ import {IDopplerFees, IDopplerToken, DopplerPool} from "../bankr/IDoppler.sol";
 contract BnkrFeeProxy is ReentrancyGuard {
     using SafeERC20 for IERC20;
 
+    /// The overload of a Doppler token's `computeAvailableVestedAmount` that takes a schedule id.
+    bytes4 internal constant AVAILABLE_VESTED = bytes4(keccak256("computeAvailableVestedAmount(address,uint256)"));
+
     IDopplerFees public immutable FEES;
     /// The module factory that created this proxy. Only its deals may attach.
     address public immutable MODULE;
@@ -53,6 +56,7 @@ contract BnkrFeeProxy is ReentrancyGuard {
     event Attached(address indexed dac, uint256 indexed dealId, address indexed deal);
     event Collected(address indexed token, address indexed quote, uint256 quoteFees, uint256 tokenFees, uint256 vested);
     event VestedPulled(address indexed token, address indexed recipient, uint256 amount);
+    event FeesNotCollected(address indexed token);
 
     error NotOwner();
     error AlreadyAttached();
@@ -60,6 +64,8 @@ contract BnkrFeeProxy is ReentrancyGuard {
     error ZeroAddress();
     error UnknownToken();
     error AllowanceTooLarge();
+    error PaymentFailed();
+    error InvalidOwner();
 
     constructor(IDopplerFees fees, address creator) {
         require(creator != address(0), ZeroAddress());
@@ -103,7 +109,7 @@ contract BnkrFeeProxy is ReentrancyGuard {
     ///      both facts come from the DAC's own records. This module's deals call
     ///      this from inside the DAC's approval and nowhere else, so a deal that
     ///      the DAC has not approved never owns the proxy.
-    function attach(uint256 dealId) external {
+    function attach(uint256 dealId) external nonReentrant {
         require(!attached, AlreadyAttached());
         address dac = allowedDac;
         require(dac != address(0), NotADealOfTheAllowedDac());
@@ -122,8 +128,17 @@ contract BnkrFeeProxy is ReentrancyGuard {
     /// @notice Hands the proxy to another address. Before a DAC attaches this is
     ///         the creator's to use; afterwards only the owning deal can, by
     ///         governance.
+    /// @dev Not the way to hand the proxy to a DAC: use `allow`. A deal that was
+    ///      given the proxy without attaching refuses to activate with it.
     function transferOwnership(address to) external onlyOwner {
         require(to != address(0), ZeroAddress());
+        // Owned by itself the proxy would pay itself, for good.
+        require(to != address(this), InvalidOwner());
+        // An offer the previous owner made is not the new owner's offer.
+        if (!attached && allowedDac != address(0)) {
+            allowedDac = address(0);
+            emit DacAllowed(address(0));
+        }
         _setOwner(to);
     }
 
@@ -152,14 +167,21 @@ contract BnkrFeeProxy is ReentrancyGuard {
         require(key.hooks != address(0), UnknownToken());
         quote = key.currency0 == token ? key.currency1 : key.currency0;
 
-        // Pays this proxy its share; Doppler pays nobody but the caller.
-        FEES.collectFees(DopplerPool.id(key));
+        // Pays this proxy its share of the fees. Doppler stops paying a pool
+        // that has left the locked state; what has vested must get through all
+        // the same.
+        try FEES.collectFees(DopplerPool.id(key)) {}
+        catch {
+            emit FeesNotCollected(token);
+        }
 
-        vested = _releaseVested(token);
-
-        // Whatever else the proxy holds of the token is fees.
-        tokenFees = _forward(token) - vested;
-        quoteFees = _forward(quote);
+        // Whatever the proxy holds of the token beyond the vested part is fees.
+        (tokenFees, vested) = _payOut(token);
+        // The quote can itself be a launched token with an allocation vesting
+        // here. It leaves by the same door, so its own count stays right; the
+        // caller is told about `token`'s vesting only.
+        (uint256 quoteOther, uint256 quoteVested) = _payOut(quote);
+        quoteFees = quoteOther + quoteVested;
 
         emit Collected(token, quote, quoteFees, tokenFees, vested);
     }
@@ -214,18 +236,40 @@ contract BnkrFeeProxy is ReentrancyGuard {
         }
     }
 
-    /// @dev Anybody can make the token release to this proxy at any moment, so
+    /// @dev The only way anything leaves this proxy: all it holds of `currency`
+    ///      goes to the owner, and the vested part is told from the rest.
+    ///      Because every exit passes through here, a token's vesting count
+    ///      holds whichever pool's collection moves the tokens out.
+    /// @return other what was sent beyond the vested part: fees, and anything
+    ///         else that was sent to the proxy
+    /// @return vested vested tokens sent
+    function _payOut(address currency) internal returns (uint256 other, uint256 vested) {
+        if (currency != address(0)) vested = _releaseVested(currency);
+        uint256 sent = _forward(currency);
+        // Never report more than was sent, whatever a token's ledger says.
+        if (vested > sent) vested = sent;
+        other = sent - vested;
+    }
+
+    /// @dev Anybody can make a token release to this proxy at any moment, so
     ///      "vested" is read from the token's own ledger, never from what
-    ///      happens to be releasable during this call.
+    ///      happens to be releasable during this call. Bankr launches have one
+    ///      vesting schedule, with id 0.
     function _releaseVested(address token) internal returns (uint256 vested) {
+        // A quote can be any token, and most know nothing of vesting. Asked
+        // this way, a token that has no answer cannot fail the collection.
+        (bool ok, bytes memory answer) =
+            token.staticcall(abi.encodeWithSelector(AVAILABLE_VESTED, address(this), uint256(0)));
+        if (!ok || answer.length != 32) return 0;
+
         IDopplerToken t = IDopplerToken(token);
-        // Not every token has a vested allocation, or this way of releasing it.
-        try t.computeAvailableVestedAmount(address(this), 0) returns (uint256 available) {
-            if (available > 0) t.releaseFor(address(this), 0, 0);
-            (, uint256 released) = t.vestingOf(address(this), 0);
-            vested = released - vestedForwarded[token];
+        if (abi.decode(answer, (uint256)) > 0) t.releaseFor(address(this), 0, 0);
+        (, uint256 released) = t.vestingOf(address(this), 0);
+        uint256 forwarded = vestedForwarded[token];
+        if (released > forwarded) {
+            vested = released - forwarded;
             vestedForwarded[token] = released;
-        } catch {}
+        }
     }
 
     function _forward(address currency) internal returns (uint256 amount) {
@@ -234,7 +278,7 @@ contract BnkrFeeProxy is ReentrancyGuard {
             amount = address(this).balance;
             if (amount > 0) {
                 (bool ok,) = to.call{value: amount}("");
-                require(ok);
+                require(ok, PaymentFailed());
             }
         } else {
             amount = IERC20(currency).balanceOf(address(this));

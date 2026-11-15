@@ -13,10 +13,13 @@ import {PoolKey} from "./IBankr.sol";
 ///         It holds the locked liquidity of every launch and splits the pool fee
 ///         among beneficiaries: 95% to the creator, 5% to Doppler.
 interface IDopplerFees {
-    /// Pulls the pool's fees in. Pays the caller its share, and only the caller.
+    /// Pulls the pool's fees in and pays the caller its share. Reverts for a
+    /// pool that is not in the locked state.
     function collectFees(bytes32 poolId) external returns (uint128 fees0, uint128 fees1);
 
-    /// Moves the caller's whole share to `newBeneficiary`. One step, no acceptance.
+    /// Moves the caller's whole share to `newBeneficiary`. One step, no
+    /// acceptance. Both are paid what they had accrued until then, so this
+    /// can send fees to an address that did not ask for them.
     function updateBeneficiary(bytes32 poolId, address newBeneficiary) external;
 
     /// A beneficiary's share of the pool fee; 1e18 is all of it.

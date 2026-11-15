@@ -2,7 +2,7 @@ import { getAddress, type Address, type Hex, type PublicClient } from "viem";
 import { rewardsAbi } from "./abi.ts";
 import { allocationsOf, type EpochFile } from "./epoch.ts";
 import { encodeClaim, type ClaimInput } from "./governance.ts";
-import { buildTree, proofFor } from "./merkle.ts";
+import { buildTree, proofFor, type RewardsTree } from "./merkle.ts";
 
 export type EpochStatus = "unpublished" | "challenge" | "claimable" | "cancelled";
 
@@ -16,9 +16,13 @@ export interface OnChainEpoch {
   tokens: readonly Address[];
 }
 
+/** More epochs than a rewards contract sees in its life. One that reports more is not what it claims to be. */
+export const MAX_EPOCHS = 10_000;
+
 /** Every epoch the rewards contract has, oldest first. */
 export async function readEpochs(client: PublicClient, rewards: Address): Promise<OnChainEpoch[]> {
   const count = await client.readContract({ address: rewards, abi: rewardsAbi, functionName: "epochCount" });
+  if (count > BigInt(MAX_EPOCHS)) throw new Error(`${rewards} reports ${count} epochs, more than any rewards contract has`);
   const ids = Array.from({ length: Number(count) }, (_, n) => BigInt(n + 1));
   const epochs = await Promise.all(
     ids.map((id) => client.readContract({ address: rewards, abi: rewardsAbi, functionName: "epoch", args: [id] })),
@@ -32,6 +36,16 @@ export async function readEpochs(client: PublicClient, rewards: Address): Promis
     cancelled: e.cancelled,
     tokens: e.tokens,
   }));
+}
+
+/** What an epoch set aside of each of its tokens. */
+export async function readEpochTotals(client: PublicClient, rewards: Address, epoch: OnChainEpoch): Promise<Map<Address, bigint>> {
+  const totals = await Promise.all(
+    epoch.tokens.map((token) =>
+      client.readContract({ address: rewards, abi: rewardsAbi, functionName: "epochTotal", args: [epoch.epochId, token] }),
+    ),
+  );
+  return new Map(epoch.tokens.map((token, n) => [getAddress(token), totals[n]!]));
 }
 
 /** The chain's own clock: the timestamp of its latest block. Claims open by this, not by wall-clock time. */
@@ -57,57 +71,111 @@ export interface AccountEntry {
 }
 
 /**
+ * Keeps the Merkle trees of the files asked for most recently, so a service
+ * does not rebuild one for every request. Files are immutable: a root always
+ * stands for the same leaves.
+ */
+export class TreeCache {
+  private trees = new Map<string, { tree: RewardsTree; leaves: number }>();
+  private leaves = 0;
+
+  constructor(private readonly maxLeaves = 500_000) {}
+
+  get(file: EpochFile): RewardsTree {
+    const key = `${file.chainId}:${file.rewards.toLowerCase()}:${file.root.toLowerCase()}`;
+    const hit = this.trees.get(key);
+    if (hit) {
+      // Re-inserted, so the map's order runs from least to most recently used.
+      this.trees.delete(key);
+      this.trees.set(key, hit);
+      return hit.tree;
+    }
+
+    const tree = buildTree(allocationsOf(file));
+    this.trees.set(key, { tree, leaves: file.allocations.length });
+    this.leaves += file.allocations.length;
+    for (const [oldest, entry] of this.trees) {
+      if (this.leaves <= this.maxLeaves || oldest === key) break;
+      this.trees.delete(oldest);
+      this.leaves -= entry.leaves;
+    }
+    return tree;
+  }
+}
+
+export interface AccountEntriesOptions {
+  /** The chain's clock, if the caller has read it already. */
+  now?: number;
+  /** The contract's epochs, if the caller has read them already. */
+  epochs?: OnChainEpoch[];
+  trees?: TreeCache;
+}
+
+/**
  * What one account is owed across a set of epoch files, checked against the
  * chain: which epochs are published, which are still in their challenge window,
  * and what has been claimed already.
+ *
+ * A root stands for a list of allocations, not for an epoch: the same list can
+ * be published for two block ranges, and then each of those epochs pays it.
  */
 export async function accountEntries(
   client: PublicClient,
   rewards: Address,
   files: EpochFile[],
   account: Address,
-  now?: number,
+  options: AccountEntriesOptions = {},
 ): Promise<AccountEntry[]> {
   const who = getAddress(account);
-  const onChain = await readEpochs(client, rewards);
-  const at = now ?? (await chainNow(client));
-  // A root can be published again after a cancelled attempt; the live one wins.
-  const byRoot = new Map<string, OnChainEpoch>();
+  const whoLower = who.toLowerCase();
+  const onChain = options.epochs ?? (await readEpochs(client, rewards));
+  const at = options.now ?? (await chainNow(client));
+
+  const byRoot = new Map<string, OnChainEpoch[]>();
   for (const e of onChain) {
-    const known = byRoot.get(e.root.toLowerCase());
-    if (!known || known.cancelled) byRoot.set(e.root.toLowerCase(), e);
+    const key = e.root.toLowerCase();
+    byRoot.set(key, [...(byRoot.get(key) ?? []), e]);
   }
 
-  const entries: AccountEntry[] = [];
+  const pending: Promise<AccountEntry>[] = [];
   for (const file of files) {
-    const mine = allocationsOf(file).filter((a) => a.account === who);
+    const mine = file.allocations.filter((a) => a.account.toLowerCase() === whoLower);
     if (mine.length === 0) continue;
 
-    const tree = buildTree(allocationsOf(file));
-    const epoch = byRoot.get(file.root.toLowerCase());
-    for (const a of mine) {
-      const leaf = proofFor(tree, who, a.token)!;
-      const claimed = epoch
-        ? await client.readContract({
-            address: rewards,
-            abi: rewardsAbi,
-            functionName: "claimed",
-            args: [epoch.epochId, who, a.token],
-          })
-        : false;
-      entries.push({
-        root: file.root,
-        epochId: epoch?.epochId ?? null,
-        status: statusOf(epoch, at),
-        claimableAt: epoch?.claimableAt ?? null,
-        token: a.token,
-        amount: a.amount,
-        proof: leaf.proof,
-        claimed,
-      });
+    const tree = options.trees ? options.trees.get(file) : buildTree(allocationsOf(file));
+    const published = byRoot.get(file.root.toLowerCase()) ?? [];
+    const live = published.filter((e) => !e.cancelled);
+    // With no live epoch, the last attempt says why: cancelled, or never published.
+    const epochs: (OnChainEpoch | undefined)[] = live.length ? live : [published.at(-1)];
+
+    for (const epoch of epochs) {
+      for (const a of mine) {
+        const token = getAddress(a.token);
+        const leaf = proofFor(tree, who, token)!;
+        pending.push(
+          (async () => ({
+            root: file.root,
+            epochId: epoch?.epochId ?? null,
+            status: statusOf(epoch, at),
+            claimableAt: epoch?.claimableAt ?? null,
+            token,
+            amount: BigInt(a.amount),
+            proof: leaf.proof,
+            claimed:
+              epoch && !epoch.cancelled
+                ? await client.readContract({
+                    address: rewards,
+                    abi: rewardsAbi,
+                    functionName: "claimed",
+                    args: [epoch.epochId, who, token],
+                  })
+                : false,
+          }))(),
+        );
+      }
     }
   }
-  return entries;
+  return Promise.all(pending);
 }
 
 /** The claims that can be sent right now, and the transaction that sends them. */

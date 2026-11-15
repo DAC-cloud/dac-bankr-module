@@ -81,8 +81,9 @@ contract IndexHolderRewardsTest is Test {
     }
 
     function _publish(bytes32 root, address[] memory tokens, uint256[] memory totals) internal returns (uint256) {
+        uint64 from = rewards.nextFromBlock();
         vm.prank(deal_);
-        return rewards.publishEpoch(root, uint64(block.number - 1), tokens, totals, "ipfs://x");
+        return rewards.publishEpoch(root, from, uint64(block.number - 1), tokens, totals, "ipfs://x");
     }
 
     function _claim(uint256 epochId, Alloc memory a, bytes32[] memory proof) internal {
@@ -156,40 +157,72 @@ contract IndexHolderRewardsTest is Test {
         vm.warp(block.timestamp + DELAY);
         vm.roll(block.number + 50);
 
-        // A range that reaches back into the first epoch is refused.
-        vm.prank(deal_);
+        // A range that reaches back into the first epoch is refused, and so is
+        // one that leaves a gap after it.
+        uint64 last = uint64(block.number - 1);
+        vm.startPrank(deal_);
         vm.expectRevert(IndexHolderRewards.InvalidBlockRange.selector);
-        rewards.publishEpoch(keccak256("two"), firstEnd, tokens, totals, "");
+        rewards.publishEpoch(keccak256("two"), firstEnd, last, tokens, totals, "");
+        vm.expectRevert(IndexHolderRewards.InvalidBlockRange.selector);
+        rewards.publishEpoch(keccak256("two"), firstEnd + 2, last, tokens, totals, "");
+        vm.stopPrank();
 
         _publish(keccak256("two"), tokens, totals);
         assertEq(rewards.epoch(2).fromBlock, firstEnd + 1, "the second starts where the first ended");
     }
 
+    function test_allocationsWorkedOutForOneRangeAreNotPaidForAnother() public {
+        usdc.mint(address(rewards), 300e6);
+        (address[] memory tokens, uint256[] memory totals) = _one(address(usdc), 100e6);
+
+        // Epoch 1 is published; allocations for the blocks after it are worked out.
+        uint256 first = _publish(keccak256("one"), tokens, totals);
+        vm.roll(block.number + 50);
+        uint64 staleFrom = rewards.nextFromBlock();
+        uint64 staleTo = uint64(block.number - 1);
+
+        // Epoch 1 is cancelled: its blocks are unpaid again, so the next epoch
+        // has to start earlier than those allocations assumed.
+        vm.startPrank(deal_);
+        rewards.cancelEpoch(first);
+        assertLt(rewards.nextFromBlock(), staleFrom);
+
+        vm.expectRevert(IndexHolderRewards.InvalidBlockRange.selector);
+        rewards.checkEpoch(keccak256("stale"), staleFrom, staleTo, tokens, totals);
+        vm.expectRevert(IndexHolderRewards.InvalidBlockRange.selector);
+        rewards.publishEpoch(keccak256("stale"), staleFrom, staleTo, tokens, totals, "");
+        vm.stopPrank();
+    }
+
     function test_publish_onlyTheDeal_andOnlyValidTerms() public {
         usdc.mint(address(rewards), 100e6);
         (address[] memory tokens, uint256[] memory totals) = _one(address(usdc), 100e6);
+        uint64 from = rewards.nextFromBlock();
         uint64 toBlock = uint64(block.number - 1);
 
         vm.expectRevert(IndexHolderRewards.NotDeal.selector);
-        rewards.publishEpoch(keccak256("r"), toBlock, tokens, totals, "");
+        rewards.publishEpoch(keccak256("r"), from, toBlock, tokens, totals, "");
 
         vm.startPrank(deal_);
         vm.expectRevert(IndexHolderRewards.InvalidEpoch.selector);
-        rewards.publishEpoch(bytes32(0), toBlock, tokens, totals, "");
+        rewards.publishEpoch(bytes32(0), from, toBlock, tokens, totals, "");
 
         // The current block is not finished; a future one even less.
         vm.expectRevert(IndexHolderRewards.InvalidBlockRange.selector);
-        rewards.publishEpoch(keccak256("r"), uint64(block.number), tokens, totals, "");
+        rewards.publishEpoch(keccak256("r"), from, uint64(block.number), tokens, totals, "");
+        // The range cannot end before it starts, nor start anywhere but at the first unpaid block.
         vm.expectRevert(IndexHolderRewards.InvalidBlockRange.selector);
-        rewards.publishEpoch(keccak256("r"), uint64(startBlock - 1), tokens, totals, "");
+        rewards.publishEpoch(keccak256("r"), from, uint64(startBlock - 1), tokens, totals, "");
+        vm.expectRevert(IndexHolderRewards.InvalidBlockRange.selector);
+        rewards.publishEpoch(keccak256("r"), from + 1, toBlock, tokens, totals, "");
 
         totals[0] = 100e6 + 1;
         vm.expectRevert(abi.encodeWithSelector(IndexHolderRewards.InsufficientBudget.selector, address(usdc)));
-        rewards.publishEpoch(keccak256("r"), toBlock, tokens, totals, "");
+        rewards.publishEpoch(keccak256("r"), from, toBlock, tokens, totals, "");
 
         totals[0] = 0;
         vm.expectRevert(IndexHolderRewards.InvalidEpoch.selector);
-        rewards.publishEpoch(keccak256("r"), toBlock, tokens, totals, "");
+        rewards.publishEpoch(keccak256("r"), from, toBlock, tokens, totals, "");
 
         // Lists that do not line up, repeat a token, or are empty.
         address[] memory twice = new address[](2);
@@ -199,11 +232,11 @@ contract IndexHolderRewardsTest is Test {
         two[0] = 10e6;
         two[1] = 10e6;
         vm.expectRevert(IndexHolderRewards.InvalidEpoch.selector);
-        rewards.publishEpoch(keccak256("r"), toBlock, twice, two, "");
+        rewards.publishEpoch(keccak256("r"), from, toBlock, twice, two, "");
         vm.expectRevert(IndexHolderRewards.InvalidEpoch.selector);
-        rewards.publishEpoch(keccak256("r"), toBlock, tokens, two, "");
+        rewards.publishEpoch(keccak256("r"), from, toBlock, tokens, two, "");
         vm.expectRevert(IndexHolderRewards.InvalidEpoch.selector);
-        rewards.publishEpoch(keccak256("r"), toBlock, new address[](0), new uint256[](0), "");
+        rewards.publishEpoch(keccak256("r"), from, toBlock, new address[](0), new uint256[](0), "");
         vm.stopPrank();
     }
 
@@ -387,9 +420,10 @@ contract IndexHolderRewardsTest is Test {
         usdc.mint(address(rewards), 10e6);
         (address[] memory tokens, uint256[] memory totals) = _one(address(usdc), 10e6);
 
+        uint64 from = rewards.nextFromBlock();
         vm.prank(deal_);
         vm.expectRevert(IndexHolderRewards.PreviousEpochNotFinal.selector);
-        rewards.publishEpoch(keccak256("next"), uint64(block.number - 1), tokens, totals, "");
+        rewards.publishEpoch(keccak256("next"), from, uint64(block.number - 1), tokens, totals, "");
 
         vm.warp(block.timestamp + DELAY);
         _publish(keccak256("next"), tokens, totals);
@@ -408,8 +442,9 @@ contract IndexHolderRewardsTest is Test {
         usdc.mint(address(instant), 10e6);
         (address[] memory tokens, uint256[] memory totals) = _one(address(usdc), 10e6);
 
+        uint64 from = instant.nextFromBlock();
         vm.startPrank(deal_);
-        uint256 id = instant.publishEpoch(Merkle.root(leaves), uint64(block.number - 1), tokens, totals, "");
+        uint256 id = instant.publishEpoch(Merkle.root(leaves), from, uint64(block.number - 1), tokens, totals, "");
         vm.expectRevert(IndexHolderRewards.EpochIsFinal.selector);
         instant.cancelEpoch(id);
         vm.stopPrank();

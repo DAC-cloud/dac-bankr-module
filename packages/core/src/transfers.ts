@@ -76,10 +76,14 @@ export async function fetchTransfersAlchemy(
       if (!t.to || t.rawContract.value === null || Number.isNaN(logIndex)) {
         throw new Error(`unexpected transfer record ${t.uniqueId}`);
       }
+      // Holding time is measured by these: a record without one would silently
+      // cost its account all its weight.
+      const timestamp = Math.floor(Date.parse(t.metadata?.blockTimestamp) / 1000);
+      if (!Number.isSafeInteger(timestamp)) throw new Error(`transfer record ${t.uniqueId} has no block time`);
       transfers.push({
         blockNumber: BigInt(t.blockNum),
         logIndex,
-        timestamp: Math.floor(Date.parse(t.metadata.blockTimestamp) / 1000),
+        timestamp,
         from: getAddress(t.from),
         to: getAddress(t.to),
         value: BigInt(t.rawContract.value),
@@ -120,6 +124,7 @@ export async function fetchTransfersLogs(
       if (timestamp === undefined) {
         timestamp = Number((await client.getBlock({ blockNumber: log.blockNumber })).timestamp);
       }
+      if (!Number.isSafeInteger(timestamp)) throw new Error(`no block time for block ${log.blockNumber}`);
       timestamps.set(log.blockNumber, timestamp);
 
       transfers.push({

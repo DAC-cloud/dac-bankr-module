@@ -5,7 +5,8 @@ import "forge-std/Test.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {BnkrFixture} from "./BnkrFixture.sol";
 import {Trader, BankrErrors} from "./BaseFork.sol";
-import {DealParams, ProposalParams} from "dac-cloud/interfaces/Structs.sol";
+import {DealParams, ProposalParams, VotingConfig} from "dac-cloud/interfaces/Structs.sol";
+import {BnkrIndexModuleFactory} from "../../src/BnkrIndexModuleFactory.sol";
 import {IDealCell} from "dac-cloud/interfaces/IDealCell.sol";
 import {IDealCellAdapter} from "dac-cloud/kernel/interfaces/IDealCellAdapter.sol";
 import {IVoting} from "dac-cloud/interfaces/IVoting.sol";
@@ -252,7 +253,9 @@ contract ManagerDealTest is BnkrFixture {
                 typ: BnkrProposalType.PUBLISH_EPOCH,
                 target: address(0),
                 i: 0,
-                data: abi.encode(root, uint64(block.number - 1), tokens, totals, "ipfs://allocations")
+                data: abi.encode(
+                    root, rewards.nextFromBlock(), uint64(block.number - 1), tokens, totals, "ipfs://allocations"
+                )
             })
         );
     }
@@ -384,6 +387,50 @@ contract ManagerDealTest is BnkrFixture {
         vm.prank(indexOwner);
         deal_.reclaim();
         assertEq(uint8(deal_.status()), uint8(BnkrIndexDealBase.Status.RECLAIMED));
+    }
+
+    function test_create_refusesAFalsePreviousOwner() public {
+        // Whoever proposes the deal writes `currentRebalancer`, and a reclaim pays
+        // the index's fees to it. Naming anybody but the index's real rebalancer
+        // is refused before the owner can be talked into handing anything over.
+        AttachConfig memory c = _attachConfig();
+        c.currentRebalancer = agent;
+        DealParams memory p = dealParams(BnkrDealType.BNKR_INDEX_MANAGER, abi.encode(c), 0);
+        vm.expectRevert(BnkrIndexManagerDeal.NotTheRebalancer.selector);
+        vm.prank(agent);
+        dealManager.createDealProposal(p);
+    }
+
+    function test_create_onlyThroughADacsDealManager() public {
+        // A deal the factory made for an outsider would look genuine to an
+        // index's owner while answering to the outsider's own "DealCell".
+        DealParams memory p = dealParams(BnkrDealType.BNKR_INDEX_MANAGER, abi.encode(_attachConfig()), 0);
+        VotingConfig memory votingConfig = dac.getVotingConfig();
+        address attacker = makeAddr("attacker");
+        vm.expectRevert(BnkrIndexModuleFactory.NotDealManager.selector);
+        vm.prank(attacker);
+        module.deployDeal(7, p, address(dac), attacker, votingConfig);
+    }
+
+    function test_reclaim_goesToWhoeverHoldsTheIndex() public {
+        _createDeal(_attachConfig(), 0);
+        _handOver();
+
+        // The index changes hands at Bankr while the deal is still waiting.
+        address newOwner = makeAddr("new-owner");
+        vm.prank(indexOwner);
+        REBALANCER.transferRebalancer(vault, newOwner);
+        vm.prank(newOwner);
+        REBALANCER.acceptRebalancer(vault);
+
+        // The party named in the terms no longer holds it and cannot reclaim.
+        vm.expectRevert(DACErrorsLib.NotAuthorized.selector);
+        vm.prank(indexOwner);
+        deal_.reclaim();
+
+        vm.prank(newOwner);
+        deal_.reclaim();
+        assertEq(FEE_SPLITTER.creatorRecipientOf(vault), newOwner);
     }
 
     function test_reclaim_byAnyoneOnceTheApprovalDeadlineHasPassed() public {
@@ -538,7 +585,8 @@ contract ManagerDealTest is BnkrFixture {
         // A rewards epoch that hands out more than the holders' budget holds.
         skipBlocks(10);
         _expectCreateRevert(
-            publishEpochParams(keccak256("root"), address(USDC), 1e6), IndexHolderRewards.InsufficientBudget.selector
+            publishEpochParams(rewards, keccak256("root"), address(USDC), 1e6),
+            IndexHolderRewards.InsufficientBudget.selector
         );
 
         // A holder fee share above the cap, and a zero fee recipient.
@@ -864,7 +912,7 @@ contract ManagerDealTest is BnkrFixture {
 
         skipBlocks(100);
         (bytes32 root, bytes32[] memory leaves) = _soloEpoch(holder, 500e6);
-        passAgentProposal(h.dealAddr, publishEpochParams(root, address(USDC), 500e6));
+        passAgentProposal(h.dealAddr, publishEpochParams(rewards, root, address(USDC), 500e6));
 
         vm.warp(block.timestamp + 1 days);
         IndexHolderRewards.Claim[] memory claims = new IndexHolderRewards.Claim[](1);
@@ -880,7 +928,7 @@ contract ManagerDealTest is BnkrFixture {
 
         // A root that pays the wrong account.
         (bytes32 wrong, bytes32[] memory wrongLeaves) = _soloEpoch(makeAddr("not-a-holder"), 100e6);
-        passAgentProposal(h.dealAddr, publishEpochParams(wrong, address(USDC), 100e6));
+        passAgentProposal(h.dealAddr, publishEpochParams(rewards, wrong, address(USDC), 100e6));
         uint64 from = rewards.epoch(1).fromBlock;
 
         // Cancelling is the fast path: it cannot be held up by a DAC challenge.
@@ -916,7 +964,7 @@ contract ManagerDealTest is BnkrFixture {
         rewards.claim(claims);
 
         (bytes32 right,) = _soloEpoch(holder, 100e6);
-        passAgentProposal(h.dealAddr, publishEpochParams(right, address(USDC), 100e6));
+        passAgentProposal(h.dealAddr, publishEpochParams(rewards, right, address(USDC), 100e6));
         assertEq(rewards.epoch(2).fromBlock, from);
     }
 
@@ -926,7 +974,7 @@ contract ManagerDealTest is BnkrFixture {
         skipBlocks(100);
 
         (bytes32 root,) = _soloEpoch(makeAddr("not-a-holder"), 100e6);
-        passAgentProposal(h.dealAddr, publishEpochParams(root, address(USDC), 100e6));
+        passAgentProposal(h.dealAddr, publishEpochParams(rewards, root, address(USDC), 100e6));
 
         // Main-token holders withdraw it without the agents.
         sendDacMessage(h.dealId, BnkrDealMessage.CANCEL_EPOCH, abi.encode(uint256(1)));
@@ -939,7 +987,7 @@ contract ManagerDealTest is BnkrFixture {
         fundUsdc(address(rewards), 100e6);
         skipBlocks(100);
         (bytes32 root,) = _soloEpoch(holder, 100e6);
-        passAgentProposal(h.dealAddr, publishEpochParams(root, address(USDC), 100e6));
+        passAgentProposal(h.dealAddr, publishEpochParams(rewards, root, address(USDC), 100e6));
 
         vm.warp(block.timestamp + 1 days);
         vm.prank(agent);
@@ -963,8 +1011,9 @@ contract ManagerDealTest is BnkrFixture {
         skipBlocks(100);
         (bytes32 root,) = _soloEpoch(holder, 100e6);
 
+        ProposalParams memory epochParams = publishEpochParams(rewards, root, address(USDC), 100e6);
         vm.prank(agent);
-        uint256 proposalId = Deal(h.dealAddr).createStakedAgentProposal(publishEpochParams(root, address(USDC), 100e6));
+        uint256 proposalId = Deal(h.dealAddr).createStakedAgentProposal(epochParams);
         vm.prank(founder);
         uint256 challengeId = dac.createManagementProposal(
             ProposalParams({

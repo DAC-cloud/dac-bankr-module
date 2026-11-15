@@ -22,17 +22,34 @@ describe.skipIf(!url)("PostgresStore", () => {
   });
 
   it("stores files and finds them by root, by contract and by holder", async () => {
-    await store.save(second);
-    await store.save(first);
-    await store.save(first); // a repeat upload changes nothing
+    expect(await store.knows(CHAIN_ID, REWARDS)).toBe(false);
+    expect(await store.save(second)).toBe(true);
+    expect(await store.save(first)).toBe(true);
+    expect(await store.save(first)).toBe(false); // a repeat upload changes nothing
+    expect(await store.knows(CHAIN_ID, REWARDS)).toBe(true);
+    expect(await store.knows(1, REWARDS)).toBe(false);
 
     expect(await store.get(CHAIN_ID, REWARDS, first.root)).toEqual(first);
     expect(await store.get(CHAIN_ID, REWARDS, `0x${"00".repeat(32)}`)).toBeNull();
 
-    // Oldest block range first, whatever the upload order.
-    expect((await store.list(CHAIN_ID, REWARDS)).map((f) => f.root)).toEqual([first.root, second.root]);
+    // Oldest block range first, whatever the upload order; a listing carries no allocations.
+    const list = await store.list(CHAIN_ID, REWARDS);
+    expect(list.map((f) => f.root)).toEqual([first.root, second.root]);
+    expect(list[0]).not.toHaveProperty("allocations");
+    expect(list[0]).toMatchObject({ fromBlock: "100", toBlock: "199", totals: first.totals });
     expect((await store.listFor(CHAIN_ID, REWARDS, ALICE)).map((f) => f.root)).toEqual([first.root]);
     expect((await store.listFor(CHAIN_ID, REWARDS, BOB)).map((f) => f.root)).toEqual([first.root, second.root]);
     expect(await store.list(1, REWARDS)).toEqual([]);
+  });
+
+  it("replaces what a file says about its allocations only when told to", async () => {
+    const corrected = { ...first, uri: "https://example.org/corrected" };
+    expect(await store.save(corrected)).toBe(false);
+    expect((await store.get(CHAIN_ID, REWARDS, first.root))!.uri).toBe("");
+
+    expect(await store.save(corrected, true)).toBe(true);
+    expect(await store.get(CHAIN_ID, REWARDS, first.root)).toEqual(corrected);
+    // The holders behind the root are found as before.
+    expect((await store.listFor(CHAIN_ID, REWARDS, ALICE)).map((f) => f.uri)).toEqual([corrected.uri]);
   });
 });

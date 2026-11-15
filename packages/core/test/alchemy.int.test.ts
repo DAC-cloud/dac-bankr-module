@@ -1,15 +1,33 @@
 import { describe, expect, it } from "vitest";
 import { createPublicClient, erc20Abi, http, type Address } from "viem";
 import { base } from "viem/chains";
-import { allocate, BASE_MAINNET, buildTree, computeWeights, fetchTransfersAlchemy, ZERO_ADDRESS } from "../src/index.ts";
+import {
+  allocate,
+  BASE_MAINNET,
+  buildTree,
+  checkHistory,
+  computeWeights,
+  fetchTransfersAlchemy,
+  ZERO_ADDRESS,
+} from "../src/index.ts";
 
 // Runs only with an Alchemy Base RPC: BASE_RPC_URL=... pnpm test
 const rpcUrl = process.env.BASE_RPC_URL;
 const AI12 = "0x081e791D7D81C1e109f6Df7B868eC11006764Cd8" as Address; // Bankr's own index
+const MAXI = "0xF77Ed8624B9b07aC71Bdc5FF92832539f9707Ba3" as Address; // a token paired with an index
 const TO_BLOCK = 56_526_757n;
 
 describe.skipIf(!rpcUrl?.includes("alchemy"))("a live index, from Alchemy's transfer history", () => {
   const client = createPublicClient({ chain: base, transport: http(rpcUrl) });
+
+  it("finds both histories complete, balance by balance, and notices one that is not", async () => {
+    for (const token of [AI12, MAXI]) {
+      const transfers = await fetchTransfersAlchemy(rpcUrl!, token, TO_BLOCK);
+      await expect(checkHistory(client, token, transfers, TO_BLOCK), token).resolves.toBeUndefined();
+      // The same history without its latest transfer no longer adds up.
+      await expect(checkHistory(client, token, transfers.slice(0, -1), TO_BLOCK), token).rejects.toThrow(/incomplete/);
+    }
+  }, 180_000);
 
   it("rebuilds every balance, and an epoch from them", async () => {
     const transfers = await fetchTransfersAlchemy(rpcUrl!, AI12, TO_BLOCK);

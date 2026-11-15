@@ -301,6 +301,7 @@ contract TokenDacTest is TokenFixture {
         totals[0] = tokenBudget;
         totals[1] = indexBudget;
 
+        uint64 from = rewards.nextFromBlock();
         vm.prank(agent);
         uint256 proposalId = Deal(address(deal_))
             .createStakedAgentProposal(
@@ -309,7 +310,7 @@ contract TokenDacTest is TokenFixture {
                     target: address(0),
                     i: 0,
                     data: abi.encode(
-                        Merkle.root(leaves), uint64(block.number - 1), tokens, totals, "ipfs://allocations"
+                        Merkle.root(leaves), from, uint64(block.number - 1), tokens, totals, "ipfs://allocations"
                     )
                 })
             );

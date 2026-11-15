@@ -21,6 +21,9 @@ import {MerkleProof} from "@openzeppelin/contracts/utils/cryptography/MerkleProo
 ///         Epochs. The deal publishes one root per epoch. An epoch covers a block
 ///         range that starts where the previous one ended, so every block is paid
 ///         for exactly once, and it states how much of each token it distributes.
+///         Whoever publishes names the range the allocations were worked out
+///         for, and it has to be exactly that one: a root computed for other
+///         blocks is refused.
 ///         That amount is set aside from the budget at once, and claims against an
 ///         epoch can never exceed it: a wrong root can misdirect one epoch's
 ///         amounts, never anything else.
@@ -114,24 +117,26 @@ contract IndexHolderRewards is ReentrancyGuard {
                                   EPOCHS
     //////////////////////////////////////////////////////////////*/
 
-    /// @notice Publishes the allocations for blocks `nextFromBlock..toBlock` and
-    ///         sets `totals` aside from the budget.
+    /// @notice Publishes the allocations for blocks `fromBlock..toBlock` and sets
+    ///         `totals` aside from the budget.
+    /// @param fromBlock First block the allocations cover. Must be `nextFromBlock`.
     /// @param uri Where the full allocation list can be fetched, for anyone who
     ///        wants to recompute the root.
     function publishEpoch(
         bytes32 root,
+        uint64 fromBlock,
         uint64 toBlock,
         address[] calldata tokens,
         uint256[] calldata totals,
         string calldata uri
     ) external returns (uint256 epochId) {
         require(msg.sender == deal, NotDeal());
-        checkEpoch(root, toBlock, tokens, totals);
+        checkEpoch(root, fromBlock, toBlock, tokens, totals);
 
         epochId = ++epochCount;
         Epoch storage e = _epochs[epochId];
         e.root = root;
-        e.fromBlock = nextFromBlock;
+        e.fromBlock = fromBlock;
         e.toBlock = toBlock;
         e.claimableAt = uint64(block.timestamp) + claimDelay;
         e.tokens = tokens;
@@ -147,17 +152,23 @@ contract IndexHolderRewards is ReentrancyGuard {
 
     /// @notice Reverts, with the reason, if an epoch with these terms could not
     ///         be published right now. Lets a proposal be checked before the vote.
-    function checkEpoch(bytes32 root, uint64 toBlock, address[] calldata tokens, uint256[] calldata totals)
-        public
-        view
-    {
+    function checkEpoch(
+        bytes32 root,
+        uint64 fromBlock,
+        uint64 toBlock,
+        address[] calldata tokens,
+        uint256[] calldata totals
+    ) public view {
         require(
             root != bytes32(0) && tokens.length > 0 && tokens.length == totals.length
                 && tokens.length <= MAX_EPOCH_TOKENS,
             InvalidEpoch()
         );
-        // Only finished blocks, and none that an earlier epoch already paid for.
-        require(toBlock >= nextFromBlock && toBlock < block.number, InvalidBlockRange());
+        // Only finished blocks, starting exactly where the last epoch ended. The
+        // start is stated, not assumed: it moves when an epoch is cancelled or
+        // another is published first, and allocations worked out for one range
+        // must not be paid for another.
+        require(fromBlock == nextFromBlock && toBlock >= fromBlock && toBlock < block.number, InvalidBlockRange());
 
         // One epoch in its challenge window at a time, so a cancelled epoch can
         // always hand its block range back to the next one.

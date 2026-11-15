@@ -113,6 +113,7 @@ export const feeProxyAbi = parseAbi([
   "function owner() view returns (address)",
   "function allowedDac() view returns (address)",
   "function attached() view returns (bool)",
+  "function MODULE() view returns (address)",
   "function vestedForwarded(address token) view returns (uint256)",
   "function vestingCover(address token, address recipient) view returns (uint256 locked, uint256 allowance, uint256 pullable)",
   "function allow(address dac)",

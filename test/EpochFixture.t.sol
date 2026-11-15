@@ -36,15 +36,24 @@ contract EpochFixtureTest is Test {
     function test_proposalEncodingMatches_andEveryLeafClaims() public {
         // The proposal the tooling encodes decodes to the fixture's own fields.
         assertEq(bytes4(vm.parseJsonBytes(json, ".proposalTyp")), BnkrProposalType.PUBLISH_EPOCH);
-        (bytes32 root, uint64 toBlock, address[] memory tokens, uint256[] memory totals, string memory uri) =
-            abi.decode(vm.parseJsonBytes(json, ".proposalData"), (bytes32, uint64, address[], uint256[], string));
+        (
+            bytes32 root,
+            uint64 fromBlock,
+            uint64 toBlock,
+            address[] memory tokens,
+            uint256[] memory totals,
+            string memory uri
+        ) = abi.decode(
+            vm.parseJsonBytes(json, ".proposalData"), (bytes32, uint64, uint64, address[], uint256[], string)
+        );
         assertEq(root, vm.parseJsonBytes32(json, ".root"));
+        assertEq(fromBlock, vm.parseJsonUint(json, ".fromBlock"));
         assertEq(toBlock, vm.parseJsonUint(json, ".toBlock"));
         assertEq(uri, vm.parseJsonString(json, ".uri"));
         assertEq(tokens, vm.parseJsonAddressArray(json, ".totalTokens"));
         assertEq(totals, vm.parseJsonUintArray(json, ".totalAmounts"));
 
-        rewards.publishEpoch(root, toBlock, tokens, totals, uri);
+        rewards.publishEpoch(root, fromBlock, toBlock, tokens, totals, uri);
 
         // One transaction built off-chain pays every holder in the tree.
         (bool ok,) = address(rewards).call(vm.parseJsonBytes(json, ".claimCalldata"));
@@ -65,6 +74,7 @@ contract EpochFixtureTest is Test {
     function test_eachProofAlsoWorksOnItsOwn() public {
         rewards.publishEpoch(
             vm.parseJsonBytes32(json, ".root"),
+            uint64(vm.parseJsonUint(json, ".fromBlock")),
             uint64(vm.parseJsonUint(json, ".toBlock")),
             vm.parseJsonAddressArray(json, ".totalTokens"),
             vm.parseJsonUintArray(json, ".totalAmounts"),
@@ -107,13 +117,14 @@ contract EpochFixtureTest is Test {
             assertEq(bytes4(offChainTypes[i]), types[i]);
         }
 
-        bytes4[6] memory messages = [
+        bytes4[7] memory messages = [
             BnkrDealMessage.CANCEL_PLAN,
             BnkrDealMessage.SET_MODE,
             BnkrDealMessage.TRANSFER_REBALANCER,
             BnkrDealMessage.SET_FEE_RECIPIENT,
             BnkrDealMessage.CANCEL_EPOCH,
-            BnkrDealMessage.TRANSFER_PROXY
+            BnkrDealMessage.TRANSFER_PROXY,
+            BnkrDealMessage.PUBLISH_EPOCH
         ];
         bytes[] memory offChainMessages = vm.parseJsonBytesArray(json, ".dacMessages");
         assertEq(offChainMessages.length, messages.length);

@@ -189,11 +189,12 @@ contract IndexDealTest is BnkrFixture {
         DealParams memory params = dealParams(BnkrDealType.BNKR_INDEX, abi.encode(_config("DACXC")), 0);
         uint256 sponsorBefore = USDC.balanceOf(sponsor);
 
-        // ...but `deployDeal` is public, and an attacker calls it with its own DealCell.
+        // ...but only the DAC's own DealManager can have a deal deployed: an
+        // attacker asking the factory directly, with its own DealCell, gets nothing.
         address attacker = makeAddr("attacker");
         VotingConfig memory votingConfig = dac.getVotingConfig();
         vm.prank(attacker);
-        vm.expectRevert(BnkrIndexModuleFactory.SponsorshipNotAuthorized.selector);
+        vm.expectRevert(BnkrIndexModuleFactory.NotDealManager.selector);
         module.deployDeal(1, params, address(dac), attacker, votingConfig);
 
         assertEq(USDC.balanceOf(sponsor), sponsorBefore);

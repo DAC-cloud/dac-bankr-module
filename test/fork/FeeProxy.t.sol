@@ -6,6 +6,7 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {TokenFixture} from "./TokenFixture.sol";
 import {AttachConfig, BnkrDealType} from "../../src/BnkrIndexTypes.sol";
 import {BnkrFeeProxy} from "../../src/token/BnkrFeeProxy.sol";
+import {IDopplerFees} from "../../src/bankr/IDoppler.sol";
 import {BnkrIndexModuleFactory} from "../../src/BnkrIndexModuleFactory.sol";
 import {IDopplerToken, BankrLaunch} from "../../script/common/BankrLaunch.sol";
 
@@ -131,6 +132,52 @@ contract FeeProxyTest is TokenFixture {
         assertEq(proxy.vestedForwarded(address(token)), vested);
     }
 
+    function test_Collect_ATokenQuotedInAnotherCannotUpsetItsVestingCount() public {
+        IDopplerToken token = launchFor(address(proxy), "COMM");
+        // Launches are open to all, and a pool can be quoted in any token: here
+        // a stranger's token is quoted in the one the proxy earns from.
+        vm.prank(stranger);
+        (address junk,,,,) =
+            BankrLaunch.AIRLOCK.create(BankrLaunch.params("Junk", "JUNK", address(token), stranger, keccak256("junk")));
+
+        vm.warp(token.vestingStart() + 30 days);
+        uint256 vested = BankrLaunch.VESTED * 30 / 365;
+
+        // Vested tokens are released to the proxy, then leave it as the "quote"
+        // of the stranger's pool. The owner is paid either way...
+        vm.startPrank(stranger);
+        token.releaseFor(address(proxy), 0);
+        proxy.collect(junk);
+        vm.stopPrank();
+        assertEq(token.balanceOf(creator), vested);
+        assertEq(proxy.vestedForwarded(address(token)), vested);
+
+        // ...and the token's own collection keeps working and counts nothing twice.
+        (,, uint256 tokenFees, uint256 again) = proxy.collect(address(token));
+        assertEq(again, 0);
+        assertEq(tokenFees, 0);
+
+        vm.warp(token.vestingStart() + 60 days);
+        (,,, uint256 next) = proxy.collect(address(token));
+        assertEq(next, BankrLaunch.VESTED * 60 / 365 - vested);
+    }
+
+    function test_Collect_VestedTokensGetThroughWhenFeesCannotBeCollected() public {
+        IDopplerToken token = launchFor(address(proxy), "COMM");
+        vm.warp(token.vestingStart() + 30 days);
+
+        // Doppler refuses to pay, as it does for a pool that left the locked state.
+        vm.mockCallRevert(address(FEES), abi.encodeWithSelector(IDopplerFees.collectFees.selector), "");
+        vm.expectEmit(address(proxy));
+        emit BnkrFeeProxy.FeesNotCollected(address(token));
+        (, uint256 quoteFees, uint256 tokenFees, uint256 vested) = proxy.collect(address(token));
+
+        assertEq(quoteFees, 0);
+        assertEq(tokenFees, 0);
+        assertEq(vested, BankrLaunch.VESTED * 30 / 365);
+        assertEq(token.balanceOf(creator), vested);
+    }
+
     function test_Collect_RefusesATokenDopplerDoesNotKnow() public {
         vm.expectRevert(BnkrFeeProxy.UnknownToken.selector);
         proxy.collect(address(USDC));
@@ -247,6 +294,8 @@ contract FeeProxyTest is TokenFixture {
         vm.startPrank(creator);
         vm.expectRevert(BnkrFeeProxy.ZeroAddress.selector);
         proxy.transferOwnership(address(0));
+        vm.expectRevert(BnkrFeeProxy.InvalidOwner.selector);
+        proxy.transferOwnership(address(proxy));
         proxy.transferOwnership(stranger);
         vm.stopPrank();
 
@@ -255,6 +304,20 @@ contract FeeProxyTest is TokenFixture {
         vm.expectRevert(BnkrFeeProxy.NotOwner.selector);
         vm.prank(creator);
         proxy.allow(address(dac));
+    }
+
+    function test_Ownership_AnOfferDoesNotOutliveItsOwner() public {
+        DealHandle memory h = _pendingDeal();
+        vm.startPrank(creator);
+        proxy.allow(address(dac));
+        proxy.transferOwnership(stranger);
+        vm.stopPrank();
+
+        // The DAC the previous owner named cannot take the proxy from the new one.
+        assertEq(proxy.allowedDac(), address(0));
+        vm.expectRevert(BnkrFeeProxy.NotADealOfTheAllowedDac.selector);
+        vm.prank(h.dealAddr);
+        proxy.attach(h.dealId);
     }
 
     /*//////////////////////////////////////////////////////////////

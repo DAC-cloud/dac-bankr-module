@@ -76,17 +76,20 @@ stage stage6 "DAC message cancels the plan"
 read_state() { python3 -I -c "import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])" "$STATE" "$1"; }
 DEAL=$(read_state deal)
 REWARDS=$("$BIN/cast" call "$DEAL" "rewards()(address)" --rpc-url "$RPC")
-FOUNDER_KEY=0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80   # anvil dev keys 0 and 1
-AGENT_KEY=0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d
+# anvil's development accounts 0 and 1, from its well-known mnemonic
+MNEMONIC="test test test test test test test test test test test junk"
+FOUNDER_KEY=$("$BIN/cast" wallet private-key "$MNEMONIC" 0)
+AGENT_KEY=$("$BIN/cast" wallet private-key "$MNEMONIC" 1)
 API_PORT="${E2E_API_PORT:-8791}"
 API="http://127.0.0.1:$API_PORT"
+UPLOAD_TOKEN="e2e-upload-token-for-the-fork"
 EPOCH="deployments/e2e-epoch.json"
 cli() { pnpm -s bnkr-index --rpc "$RPC" "$@"; }
 
 echo
 echo "=== allocations API"
 # Started as one process, so stopping it by pid leaves nothing behind.
-RPC_URL="$RPC" PORT="$API_PORT" UPLOAD_TOKEN=e2e-token node --import tsx packages/backend/src/server.ts >/dev/null 2>&1 &
+RPC_URL="$RPC" PORT="$API_PORT" UPLOAD_TOKEN="$UPLOAD_TOKEN" node --import tsx packages/backend/src/server.ts >/dev/null 2>&1 &
 API_PID=$!
 trap 'kill $ANVIL_PID $API_PID 2>/dev/null || true' EXIT
 curl -s --retry 40 --retry-delay 1 --retry-connrefused -o /dev/null "$API/health"
@@ -98,8 +101,8 @@ cli deal "$DEAL"
 
 echo
 echo "=== build the epoch: who held the index, for how long"
-cli epoch build --rewards "$REWARDS" --token "$USDC=all" --uri "$API/v1/8453/$REWARDS/epochs" --out "$EPOCH"
-UPLOAD_TOKEN=e2e-token cli epoch upload "$EPOCH" --api "$API"
+cli epoch build --rewards "$REWARDS" --token "$USDC=all" --uri "$API/v1/8453/$REWARDS/epochs/{root}" --out "$EPOCH"
+UPLOAD_TOKEN="$UPLOAD_TOKEN" cli epoch upload "$EPOCH" --api "$API"
 
 echo
 echo "=== the agents publish it by proposal"
@@ -109,7 +112,7 @@ PRIVATE_KEY=$AGENT_KEY cli proposal vote "$DEAL" "$PROPOSAL_ID"
 PRIVATE_KEY=$AGENT_KEY cli proposal execute "$DEAL" "$PROPOSAL_ID"
 
 echo
-echo "=== anyone can recompute it from the chain"
+echo "=== anyone can work it out again from the chain: the holder rules come from the deal, not from the file"
 cli epoch verify "$EPOCH"
 
 echo
@@ -121,7 +124,7 @@ curl -s "$API/v1/8453/$REWARDS/accounts/$TRADER" | python3 -I -c "import json,sy
 "$BIN/cast" rpc --rpc-url "$RPC" evm_mine >/dev/null
 
 echo
-echo "=== a keeper claims for the holder, with the transaction the API hands out"
+echo "=== a keeper claims for the holder, from the files the API serves"
 PRIVATE_KEY=$FOUNDER_KEY cli claim "$TRADER" --rewards "$REWARDS" --api "$API" --send
 
 echo

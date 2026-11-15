@@ -63,7 +63,7 @@ abstract contract BnkrFixture is BaseFork, DacFixture {
 
     /// @dev Core revenue evaluator on returned USDC fees, with a fixed projection:
     ///      the deal may hold no capital at all, so nothing can be derived from it.
-    function revenueEvaluatorConfig() internal view returns (bytes memory) {
+    function revenueEvaluatorConfig() internal pure returns (bytes memory) {
         RevenueSchedule memory schedule = RevenueSchedule({
             token: address(USDC),
             duration: 30 days,
@@ -198,7 +198,7 @@ abstract contract BnkrFixture is BaseFork, DacFixture {
     }
 
     /// @dev `PUBLISH_EPOCH` for a single reward token, covering every finished block.
-    function publishEpochParams(bytes32 root, address token, uint256 total)
+    function publishEpochParams(IndexHolderRewards r, bytes32 root, address token, uint256 total)
         internal
         view
         returns (ProposalParams memory)
@@ -211,7 +211,7 @@ abstract contract BnkrFixture is BaseFork, DacFixture {
             typ: BnkrProposalType.PUBLISH_EPOCH,
             target: address(0),
             i: 0,
-            data: abi.encode(root, uint64(block.number - 1), tokens, totals, "ipfs://allocations")
+            data: abi.encode(root, r.nextFromBlock(), uint64(block.number - 1), tokens, totals, "ipfs://allocations")
         });
     }
 

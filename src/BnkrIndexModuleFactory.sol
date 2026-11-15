@@ -55,6 +55,7 @@ contract BnkrIndexModuleFactory is IModuleFactory {
     error DealKindNotSupported(bytes4 dealKind);
     error EvaluatorKindNotSupported(bytes4 evaluatorKind);
     error SponsorshipNotAuthorized();
+    error NotDealManager();
 
     constructor(
         address indexDealImpl_,
@@ -155,9 +156,9 @@ contract BnkrIndexModuleFactory is IModuleFactory {
     /// @notice Agrees to pay up to `amount` USDC for an index created by a deal
     ///         that `proposer` opens in `dac`. Also approve this factory for the
     ///         USDC. Call again with zero to withdraw.
-    /// @dev A plain token allowance would not be enough: `deployDeal` is public,
-    ///      and anybody can run their own DAC that approves this module. Naming
-    ///      the DAC and the agent is what keeps a third party from spending it.
+    /// @dev A plain token allowance would not be enough: anybody can run their
+    ///      own DAC that approves this module. Naming the DAC and the agent is
+    ///      what keeps a third party from spending it.
     function authorizeSponsorship(address dac, address proposer, uint256 amount) external {
         sponsorship[msg.sender][dac][proposer] = amount;
         emit SponsorshipAuthorized(msg.sender, dac, proposer, amount);
@@ -180,13 +181,16 @@ contract BnkrIndexModuleFactory is IModuleFactory {
                                 DEPLOYMENT
     //////////////////////////////////////////////////////////////*/
 
-    /// @dev Called by a DAC's DealManager during `createDealProposal`. Anybody
-    ///      else may call it too; a deal made that way is not listed in any DAC
-    ///      and, for the creation kind, gets no sponsor money.
+    /// @dev Called by a DAC's DealManager during `createDealProposal`, and by
+    ///      nobody else. A deal made for an outsider would be a genuine deal
+    ///      contract of this module that answers to a DealCell of the caller's
+    ///      choosing: enough to talk an index's owner into handing it the roles.
     function deployDeal(uint256 id, DealParams calldata params, address dac, address dealCell, VotingConfig calldata)
         external
         returns (address dealAddr)
     {
+        require(msg.sender == IDACCell(dac).getDealManager(), NotDealManager());
+
         address impl;
         if (params.dealKind == BnkrDealType.BNKR_INDEX) impl = indexDealImpl;
         else if (params.dealKind == BnkrDealType.BNKR_INDEX_MANAGER) impl = managerDealImpl;
@@ -223,10 +227,10 @@ contract BnkrIndexModuleFactory is IModuleFactory {
         CreateConfig memory c = abi.decode(params.dealConfig, (CreateConfig));
         uint256 cost = c.deadMintAmount + c.creatorBuyAmount;
 
-        // The DealManager only calls this from `createDealProposal`, which the
-        // kernel restricts to `params.proposer` being the caller.
+        // The DealManager only calls `deployDeal` from `createDealProposal`, which
+        // the kernel restricts to `params.proposer` being the caller.
         uint256 authorized = sponsorship[c.sponsor][dac][params.proposer];
-        require(msg.sender == IDACCell(dac).getDealManager() && authorized >= cost, SponsorshipNotAuthorized());
+        require(authorized >= cost, SponsorshipNotAuthorized());
         sponsorship[c.sponsor][dac][params.proposer] = authorized - cost;
 
         usdc.safeTransferFrom(c.sponsor, dealAddr, cost);

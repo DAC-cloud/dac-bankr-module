@@ -6,3 +6,4 @@ broadcast/
 deployments/
 node_modules/
 *.tsbuildinfo
+.claude/

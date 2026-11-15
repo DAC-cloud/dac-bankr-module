@@ -10,7 +10,7 @@ import {IDealCellAdapter} from "dac-cloud/kernel/interfaces/IDealCellAdapter.sol
 import {ProposalParams} from "dac-cloud/interfaces/Structs.sol";
 import {DACErrorsLib} from "dac-cloud/interfaces/DACErrorsLib.sol";
 import {IndexHolderRewards, IndexHolderRewardsFactory} from "../rewards/IndexHolderRewards.sol";
-import {BnkrProposalType} from "../BnkrIndexTypes.sol";
+import {BnkrProposalType, BnkrDealMessage} from "../BnkrIndexTypes.sol";
 
 /// @title BnkrRewardsDealBase
 /// @notice What every deal of this module does with the money it earns.
@@ -153,9 +153,9 @@ abstract contract BnkrRewardsDealBase is Deal {
         if (typ == BnkrProposalType.SET_HOLDER_FEE_SHARE) {
             require(uint256(params.i) <= MAX_HOLDER_FEE_SHARE_BPS, DACErrorsLib.NotAllowed());
         } else if (typ == BnkrProposalType.PUBLISH_EPOCH) {
-            (bytes32 root, uint64 toBlock, address[] memory tokens, uint256[] memory totals,) =
-                abi.decode(params.data, (bytes32, uint64, address[], uint256[], string));
-            rewards.checkEpoch(root, toBlock, tokens, totals);
+            (bytes32 root, uint64 fromBlock, uint64 toBlock, address[] memory tokens, uint256[] memory totals,) =
+                abi.decode(params.data, (bytes32, uint64, uint64, address[], uint256[], string));
+            rewards.checkEpoch(root, fromBlock, toBlock, tokens, totals);
         } else if (typ == BnkrProposalType.FUND_REWARDS) {
             require(
                 uint256(params.i) > 0 && _idleBalance(params.target) >= uint256(params.i), InsufficientIdleBalance()
@@ -171,9 +171,7 @@ abstract contract BnkrRewardsDealBase is Deal {
             holderFeeShareBps = uint16(bps);
             emit HolderFeeShareSet(uint16(bps));
         } else if (typ == BnkrProposalType.PUBLISH_EPOCH) {
-            (bytes32 root, uint64 toBlock, address[] memory tokens, uint256[] memory totals, string memory uri) =
-                abi.decode(proposal.data(), (bytes32, uint64, address[], uint256[], string));
-            emit EpochPublished(rewards.publishEpoch(root, toBlock, tokens, totals, uri), root);
+            _publishEpoch(proposal.data());
         } else if (typ == BnkrProposalType.CANCEL_EPOCH) {
             _cancelEpoch(uint256(proposal.i()));
         } else if (typ == BnkrProposalType.FUND_REWARDS) {
@@ -186,6 +184,35 @@ abstract contract BnkrRewardsDealBase is Deal {
             return false;
         }
         return true;
+    }
+
+    /// @dev The DAC's own levers over holder rewards, for `_onMessageDeal`.
+    ///      Publishing this way needs no staked agent: once the kernel has
+    ///      closed a deal its agents may all leave, while its income, and with
+    ///      it the holders' budget, keeps coming.
+    /// @return handled false when `kind` is not one of the shared kinds
+    function _onRewardsMessage(bytes4 kind, bytes calldata data) internal returns (bool handled) {
+        if (kind == BnkrDealMessage.CANCEL_EPOCH) {
+            _cancelEpoch(abi.decode(data, (uint256)));
+        } else if (kind == BnkrDealMessage.PUBLISH_EPOCH) {
+            _publishEpoch(data);
+        } else {
+            return false;
+        }
+        return true;
+    }
+
+    /// @dev `data` is what a PUBLISH_EPOCH proposal carries.
+    function _publishEpoch(bytes memory data) internal {
+        (
+            bytes32 root,
+            uint64 fromBlock,
+            uint64 toBlock,
+            address[] memory tokens,
+            uint256[] memory totals,
+            string memory uri
+        ) = abi.decode(data, (bytes32, uint64, uint64, address[], uint256[], string));
+        emit EpochPublished(rewards.publishEpoch(root, fromBlock, toBlock, tokens, totals, uri), root);
     }
 
     /// @dev Only inside the epoch's challenge window; the rewards contract enforces it.

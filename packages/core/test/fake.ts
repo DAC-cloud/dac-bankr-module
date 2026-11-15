@@ -1,0 +1,142 @@
+import {
+  ContractFunctionExecutionError,
+  ContractFunctionZeroDataError,
+  getAddress,
+  type Address,
+  type Hex,
+  type PublicClient,
+} from "viem";
+import type { Transfer } from "../src/index.ts";
+
+export const ZERO = "0x0000000000000000000000000000000000000000" as Address;
+export const REWARDS = getAddress("0x00000000000000000000000000000000000feed5");
+export const DEAL = getAddress("0x000000000000000000000000000000000000dea1");
+export const PROXY = getAddress("0x000000000000000000000000000000000000f00d");
+export const DAC = getAddress("0x0000000000000000000000000000000000000dac");
+export const TREASURY = getAddress("0x00000000000000000000000000000000007ea5e7");
+
+export interface FakeEpoch {
+  root: Hex;
+  fromBlock: bigint;
+  toBlock: bigint;
+  claimableAt: bigint;
+  cancelled: boolean;
+  tokens: Address[];
+  totals: bigint[];
+}
+
+/**
+ * Stands in for the chain: tokens whose state is the replay of their transfer
+ * histories, one block per second, and a rewards contract with its deal.
+ */
+export class FakeChain {
+  histories = new Map<Address, Transfer[]>();
+  epochs: FakeEpoch[] = [];
+  claimed = new Set<string>();
+  nextFromBlock = 100n;
+  head = 300n;
+  budget = 1_000_000n;
+  /** Tokens that keep what is sent to the zero address instead of burning it. */
+  keepsAtZero = new Set<Address>();
+  private logIndex = 0;
+
+  constructor(
+    readonly kind: "token" | "index",
+    readonly held: Address,
+    readonly wrapped: Address = ZERO,
+  ) {}
+
+  /** A transfer of `token` in `block`; from the zero address it is a mint. */
+  move(token: Address, block: number, from: Address, to: Address, value: bigint): this {
+    const history = this.histories.get(getAddress(token)) ?? [];
+    history.push({ blockNumber: BigInt(block), logIndex: this.logIndex++, timestamp: 900 + block, from, to, value });
+    this.histories.set(getAddress(token), history);
+    return this;
+  }
+
+  /** What a transfer loader returns: the token's whole history up to a block. */
+  loadTransfers = async (token: Address, toBlock: bigint): Promise<Transfer[]> =>
+    (this.histories.get(getAddress(token)) ?? []).filter((t) => t.blockNumber <= toBlock);
+
+  private balance(token: Address, account: Address, at: bigint): bigint {
+    let balance = 0n;
+    for (const t of this.histories.get(getAddress(token)) ?? []) {
+      if (t.blockNumber > at) continue;
+      if (t.to === account) balance += t.value;
+      if (t.from === account) balance -= t.value;
+    }
+    return balance;
+  }
+
+  client(): PublicClient {
+    const missing = (functionName: string) =>
+      new ContractFunctionExecutionError(new ContractFunctionZeroDataError({ functionName }), { abi: [], functionName });
+
+    const readContract = async (call: { address: Address; functionName: string; args?: readonly unknown[]; blockNumber?: bigint }) => {
+      const { functionName, args = [] } = call;
+      const token = getAddress(call.address);
+      const at = call.blockNumber ?? this.head;
+      switch (functionName) {
+        // Tokens.
+        case "balanceOf": {
+          const account = args[0] as Address;
+          if (account !== ZERO) return this.balance(token, account, at);
+          // What was sent there and kept; mints come from the zero address without debiting it.
+          if (!this.keepsAtZero.has(token)) return 0n;
+          return (this.histories.get(token) ?? [])
+            .filter((t) => t.blockNumber <= at && t.to === ZERO)
+            .reduce((sum, t) => sum + t.value, 0n);
+        }
+        case "totalSupply": {
+          // Mints less burns; a token that keeps what goes to the zero address burns nothing.
+          let supply = 0n;
+          for (const t of this.histories.get(token) ?? []) {
+            if (t.blockNumber > at) continue;
+            if (t.from === ZERO) supply += t.value;
+            if (t.to === ZERO && !this.keepsAtZero.has(token)) supply -= t.value;
+          }
+          return supply;
+        }
+        // The rewards contract.
+        case "index":
+          return this.held;
+        case "deal":
+          return DEAL;
+        case "nextFromBlock":
+          return this.nextFromBlock;
+        case "budget":
+          return this.budget;
+        case "epochCount":
+          return BigInt(this.epochs.length);
+        case "epoch":
+          return this.epochs[Number(args[0] as bigint) - 1]!;
+        case "epochTotal": {
+          const e = this.epochs[Number(args[0] as bigint) - 1]!;
+          const n = e.tokens.findIndex((t) => getAddress(t) === getAddress(args[1] as Address));
+          return n < 0 ? 0n : e.totals[n]!;
+        }
+        case "claimed":
+          return this.claimed.has(`${args[0]}:${getAddress(args[1] as Address)}:${getAddress(args[2] as Address)}`);
+        // The deal.
+        case "wrappedToken":
+          if (this.kind === "index") throw missing(functionName);
+          return this.wrapped;
+        case "proxy":
+          return PROXY;
+        case "dac":
+          return DAC;
+        case "getAssetController":
+          return TREASURY;
+        default:
+          throw new Error(`unexpected read ${functionName}`);
+      }
+    };
+
+    return {
+      readContract,
+      getBlockNumber: async () => this.head,
+      getChainId: async () => 8453,
+      getBlock: async ({ blockNumber }: { blockNumber?: bigint } = {}) => ({ timestamp: 900n + (blockNumber ?? this.head) }),
+    } as unknown as PublicClient;
+  }
+}

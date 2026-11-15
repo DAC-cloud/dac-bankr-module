@@ -75,12 +75,16 @@ library BnkrIndexLib {
 
     /// @notice True when `live` and `expected` hold the same addresses, in any order.
     function sameSet(address[] memory live, address[] memory expected) public pure returns (bool) {
-        uint256 n = expected.length;
-        if (live.length != n) return false;
-        for (uint256 i = 0; i < n; i++) {
+        // Both ways: a repeated address in one list must not stand in for one missing from it.
+        return live.length == expected.length && _contains(live, expected) && _contains(expected, live);
+    }
+
+    /// @dev True when every address of `needles` is somewhere in `haystack`.
+    function _contains(address[] memory haystack, address[] memory needles) private pure returns (bool) {
+        for (uint256 i = 0; i < needles.length; i++) {
             bool found;
-            for (uint256 j = 0; j < n; j++) {
-                if (live[j] == expected[i]) {
+            for (uint256 j = 0; j < haystack.length; j++) {
+                if (haystack[j] == needles[i]) {
                     found = true;
                     break;
                 }

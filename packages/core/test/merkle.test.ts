@@ -99,6 +99,7 @@ describe("the Solidity side reads what this side writes", () => {
     const claims = allocations.map((a) => ({ epochId: 1n, ...a, proof: proofFor(tree, a.account, a.token)!.proof }));
     const fixture = {
       root: file.root,
+      fromBlock: Number(file.fromBlock),
       toBlock: Number(file.toBlock),
       uri: file.uri,
       totalTokens: file.totals.map((t) => t.token),

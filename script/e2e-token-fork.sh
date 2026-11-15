@@ -133,11 +133,12 @@ cli deal "$DEAL"
 
 API_PORT="${E2E_API_PORT:-8792}"
 API="http://127.0.0.1:$API_PORT"
+UPLOAD_TOKEN="e2e-upload-token-for-the-fork"
 
 echo
 echo "=== allocations API"
 # Started as one process, so stopping it by pid leaves nothing behind.
-RPC_URL="$RPC" PORT="$API_PORT" UPLOAD_TOKEN=e2e-token node --import tsx packages/backend/src/server.ts >/dev/null 2>&1 &
+RPC_URL="$RPC" PORT="$API_PORT" UPLOAD_TOKEN="$UPLOAD_TOKEN" node --import tsx packages/backend/src/server.ts >/dev/null 2>&1 &
 API_PID=$!
 trap 'kill $ANVIL_PID $API_PID 2>/dev/null || true' EXIT
 curl -s --retry 40 --retry-delay 1 --retry-connrefused -o /dev/null "$API/health"
@@ -145,8 +146,8 @@ echo "listening on $API"
 
 echo
 echo "=== build the epoch: who held the token, wrapped or not, and for how long"
-cli epoch build --rewards "$REWARDS" --token "$TOKEN=all" --token "$BBULL=all" --uri "$API/v1/8453/$REWARDS/epochs" --out "$EPOCH"
-UPLOAD_TOKEN=e2e-token cli epoch upload "$EPOCH" --api "$API"
+cli epoch build --rewards "$REWARDS" --token "$TOKEN=all" --token "$BBULL=all" --uri "$API/v1/8453/$REWARDS/epochs/{root}" --out "$EPOCH"
+UPLOAD_TOKEN="$UPLOAD_TOKEN" cli epoch upload "$EPOCH" --api "$API"
 
 echo
 echo "=== the agents publish it by proposal"
@@ -156,7 +157,7 @@ PRIVATE_KEY=$AGENT_KEY cli proposal vote "$DEAL" "$PROPOSAL_ID"
 PRIVATE_KEY=$AGENT_KEY cli proposal execute "$DEAL" "$PROPOSAL_ID"
 
 echo
-echo "=== anyone can recompute it from the chain"
+echo "=== anyone can work it out again from the chain: the holder rules come from the deal, not from the file"
 cli epoch verify "$EPOCH"
 
 echo
@@ -167,7 +168,7 @@ curl -s "$API/v1/8453/$REWARDS/accounts/$MEMBER" | python3 -I -c "import json,sy
 advance 3600
 
 echo
-echo "=== a keeper claims for the holder, with the transaction the API hands out"
+echo "=== a keeper claims for the holder, from the files the API serves"
 PRIVATE_KEY=$KEEPER_KEY cli claim "$MEMBER" --rewards "$REWARDS" --api "$API" --send
 
 # ─── A month later: the vesting cliff has passed ─────────────────────────────
