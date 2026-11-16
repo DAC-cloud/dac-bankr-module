@@ -42,14 +42,25 @@ If one of these is upgraded or misbehaves, the deals built on it are affected.
   `src/BnkrIndexTypes.sol`; the deal builds every external call itself and never
   forwards calldata. Anything that changes who controls an index or a token's
   income, or how income is shared, needs the high quorum.
-- **What that quorum can do, and how fast.** Agents who reach a deal's quorum can
-  execute a proposal as soon as they have voted; neither the kernel nor this
-  module sets a waiting time. That includes moving an index's roles or a token's
-  fee proxy to any address (`TRANSFER_REBALANCER`, `SET_FEE_RECIPIENT`,
-  `TRANSFER_PROXY`). On a deal created with `vetoEnabled` the DAC can hold such a
-  proposal with `CAST_VETO_DEAL`, but only if the veto is cast before the agents
-  execute. A deal with a single staked agent is controlled by that agent. Decide
-  who a deal's agents are, how many, and what they stake, with that in mind.
+- **Handing a role on waits.** Moving an index's roles or a token's fee proxy to
+  another address cannot be undone at Bankr. Every deal states an
+  `executionDelay` when it is created, and an agent proposal of that kind
+  (`SET_FEE_RECIPIENT`, `TRANSFER_REBALANCER`, `TRANSFER_PROXY`) can be executed
+  only that long after the vote; on a deal created with `vetoEnabled` the DAC
+  can hold it with `CAST_VETO_DEAL` in that time. The delay is never zero, but
+  the module sets no minimum length: it is a term the DAC approves with the
+  deal, and a short one leaves little time to react.
+- **Everything else the agents pass is executable at once**, as the kernel has
+  it: rebalances, the mode, the holders' share, reward epochs and funding. On
+  those the DAC's veto holds only if it is cast before the agents execute. What
+  they do can be put right afterwards: the DAC can cancel a rebalance plan or a
+  rewards epoch by message, and a wrong epoch is contained by its challenge
+  window. A deal with a single staked agent is managed by that agent.
+- **Whether roles can leave a deal at all is a term too.** Without `lockRoles`,
+  the agents (after the wait) and the DAC can hand them on. With `lockRoles`
+  nobody can: the deal keeps them until the kernel closes it, and then anyone
+  can send them back where they came from. The kernel closes a deal through its
+  evaluation; a deal that is never closed keeps its roles.
 - **Anyone** can trigger the fixed-destination functions (`claim`, `claimFees`,
   `invest`, `distributeRewardPool`, a holder's rewards claim). They decide
   nothing about where money goes.
@@ -81,7 +92,9 @@ If one of these is upgraded or misbehaves, the deals built on it are affected.
   its own token only. Income the proxy earns from another token waits until
   governance moves the proxy on.
 - **A proxy is handed to a DAC with `allow`.** A proxy given straight to a deal
-  with `transferOwnership` is refused at activation; the DAC can send it back.
+  with `transferOwnership` is refused at activation. Whoever handed it over can
+  take it back (`reclaim`), and after the approval deadline anyone can send it
+  back.
 - **Launches with Bankr's "quote-only fees" option are not supported:** the
   creator's fee share sits on a different contract there.
 - **Not confirmed with a live launch:** that Bankr's launch flow accepts a

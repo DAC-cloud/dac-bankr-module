@@ -54,12 +54,16 @@ interface IBnkrIndexProposals {
 /// Every type is a typed action: the deal builds the Bankr call itself from the
 /// fields below and never forwards calldata.
 ///
+/// Three types hand something to somebody else for good: SET_FEE_RECIPIENT,
+/// TRANSFER_REBALANCER and TRANSFER_PROXY. Passed, they wait the deal's
+/// `executionDelay` before they can be executed, and in a deal created with
+/// `lockRoles` they do not exist. Every other type is day-to-day management
+/// that a later proposal, or the DAC, can undo: it is executable as soon as it
+/// has passed, as the kernel has it.
+///
 /// "DAC can challenge" means the type is open to the kernel's CAST_VETO_DEAL on
-/// a deal created with `vetoEnabled`. The kernel sets no waiting time: the veto
-/// holds a proposal only if it is cast before the agents execute it, and staked
-/// agents who reach the quorum can execute as soon as they have voted. A DAC
-/// that needs more than that should rely on what a deal's agents stake, or on
-/// its own DEAL_MESSAGE kinds below.
+/// a deal created with `vetoEnabled`. For the three types above the delay is
+/// the time the DAC has to cast it.
 library BnkrProposalType {
     // data = abi.encode(Target[] targets)                      Default quorum, DAC can challenge
     bytes4 internal constant PROPOSE_REBALANCE = IBnkrIndexProposals.proposeRebalance.selector;
@@ -104,7 +108,9 @@ interface IBnkrIndexMessages {
 /// Commands the DAC itself can send through the kernel's DEAL_MESSAGE proposal
 /// (`abi.encode(dealId, kind, data)`). They are the main-token holders' direct
 /// lever over the index: stop a plan the agents started, or move the roles out,
-/// without going through the deal's staked agents.
+/// without going through the deal's staked agents. A deal takes them only while
+/// it is active, and one created with `lockRoles` takes none that moves a role
+/// out.
 library BnkrDealMessage {
     // no data
     bytes4 internal constant CANCEL_PLAN = IBnkrIndexMessages.dacCancelPlan.selector;
@@ -116,8 +122,7 @@ library BnkrDealMessage {
     bytes4 internal constant SET_FEE_RECIPIENT = IBnkrIndexMessages.dacSetFeeRecipient.selector;
     // data = abi.encode(uint256 epochId): withdraw a holder-rewards epoch during its challenge window
     bytes4 internal constant CANCEL_EPOCH = IBnkrIndexMessages.dacCancelEpoch.selector;
-    // data = abi.encode(address newOwner): hand a token deal's fee proxy to another address.
-    // The one message a deal takes before it is active, so a proxy never stays in a deal nobody approved.
+    // data = abi.encode(address newOwner): hand a token deal's fee proxy to another address
     bytes4 internal constant TRANSFER_PROXY = IBnkrIndexMessages.dacTransferProxy.selector;
     // data = the same as a PUBLISH_EPOCH proposal's: publish a holder-rewards epoch without the
     // deal's staked agents, who may all have left once the kernel closed the deal
@@ -141,6 +146,21 @@ struct BankrAddresses {
     address weth;
     address rewardsFactory; // IndexHolderRewardsFactory
     address dopplerFees; // Doppler's pool initializer: holds the creator fee shares of Bankr tokens
+}
+
+/// How a deal's staked agents are held in check. Every deal of the module has these terms.
+struct GovernanceTerms {
+    // Seconds a proposal that hands a role, or the fee proxy, to somebody else waits,
+    // after the vote that passed it, before it can be executed: the time the DAC has
+    // to veto what cannot be undone. Never zero, and at most half of the deal's
+    // execution window (`VotingConfig.executionValidityDuration`), so that a proposal
+    // which has waited can still be executed. Nothing else the agents pass waits.
+    // Ignored with `lockRoles`: such a deal has no proposal of that kind.
+    uint64 executionDelay;
+    // The deal never hands its roles, or its fee proxy, to anybody: neither its agents
+    // nor the DAC can move them. They go back where they came from once the kernel has
+    // closed the deal. Bankr's role transfers cannot be undone; this rules them out.
+    bool lockRoles;
 }
 
 /// Shared by the two index deal kinds.
@@ -173,6 +193,7 @@ struct AttachConfig {
     uint16 expectedCreatorShareBps; // FeeSplitter.creatorShareBpsOf(vault)
     address[] expectedComponents; // empty = not checked; order does not matter
     RewardsConfig rewards;
+    GovernanceTerms governance;
 }
 
 /// `DealParams.dealConfig` of a BNKR_INDEX deal. The index is created inside
@@ -190,6 +211,7 @@ struct CreateConfig {
     bytes32 salt;
     address sponsor; // pays deadMintAmount + creatorBuyAmount and owns the seed shares
     RewardsConfig rewards;
+    GovernanceTerms governance;
 }
 
 /// `DealParams.dealConfig` of a BNKR_TOKEN deal. The deal activates only if, at
@@ -207,4 +229,5 @@ struct TokenDealConfig {
     uint256 vestingLocked;
     uint16 holderFeeShareBps; // share of the trading fees added to the token holders' budget (0..5000)
     uint64 claimDelay; // challenge window of a holder-rewards epoch, in seconds (0..30 days)
+    GovernanceTerms governance;
 }

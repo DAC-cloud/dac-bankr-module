@@ -6,6 +6,7 @@ import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol
 import {DealManagementProposal} from "dac-cloud/kernel/governance/DealManagementProposal.sol";
 import {DealParams, ProposalParams, VotingConfig} from "dac-cloud/interfaces/Structs.sol";
 import {DACErrorsLib} from "dac-cloud/interfaces/DACErrorsLib.sol";
+import {IDealCell} from "dac-cloud/interfaces/IDealCell.sol";
 import {IIndexFactory, PoolKey} from "../bankr/IBankr.sol";
 import {IDopplerFees, IDopplerToken, DopplerPool} from "../bankr/IDoppler.sol";
 import {BnkrFeeProxy} from "../token/BnkrFeeProxy.sol";
@@ -40,12 +41,21 @@ interface IWrappedMainToken {
 ///         When the DAC's main token wraps this token (a DAC created on the
 ///         token itself), the treasury's part of the token is wrapped first: in
 ///         such a DAC the wrapped token is what agent rewards are paid from.
+///
+///         How the proxy leaves again. The DAC can hand it on, to a deal that
+///         follows or to anybody, and so can the deal's agents, whose proposal
+///         waits the deal's execution delay first. A deal created with
+///         `lockRoles` cannot: it keeps the proxy for as long as it runs, and
+///         once the kernel has closed it the proxy goes back to whoever held
+///         it before (`reclaim`). A deal that was given the proxy and never
+///         approved gives it back the same way.
 contract BnkrTokenDeal is BnkrRewardsDealBase {
     using SafeERC20 for IERC20;
 
     enum Status {
         PENDING,
-        ACTIVE
+        ACTIVE,
+        RECLAIMED
     }
 
     uint256 internal constant WAD = 1e18;
@@ -64,12 +74,16 @@ contract BnkrTokenDeal is BnkrRewardsDealBase {
     /// True when the DAC's main token is this token, wrapped.
     bool public mainTokenWrapsToken;
     Status public status;
+    /// Who held the proxy before this deal took it. A deal with locked roles
+    /// gives it back there when it ends.
+    address public handoverFrom;
 
     event TokenBound(address indexed token, address indexed proxy, address indexed rewards);
     event Activated(address indexed token, address indexed proxy);
     event VestedClaimed(uint256 amount);
     event VestedPullFailed(address indexed vestingRecipient);
     event ProxyTransferred(address indexed to);
+    event Reclaimed(address indexed to);
 
     error NotAFeeProxy();
     error PairMismatch();
@@ -101,8 +115,9 @@ contract BnkrTokenDeal is BnkrRewardsDealBase {
         require(params.fundingAmount == 0, DACErrorsLib.ConfigMismatchParams());
     }
 
-    function _afterInitialize(DealParams calldata params, VotingConfig calldata) internal override {
+    function _afterInitialize(DealParams calldata params, VotingConfig calldata voting) internal override {
         TokenDealConfig memory c = abi.decode(params.dealConfig, (TokenDealConfig));
+        _setUpGovernance(c.governance, voting);
 
         // Only a proxy this module made: its code is what guarantees that the
         // previous owner keeps no way back in.
@@ -166,6 +181,7 @@ contract BnkrTokenDeal is BnkrRewardsDealBase {
         // handed over without attaching would let anybody push income here
         // outside `claim`, past the split.
         require(proxy.attached(), ProxyNotAttached());
+        handoverFrom = proxy.previousOwner();
 
         bytes32 poolId = _requirePair(token, index);
         require(FEES.getShares(poolId, address(proxy)) >= feeShare, FeeShareMissing());
@@ -212,7 +228,10 @@ contract BnkrTokenDeal is BnkrRewardsDealBase {
         BnkrFeeProxy p = proxy;
         // Once the DAC has handed the proxy on, its income is no longer this deal's.
         require(p.owner() == address(this), ProxyNotOwned());
+        _claim(p);
+    }
 
+    function _claim(BnkrFeeProxy p) internal {
         (address quote, uint256 quoteFees, uint256 tokenFees, uint256 vested) = p.collect(token);
 
         address recipient = vestingRecipient;
@@ -248,14 +267,53 @@ contract BnkrTokenDeal is BnkrRewardsDealBase {
     }
 
     /*//////////////////////////////////////////////////////////////
+                               THE WAY BACK
+    //////////////////////////////////////////////////////////////*/
+
+    /// @notice Gives the proxy back to whoever held it before. The destination
+    ///         is fixed, so anyone may trigger it when the time has come.
+    ///
+    ///         A deal that was handed the proxy and is not active: the party
+    ///         that handed it over, at any time; anyone, once the approval
+    ///         deadline has passed. Such a deal can never activate afterwards.
+    ///
+    ///         A deal created with `lockRoles`: anyone, once the kernel has
+    ///         closed it. Such a deal cannot hand the proxy to anybody else, so
+    ///         this is where it goes when the deal ends.
+    function reclaim() external nonReentrant {
+        BnkrFeeProxy p = proxy;
+        require(p.owner() == address(this), ProxyNotOwned());
+
+        address to;
+        if (status == Status.PENDING) {
+            to = p.previousOwner();
+            require(
+                msg.sender == to || block.timestamp > IDealCell(dealCell).approveDeadline(),
+                DACErrorsLib.NotAuthorized()
+            );
+        } else {
+            require(status == Status.ACTIVE && rolesLocked && IDealCell(dealCell).isClosed(), DACErrorsLib.NotAllowed());
+            to = handoverFrom;
+            // What the token earned while the deal ran is the DAC's and its holders'.
+            _claim(p);
+        }
+        status = Status.RECLAIMED;
+
+        p.transferOwnership(to);
+        emit Reclaimed(to);
+    }
+
+    /*//////////////////////////////////////////////////////////////
                           STAKED-AGENT GOVERNANCE
     //////////////////////////////////////////////////////////////*/
 
-    function _isModuleProposal(bytes4 typ) internal pure returns (bool) {
-        return typ == BnkrProposalType.TRANSFER_PROXY || _isRewardsProposal(typ);
+    function _isModuleProposal(bytes4 typ) internal view returns (bool) {
+        // A deal with locked roles has no proposal that moves the proxy out.
+        if (typ == BnkrProposalType.TRANSFER_PROXY) return !rolesLocked;
+        return _isRewardsProposal(typ);
     }
 
-    function _checkStackedAgentProposalSupported(ProposalParams calldata params) internal pure override returns (bool) {
+    function _checkStackedAgentProposalSupported(ProposalParams calldata params) internal view override returns (bool) {
         return _isModuleProposal(params.typ);
     }
 
@@ -273,6 +331,7 @@ contract BnkrTokenDeal is BnkrRewardsDealBase {
     function _executeModuleManagementProposal(DealManagementProposal proposal) internal override {
         bytes4 typ = proposal.typ();
         require(status == Status.ACTIVE, DACErrorsLib.NotAllowed());
+        _requireWaited(proposal, typ);
 
         if (typ == BnkrProposalType.TRANSFER_PROXY) {
             _transferProxy(proposal.target());
@@ -288,16 +347,14 @@ contract BnkrTokenDeal is BnkrRewardsDealBase {
     // Reached through a DAC `DEAL_MESSAGE` proposal; see BnkrIndexDealBase for
     // the pattern. Returning false makes the kernel reject the message.
     function _onMessageDeal(bytes4 kind, bytes calldata data) internal override returns (bool) {
-        // The DAC can take the proxy out of any deal that holds it, active or
-        // not: a deal that was handed the proxy and is never approved must not
-        // keep it for good.
+        if (status != Status.ACTIVE) return false;
+
         if (kind == BnkrDealMessage.TRANSFER_PROXY) {
-            if (proxy.owner() != address(this)) return false;
+            // With locked roles not even the DAC moves the proxy out.
+            if (rolesLocked) return false;
             _transferProxy(abi.decode(data, (address)));
             return true;
         }
-        if (status != Status.ACTIVE) return false;
-
         return _onRewardsMessage(kind, data);
     }
 

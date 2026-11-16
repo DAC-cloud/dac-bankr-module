@@ -65,7 +65,8 @@ contract ManagerDealTest is BnkrFixture {
             expectedFeeBps: 50,
             expectedCreatorShareBps: 6000,
             expectedComponents: components,
-            rewards: defaultRewards()
+            rewards: defaultRewards(),
+            governance: defaultGovernance()
         });
     }
 
@@ -456,7 +457,8 @@ contract ManagerDealTest is BnkrFixture {
             expectedFeeBps: 50,
             expectedCreatorShareBps: 4285,
             expectedComponents: new address[](0),
-            rewards: defaultRewards()
+            rewards: defaultRewards(),
+            governance: defaultGovernance()
         });
         _createDeal(c, 0);
         vm.prank(BSTACK_OWNER);
@@ -497,7 +499,8 @@ contract ManagerDealTest is BnkrFixture {
             expectedFeeBps: 50,
             expectedCreatorShareBps: 5121,
             expectedComponents: IIndexVault(BBULL).components(),
-            rewards: defaultRewards()
+            rewards: defaultRewards(),
+            governance: defaultGovernance()
         });
         _createDeal(c, 0);
         vm.startPrank(BBULL_OWNER);
@@ -675,6 +678,211 @@ contract ManagerDealTest is BnkrFixture {
                 data: abi.encode(h.dealId, proposalId)
             })
         );
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                       THE WAIT BEFORE EXECUTION
+    //////////////////////////////////////////////////////////////*/
+
+    function _vote(uint256 proposalId) internal {
+        vm.warp(block.timestamp + 1);
+        address proposal = Deal(h.dealAddr).getProposal(proposalId);
+        vm.prank(agent);
+        IVoting(proposal).vote(true);
+    }
+
+    function _propose(bytes4 typ, address target, bytes32 i, bytes memory data) internal returns (uint256 proposalId) {
+        vm.prank(agent);
+        proposalId =
+            Deal(h.dealAddr).createStakedAgentProposal(ProposalParams({typ: typ, target: target, i: i, data: data}));
+        _vote(proposalId);
+    }
+
+    function test_delay_managingTheIndexDoesNotWait() public {
+        _activeDeal(0);
+
+        // A rebalance, like everything that can be put right later, is
+        // executable in the moment it has passed.
+        uint256 proposalId = _proposeRebalance();
+        _vote(proposalId);
+        Deal(h.dealAddr).executeStakedAgentProposal(proposalId);
+        assertEq(REBALANCER.planOf(vault).status, PLAN_NOTICE, "plan in notice");
+
+        Deal(h.dealAddr).executeStakedAgentProposal(_propose(BnkrProposalType.CANCEL_PLAN, address(0), 0, ""));
+        assertEq(REBALANCER.planOf(vault).status, PLAN_CANCELLED, "plan cancelled");
+
+        Deal(h.dealAddr)
+            .executeStakedAgentProposal(
+                _propose(BnkrProposalType.SET_HOLDER_FEE_SHARE, address(0), bytes32(uint256(3_000)), "")
+            );
+        assertEq(deal_.holderFeeShareBps(), 3_000);
+
+        Deal(h.dealAddr)
+            .executeStakedAgentProposal(
+                _propose(
+                    BnkrProposalType.SET_MODE, address(0), 0, abi.encode(ModeConfig({mode: 0, rule: 0, driftBps: 0}))
+                )
+            );
+    }
+
+    function test_delay_handingARoleToSomebodyElseWaits() public {
+        _activeDeal(0);
+        assertEq(deal_.executionDelay(), EXECUTION_DELAY);
+        uint256 proposalId = _propose(BnkrProposalType.TRANSFER_REBALANCER, agent, 0, "");
+        uint256 executableAt = block.timestamp + EXECUTION_DELAY;
+
+        // Passed, but not executable yet: Bankr's handovers cannot be undone,
+        // and this is the DAC's time to veto one.
+        vm.expectRevert(abi.encodeWithSelector(BnkrRewardsDealBase.ExecutionDelayNotPassed.selector, executableAt));
+        Deal(h.dealAddr).executeStakedAgentProposal(proposalId);
+        vm.warp(executableAt - 1);
+        vm.expectRevert(abi.encodeWithSelector(BnkrRewardsDealBase.ExecutionDelayNotPassed.selector, executableAt));
+        Deal(h.dealAddr).executeStakedAgentProposal(proposalId);
+        assertEq(REBALANCER.pendingRebalancerOf(vault), address(0), "nothing offered yet");
+
+        // Refusing it early cost the proposal nothing: it executes when its time comes.
+        vm.warp(executableAt);
+        Deal(h.dealAddr).executeStakedAgentProposal(proposalId);
+        assertEq(REBALANCER.pendingRebalancerOf(vault), agent);
+
+        // The fee recipient is a role too.
+        uint256 feeId = _propose(BnkrProposalType.SET_FEE_RECIPIENT, agent, 0, "");
+        vm.expectPartialRevert(BnkrRewardsDealBase.ExecutionDelayNotPassed.selector);
+        Deal(h.dealAddr).executeStakedAgentProposal(feeId);
+        assertEq(FEE_SPLITTER.creatorRecipientOf(vault), address(deal_));
+    }
+
+    function test_create_refusesNoWaitOrOneThatCannotFit() public {
+        uint256 window = dac.getVotingConfig().executionValidityDuration;
+        AttachConfig memory c = _attachConfig();
+
+        c.governance.executionDelay = 0;
+        DealParams memory p = dealParams(BnkrDealType.BNKR_INDEX_MANAGER, abi.encode(c), 0);
+        vm.expectRevert(BnkrRewardsDealBase.InvalidExecutionDelay.selector);
+        vm.prank(agent);
+        dealManager.createDealProposal(p);
+
+        c.governance.executionDelay = uint64(window / 2 + 1);
+        p = dealParams(BnkrDealType.BNKR_INDEX_MANAGER, abi.encode(c), 0);
+        vm.expectRevert(BnkrRewardsDealBase.InvalidExecutionDelay.selector);
+        vm.prank(agent);
+        dealManager.createDealProposal(p);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                               LOCKED ROLES
+    //////////////////////////////////////////////////////////////*/
+
+    /// @dev An active deal whose rewards unlock over 30 days, after which the kernel closes it.
+    function _activeDealThatCloses(bool lockRoles) internal {
+        AttachConfig memory c = _attachConfig();
+        if (lockRoles) c.governance = lockedGovernance();
+        DealParams memory params = dealParams(BnkrDealType.BNKR_INDEX_MANAGER, abi.encode(c), 0);
+        params.evaluatorModuleFactory = address(module);
+        params.evaluatorSelector = BnkrEvaluatorType.TIME_UNLOCK;
+        params.evaluatorConfig = abi.encode(
+            TimeUnlockConfig({start: 0, cliff: 0, duration: 30 days, rewardShare: 1e18, closeWhenDone: true})
+        );
+        h = createDeal(params);
+        deal_ = BnkrIndexManagerDeal(h.dealAddr);
+        rewards = deal_.rewards();
+        stakeToDeal(agent, h.dealCell, 10_000);
+        _handOver();
+        _activate();
+    }
+
+    function _close() internal {
+        vm.warp(block.timestamp + 30 days);
+        vm.prank(agent);
+        dealManager.evaluateDeal(h.dealId, 0);
+        assertTrue(IDealCell(h.dealCell).isClosed());
+    }
+
+    function _expectMessageRefused(bytes4 kind, bytes memory data) internal {
+        vm.prank(founder);
+        uint256 id = dac.createManagementProposal(
+            ProposalParams({
+                typ: DACManagementProposalType.DEAL_MESSAGE,
+                target: address(0),
+                i: 0,
+                data: abi.encode(h.dealId, kind, data)
+            })
+        );
+        voteDacProposal(id, true);
+        vm.expectRevert(DACErrorsLib.MessageNotAccepted.selector);
+        dac.executeDACProposal(id);
+    }
+
+    function test_locked_nobodyCanMoveARoleOut() public {
+        _activeDealThatCloses(true);
+        assertTrue(deal_.rolesLocked());
+
+        // The agents have no proposal that moves a role out...
+        bytes4[2] memory types = [BnkrProposalType.TRANSFER_REBALANCER, BnkrProposalType.SET_FEE_RECIPIENT];
+        for (uint256 i = 0; i < types.length; i++) {
+            vm.expectRevert(DACErrorsLib.ProposalNotSupported.selector);
+            vm.prank(agent);
+            Deal(h.dealAddr).createStakedAgentProposal(ProposalParams({typ: types[i], target: agent, i: 0, data: ""}));
+        }
+        // ...and the DAC no message that does.
+        _expectMessageRefused(BnkrDealMessage.TRANSFER_REBALANCER, abi.encode(founder));
+        _expectMessageRefused(BnkrDealMessage.SET_FEE_RECIPIENT, abi.encode(founder));
+
+        // Managing the index is untouched: a rebalance goes through as ever.
+        _voteAndExecute(_proposeRebalance());
+        assertEq(REBALANCER.planOf(vault).status, PLAN_NOTICE);
+        assertEq(REBALANCER.rebalancerOf(vault), address(deal_));
+    }
+
+    function test_locked_theIndexGoesBackToItsOwnerWhenTheDealEnds() public {
+        _activeDealThatCloses(true);
+        Trader buyer = newTrader(2_000e6);
+        buy(buyer, vault, 2_000e6);
+        uint256 accrued = FEE_SPLITTER.claimable(address(deal_), address(USDC));
+        assertGt(accrued, 0);
+
+        // While the deal runs it keeps the roles, whoever asks.
+        vm.expectRevert(DACErrorsLib.NotAllowed.selector);
+        vm.prank(indexOwner);
+        deal_.reclaim();
+
+        _close();
+        uint256 ownerBefore = USDC.balanceOf(indexOwner);
+
+        // Anybody can send them back: the destination is fixed.
+        vm.prank(makeAddr("anyone"));
+        deal_.reclaim();
+
+        assertEq(uint8(deal_.status()), uint8(BnkrIndexDealBase.Status.RECLAIMED));
+        assertEq(FEE_SPLITTER.creatorRecipientOf(vault), indexOwner);
+        // Bankr's rebalancer handover has two steps: the owner accepts.
+        assertEq(REBALANCER.pendingRebalancerOf(vault), indexOwner);
+        vm.prank(indexOwner);
+        REBALANCER.acceptRebalancer(vault);
+        assertEq(REBALANCER.rebalancerOf(vault), indexOwner);
+
+        // What the index earned while the deal ran went to the DAC and its holders, not to the owner.
+        assertEq(USDC.balanceOf(indexOwner), ownerBefore);
+        assertEq(USDC.balanceOf(address(rewards)), accrued * 2_000 / 10_000);
+        assertEq(IDealCell(h.dealCell).getReturnedCapital(address(USDC)), accrued - accrued * 2_000 / 10_000);
+
+        // The deal is over: no more claims, no second handover.
+        vm.expectRevert(DACErrorsLib.NotAllowed.selector);
+        deal_.claimFees();
+        vm.expectRevert(DACErrorsLib.NotAllowed.selector);
+        deal_.reclaim();
+    }
+
+    function test_unlocked_aClosedDealKeepsTheRolesUntilGovernanceMovesThem() public {
+        _activeDealThatCloses(false);
+        _close();
+
+        vm.expectRevert(DACErrorsLib.NotAllowed.selector);
+        deal_.reclaim();
+
+        // The DAC's own message still moves them.
+        sendDacMessage(h.dealId, BnkrDealMessage.TRANSFER_REBALANCER, abi.encode(indexOwner));
+        assertEq(REBALANCER.pendingRebalancerOf(vault), indexOwner);
     }
 
     function test_dacMessages_actOnTheIndexDirectly() public {

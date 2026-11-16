@@ -4,7 +4,7 @@ pragma solidity ^0.8.20;
 import {DealParams} from "dac-cloud/interfaces/Structs.sol";
 import {DACErrorsLib} from "dac-cloud/interfaces/DACErrorsLib.sol";
 import {IIndexVault} from "../bankr/IBankr.sol";
-import {BankrAddresses, RewardsConfig, AttachConfig} from "../BnkrIndexTypes.sol";
+import {BankrAddresses, RewardsConfig, GovernanceTerms, AttachConfig} from "../BnkrIndexTypes.sol";
 import {BnkrIndexLib} from "../libraries/BnkrIndexLib.sol";
 import {BnkrIndexDealBase} from "./BnkrIndexDealBase.sol";
 
@@ -37,7 +37,11 @@ contract BnkrIndexManagerDeal is BnkrIndexDealBase {
         return _expectedComponents;
     }
 
-    function _setUpIndex(DealParams calldata params) internal override returns (RewardsConfig memory) {
+    function _setUpIndex(DealParams calldata params)
+        internal
+        override
+        returns (RewardsConfig memory, GovernanceTerms memory)
+    {
         AttachConfig memory c = abi.decode(params.dealConfig, (AttachConfig));
 
         // Whoever proposes the deal writes this field, and `reclaim` pays the
@@ -54,7 +58,7 @@ contract BnkrIndexManagerDeal is BnkrIndexDealBase {
         expectedCreatorShareBps = c.expectedCreatorShareBps;
         _expectedComponents = c.expectedComponents;
 
-        return c.rewards;
+        return (c.rewards, c.governance);
     }
 
     // This deal takes the rebalancer role only when it activates. Until then

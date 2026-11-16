@@ -28,13 +28,18 @@ A [DAC.cloud](https://dac.cloud) module that puts a Bankr index, and the tokens 
 
 Staked agents act through typed proposals (`BnkrProposalType`). The DAC itself can cancel a plan or an epoch, publish an epoch, or move the roles or the proxy out, with `DEAL_MESSAGE` kinds (`BnkrDealMessage`): none of that depends on a deal still having agents.
 
+Handing an index's roles, or a token's fee proxy, to somebody else cannot be undone: Bankr has no way back. Two terms guard that step, and every deal states them when it is created (`GovernanceTerms`):
+
+- **`executionDelay`.** A proposal that hands a role or the proxy on (`SET_FEE_RECIPIENT`, `TRANSFER_REBALANCER`, `TRANSFER_PROXY`) waits this long, from the vote that passed it, before it can be executed. That is the DAC's time to veto it (`CAST_VETO_DEAL`, on a deal created with `vetoEnabled`). It is never zero and at most half of the deal's execution window, so a proposal that has waited can still be executed. Nothing else waits: rebalances, the mode, the holders' share, reward epochs and funding are executable as soon as they have passed, and a later proposal or the DAC can put any of them right.
+- **`lockRoles`.** A deal created with this option can never hand its roles, or its fee proxy, to anybody: its agents have no such proposal and the DAC no such message. Once the kernel has closed the deal, anyone can send them back where they came from (`bnkr-index reclaim <deal>`): the index to whoever handed it over, the proxy to whoever held it before.
+
 ## Requirements
 
 - **Foundry ≥ 1.8.4.** Base's stock tokens are B20 native precompiles; older Foundry cannot execute them in a fork. `foundry.toml` selects `hardfork = "base:Cobalt"`.
-- **The DAC.cloud kernel**, checked out next to this repository: `lib/dac-cloud-contracts` is a symlink to `../dac-cloud-contracts`. OpenZeppelin and forge-std are taken from the kernel's own `lib/`, so both repositories compile against the same copies.
+- **The dependencies**, which are git submodules under `lib/`: the DAC.cloud kernel, and the OpenZeppelin and forge-std commits the kernel is built against. The kernel's own nested submodules are not needed.
 
   ```bash
-  git clone --recurse-submodules https://github.com/DAC-cloud/dac-cloud-contracts ../dac-cloud-contracts
+  git submodule update --init
   ```
 - **Node 22+ and pnpm** for the TypeScript packages.
 - **`BASE_RPC_URL`**: an archive-capable Base RPC. With an Alchemy URL the tooling reads transfer history through `alchemy_getAssetTransfers`; with any other RPC it falls back to `eth_getLogs`. `.env.example` lists every variable the repository reads.
@@ -105,9 +110,9 @@ The first moves the fee rights to the proxy, for good. The second lets the proxy
 Things to know before using a proxy:
 
 - **One proxy per token.** Once a deal owns the proxy it collects for its own token only.
-- **Hand the proxy over with `allow`,** not with `transferOwnership`. A deal that was given the proxy directly refuses to activate with it, and the DAC has to send it back.
+- **Hand the proxy over with `allow`,** not with `transferOwnership`. A deal that was given the proxy directly refuses to activate with it. Whoever handed it over takes it back with `bnkr-index reclaim <deal>`; after the approval deadline anyone can send it back.
 - **Before a DAC attaches, anyone can trigger a payout** to the owner. Afterwards only the owning deal can: it splits what arrives during its own `claim`.
-- **The DAC can always move the proxy on,** with a `DEAL_MESSAGE` proposal (`TRANSFER_PROXY`), to a deal that follows or to any address it chooses. That works on a deal that was never approved too, so a proxy cannot get stuck in one.
+- **Who can move the proxy on is a term of the deal.** Without `lockRoles`, the DAC can with a `DEAL_MESSAGE` proposal (`TRANSFER_PROXY`), and so can the deal's agents, whose proposal waits the deal's execution delay first: to a deal that follows, or to any address. With `lockRoles` nobody can; the proxy goes back to whoever held it before, once the kernel has closed the deal.
 - **Write the vesting term for the day of the approval.** `vestingLocked` is what must not have vested yet when the deal activates. Vesting runs with time, so name what will be left once the vote is over; terms that already cannot be met are refused when the deal is proposed.
 - **The deal checks the pool, not the launch.** It requires a locked pool quoted in a Bankr index. A token launched outside Bankr's standard configuration can be built so that its pool leaves the locked state later, which ends the fee income (vested tokens keep coming). Look at how a token was launched before voting on it.
 
@@ -182,6 +187,7 @@ This repository doubles as a worked example of a DAC.cloud module that governs a
 - **Income the kernel can see.** Money goes back to the treasury through `DealCell.transferCapital`, the path an evaluator counts as revenue (`BnkrRewardsDealBase`).
 - **Controlled contracts.** Anything that holds main token on the way to somebody else is registered with `_registerRelatedContract`, so it neither votes nor counts as votable supply.
 - **A factory that implements `IModuleFactory` itself** when it has to know who is asking for a deal (`BnkrIndexModuleFactory`), and a linked library when a deal outgrows the contract size limit (`BnkrIndexLib`).
+- **A wait before execution, for what cannot be undone.** The kernel lets a passed proposal be executed at once, which is right for day-to-day management. `BnkrRewardsDealBase` makes the few irreversible types wait without getting in the kernel's way: the check sits in `_executeModuleManagementProposal`, so an early call reverts as a whole and the proposal stays executable; the wait runs from the proposal's `resolutionTime`, which the kernel sets in the vote that passes it; and the wait is kept to half of `executionValidityDuration`, checked when the deal is created and again in `_afterCreateProposal`, so nothing can expire while it waits.
 - **One wiring for tests and scripts** (`script/common/Deployers.sol`), fork tests against the live protocol at a pinned block, and an end-to-end script that sends every step as a real transaction.
 
 ## Security and status

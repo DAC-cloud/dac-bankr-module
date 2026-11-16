@@ -56,7 +56,8 @@ contract IndexDealTest is BnkrFixture {
             creatorBuyMinShares: SEED_SHARES * 99 / 100,
             salt: keccak256(bytes(symbol)),
             sponsor: sponsor,
-            rewards: defaultRewards()
+            rewards: defaultRewards(),
+            governance: defaultGovernance()
         });
     }
 

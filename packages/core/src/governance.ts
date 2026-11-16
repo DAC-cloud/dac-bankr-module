@@ -36,6 +36,17 @@ export const PROPOSAL = {
   TRANSFER_PROXY: toFunctionSelector("transferProxy()"),
 } as const;
 
+/**
+ * The types that wait a deal's `executionDelay` after the vote that passed
+ * them: the ones that hand a role, or the fee proxy, to somebody else, which
+ * cannot be undone. Everything else is executable as soon as it has passed.
+ */
+export const DELAYED_PROPOSALS: readonly Hex[] = [
+  PROPOSAL.SET_FEE_RECIPIENT,
+  PROPOSAL.TRANSFER_REBALANCER,
+  PROPOSAL.TRANSFER_PROXY,
+];
+
 /** DAC-level message kinds (BnkrDealMessage), sent with the kernel's DEAL_MESSAGE proposal. */
 export const DAC_MESSAGE = {
   CANCEL_PLAN: toFunctionSelector("dacCancelPlan()"),

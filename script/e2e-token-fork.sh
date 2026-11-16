@@ -182,6 +182,17 @@ advance 2
 
 stage stage10 "the agent's rewards are evaluated and paid from the treasury"
 
+# ─── Two months in: the deal ends ────────────────────────────────────────────
+
+advance $((30 * 24 * 3600))
+stage stage11 "every reward is unlocked: the kernel closes the deal"
+
+echo
+echo "=== the deal ran with locked roles: nobody could hand the proxy on. It is closed now, and anyone sends the proxy back to its creator"
+PRIVATE_KEY=$KEEPER_KEY cli reclaim "$DEAL"
+advance 2
+cli token proxy show "$PROXY" --token "$TOKEN"
+
 echo
 echo "=== final state"
 "$BIN/forge" script script/E2ETokenFork.s.sol:E2ETokenFork --sig "verify()" --rpc-url "$RPC" 2>&1 | grep -A20 "== Logs ==" || {

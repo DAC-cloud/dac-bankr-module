@@ -9,6 +9,11 @@ import {IDealCell} from "dac-cloud/interfaces/IDealCell.sol";
 import {Deal} from "dac-cloud/kernel/Deal.sol";
 import {DACErrorsLib} from "dac-cloud/interfaces/DACErrorsLib.sol";
 import {DACManagementProposalType} from "dac-cloud/kernel/governance/DACManagementProposals.sol";
+import {AbstractDealManagementType} from "dac-cloud/kernel/governance/AbstractDealManagementProposals.sol";
+import {VotingConfig} from "dac-cloud/interfaces/Structs.sol";
+import {IVoting} from "dac-cloud/interfaces/IVoting.sol";
+import {BnkrEvaluatorType, TimeUnlockConfig} from "../../src/BnkrIndexTypes.sol";
+import {BnkrRewardsDealBase} from "../../src/deals/BnkrRewardsDealBase.sol";
 import {TokenDealConfig, BnkrDealType, BnkrProposalType, BnkrDealMessage} from "../../src/BnkrIndexTypes.sol";
 import {BnkrTokenDeal} from "../../src/deals/BnkrTokenDeal.sol";
 import {BnkrFeeProxy} from "../../src/token/BnkrFeeProxy.sol";
@@ -342,10 +347,40 @@ contract TokenDealTest is TokenFixture {
 
         _expectActivationRevert(BnkrTokenDeal.ProxyNotAttached.selector);
 
-        // The deal is not active, yet the DAC can still send the proxy back.
-        sendDacMessage(h.dealId, BnkrDealMessage.TRANSFER_PROXY, abi.encode(creator));
+        // The proxy does not stay in a deal nobody approved: whoever handed it
+        // over takes it back. Nobody else can, before the approval deadline.
+        vm.expectRevert(DACErrorsLib.NotAuthorized.selector);
+        vm.prank(stranger);
+        deal_.reclaim();
+
+        vm.prank(creator);
+        deal_.reclaim();
         assertEq(proxy.owner(), creator);
         assertFalse(proxy.attached());
+
+        // A deal that gave the proxy back never activates, even with the proxy offered again.
+        assertEq(uint8(deal_.status()), uint8(BnkrTokenDeal.Status.RECLAIMED));
+        _allow();
+        vm.expectRevert(DACErrorsLib.NotAllowed.selector);
+        dac.executeDACProposal(h.approvalProposalId);
+    }
+
+    function test_reclaim_byAnyoneOnceTheApprovalDeadlineHasPassed() public {
+        _createDeal(proxyLaunchConfig(tokenAddr, address(proxy)));
+        vm.prank(creator);
+        proxy.transferOwnership(address(deal_));
+
+        vm.warp(IDealCell(h.dealCell).approveDeadline() + 1);
+        vm.prank(stranger);
+        deal_.reclaim();
+        assertEq(proxy.owner(), creator, "the destination is fixed");
+    }
+
+    function test_reclaim_onlyADealThatHoldsTheProxy() public {
+        _createDeal(proxyLaunchConfig(tokenAddr, address(proxy)));
+        vm.expectRevert(BnkrTokenDeal.ProxyNotOwned.selector);
+        vm.prank(creator);
+        deal_.reclaim();
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -571,6 +606,252 @@ contract TokenDealTest is TokenFixture {
             .createStakedAgentProposal(
                 ProposalParams({typ: BnkrProposalType.TRANSFER_PROXY, target: address(0), i: 0, data: ""})
             );
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                       THE WAIT BEFORE EXECUTION
+    //////////////////////////////////////////////////////////////*/
+
+    function _proposeAndPass(ProposalParams memory params) internal returns (uint256 id, IVoting proposal) {
+        vm.prank(agent);
+        id = Deal(h.dealAddr).createStakedAgentProposal(params);
+        skip(1);
+        proposal = IVoting(Deal(h.dealAddr).getProposal(id));
+        vm.prank(agent);
+        proposal.vote(true);
+    }
+
+    function _holderShareParams(uint256 bps) internal pure returns (ProposalParams memory) {
+        return
+            ProposalParams({typ: BnkrProposalType.SET_HOLDER_FEE_SHARE, target: address(0), i: bytes32(bps), data: ""});
+    }
+
+    function _transferProxyParams(address to) internal pure returns (ProposalParams memory) {
+        return ProposalParams({typ: BnkrProposalType.TRANSFER_PROXY, target: to, i: 0, data: ""});
+    }
+
+    function test_delay_handingTheProxyOnWaits() public {
+        _activeDeal();
+        assertEq(deal_.executionDelay(), EXECUTION_DELAY);
+        (uint256 id,) = _proposeAndPass(_transferProxyParams(stranger));
+        uint256 executableAt = block.timestamp + EXECUTION_DELAY;
+
+        // Passed by the agents a moment ago. It cannot be undone, so it waits:
+        // this is the DAC's time to veto it.
+        vm.expectRevert(abi.encodeWithSelector(BnkrRewardsDealBase.ExecutionDelayNotPassed.selector, executableAt));
+        Deal(h.dealAddr).executeStakedAgentProposal(id);
+
+        vm.warp(executableAt - 1);
+        vm.expectRevert(abi.encodeWithSelector(BnkrRewardsDealBase.ExecutionDelayNotPassed.selector, executableAt));
+        Deal(h.dealAddr).executeStakedAgentProposal(id);
+        assertEq(proxy.owner(), address(deal_));
+
+        // Refusing it early cost the proposal nothing: it executes when its time comes.
+        vm.warp(executableAt);
+        Deal(h.dealAddr).executeStakedAgentProposal(id);
+        assertEq(proxy.owner(), stranger);
+    }
+
+    function test_delay_theDacCanVetoDuringTheWait() public {
+        _activeDeal();
+        (uint256 id,) = _proposeAndPass(_transferProxyParams(stranger));
+
+        vm.prank(founder);
+        uint256 veto = dac.createManagementProposal(
+            ProposalParams({
+                typ: DACManagementProposalType.CAST_VETO_DEAL, target: address(0), i: 0, data: abi.encode(h.dealId, id)
+            })
+        );
+        voteAndExecuteDacProposal(veto);
+
+        // The wait is over, and the proposal is held for good.
+        skip(EXECUTION_DELAY);
+        vm.expectRevert(DACErrorsLib.ProposalNotExecutable.selector);
+        Deal(h.dealAddr).executeStakedAgentProposal(id);
+        assertEq(proxy.owner(), address(deal_));
+    }
+
+    function test_delay_managingTheRewardsDoesNotWait() public {
+        _activeDeal();
+        _trade();
+        deal_.claim();
+        skipBlocks(10);
+
+        // Whatever a later proposal or the DAC can put right is executable in
+        // the moment it has passed: the holders' share...
+        (uint256 id,) = _proposeAndPass(_holderShareParams(3_000));
+        Deal(h.dealAddr).executeStakedAgentProposal(id);
+        assertEq(deal_.holderFeeShareBps(), 3_000);
+
+        // ...publishing an epoch, which has its own challenge window...
+        uint256 budget = bal(BBULL, address(rewards));
+        bytes32[] memory leaves = new bytes32[](1);
+        leaves[0] = Merkle.leaf(stranger, BBULL, budget);
+        (id,) = _proposeAndPass(publishEpochParams(rewards, Merkle.root(leaves), BBULL, budget));
+        Deal(h.dealAddr).executeStakedAgentProposal(id);
+        assertEq(rewards.epochCount(), 1);
+
+        // ...and cancelling it.
+        (id,) = _proposeAndPass(
+            ProposalParams({typ: BnkrProposalType.CANCEL_EPOCH, target: address(0), i: bytes32(uint256(1)), data: ""})
+        );
+        Deal(h.dealAddr).executeStakedAgentProposal(id);
+        assertEq(rewards.budget(BBULL), budget);
+    }
+
+    function test_create_refusesNoWaitOrOneThatCannotFit() public {
+        // The kernel lets a passed proposal be executed for one day here.
+        uint256 window = dac.getVotingConfig().executionValidityDuration;
+        TokenDealConfig memory c = proxyLaunchConfig(tokenAddr, address(proxy));
+
+        c.governance.executionDelay = 0;
+        _expectCreateRevert(c, BnkrRewardsDealBase.InvalidExecutionDelay.selector);
+
+        // More than half the window would leave less time to execute than was waited.
+        c.governance.executionDelay = uint64(window / 2 + 1);
+        _expectCreateRevert(c, BnkrRewardsDealBase.InvalidExecutionDelay.selector);
+
+        c.governance.executionDelay = uint64(window / 2);
+        _createDeal(c);
+        assertEq(deal_.executionDelay(), window / 2);
+
+        // A deal that can never hand the proxy on has nothing that waits, so it states no delay.
+        c.governance = lockedGovernance();
+        _createDeal(c);
+        assertTrue(deal_.rolesLocked());
+    }
+
+    function test_delay_aHandoverThatWouldExpireBeforeItsWaitIsRefusedWhenMade() public {
+        _activeDeal();
+
+        // The agents shorten how long a passed proposal stays executable, to
+        // less than twice the wait.
+        VotingConfig memory voting = Deal(h.dealAddr).votingConfig();
+        voting.executionValidityDuration = uint256(EXECUTION_DELAY) * 2 - 1;
+        passAgentProposal(
+            h.dealAddr,
+            ProposalParams({
+                typ: AbstractDealManagementType.UPDATE_VOTING_CONFIG, target: address(0), i: 0, data: abi.encode(voting)
+            })
+        );
+
+        // A proposal that has to wait is refused at once, with the reason...
+        vm.expectRevert(BnkrRewardsDealBase.ExecutionWindowTooShort.selector);
+        vm.prank(agent);
+        Deal(h.dealAddr).createStakedAgentProposal(_transferProxyParams(stranger));
+
+        // ...while the day-to-day goes on, and the agents can put the window back.
+        passAgentProposal(h.dealAddr, _holderShareParams(3_000));
+        assertEq(deal_.holderFeeShareBps(), 3_000);
+        voting.executionValidityDuration = 1 days;
+        passAgentProposal(
+            h.dealAddr,
+            ProposalParams({
+                typ: AbstractDealManagementType.UPDATE_VOTING_CONFIG, target: address(0), i: 0, data: abi.encode(voting)
+            })
+        );
+        passAgentProposal(h.dealAddr, _transferProxyParams(stranger));
+        assertEq(proxy.owner(), stranger);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                               LOCKED ROLES
+    //////////////////////////////////////////////////////////////*/
+
+    /// @dev An active deal whose rewards unlock over 30 days, after which the kernel closes it.
+    function _activeDealThatCloses(bool lockRoles) internal {
+        TokenDealConfig memory c = proxyLaunchConfig(tokenAddr, address(proxy));
+        if (lockRoles) c.governance = lockedGovernance();
+        DealParams memory p = tokenDealParams(c);
+        p.evaluatorModuleFactory = address(module);
+        p.evaluatorSelector = BnkrEvaluatorType.TIME_UNLOCK;
+        p.evaluatorConfig = abi.encode(
+            TimeUnlockConfig({start: 0, cliff: 0, duration: 30 days, rewardShare: 1e18, closeWhenDone: true})
+        );
+        h = createDeal(p);
+        deal_ = BnkrTokenDeal(h.dealAddr);
+        rewards = deal_.rewards();
+        stakeToDeal(agent, h.dealCell, 10_000);
+        _allow();
+        _activate();
+    }
+
+    function _close() internal {
+        vm.warp(block.timestamp + 30 days);
+        vm.prank(agent);
+        dealManager.evaluateDeal(h.dealId, 0);
+        assertTrue(IDealCell(h.dealCell).isClosed());
+    }
+
+    function test_locked_nobodyCanHandTheProxyOn() public {
+        _activeDealThatCloses(true);
+        assertTrue(deal_.rolesLocked());
+        assertEq(deal_.handoverFrom(), creator);
+
+        // The agents have no such proposal...
+        vm.expectRevert(DACErrorsLib.ProposalNotSupported.selector);
+        vm.prank(agent);
+        Deal(h.dealAddr)
+            .createStakedAgentProposal(
+                ProposalParams({typ: BnkrProposalType.TRANSFER_PROXY, target: stranger, i: 0, data: ""})
+            );
+        // ...and the DAC no such message.
+        _expectMessageRejected(BnkrDealMessage.TRANSFER_PROXY, abi.encode(stranger));
+
+        // The rest of the deal works as ever.
+        passAgentProposal(h.dealAddr, _holderShareParams(3_000));
+        _trade();
+        deal_.claim();
+        assertGt(bal(BBULL, treasury), 0);
+    }
+
+    function test_locked_theProxyGoesBackToItsCreatorWhenTheDealEnds() public {
+        _activeDealThatCloses(true);
+        _trade();
+
+        // While the deal runs it keeps the proxy.
+        vm.expectRevert(DACErrorsLib.NotAllowed.selector);
+        vm.prank(creator);
+        deal_.reclaim();
+
+        _close();
+        uint256 treasuryBefore = bal(BBULL, treasury);
+
+        // Anybody can send it back: the destination is fixed.
+        vm.prank(stranger);
+        deal_.reclaim();
+
+        assertEq(proxy.owner(), creator);
+        assertEq(uint8(deal_.status()), uint8(BnkrTokenDeal.Status.RECLAIMED));
+        // What the token earned while the deal ran went to the DAC first.
+        assertGt(bal(BBULL, treasury), treasuryBefore);
+        assertGt(token.balanceOf(treasury), BankrLaunch.VESTED * 30 / 365);
+        assertEq(bal(BBULL, creator), 0);
+
+        // From here on the income is the creator's again, and the deal's is over.
+        vm.expectRevert(DACErrorsLib.NotAllowed.selector);
+        deal_.claim();
+        vm.expectRevert(BnkrTokenDeal.ProxyNotOwned.selector);
+        deal_.reclaim();
+        _trade();
+        vm.prank(creator);
+        proxy.collect(tokenAddr);
+        assertGt(bal(BBULL, creator), 0);
+    }
+
+    function test_unlocked_aClosedDealKeepsTheProxyUntilGovernanceMovesIt() public {
+        _activeDealThatCloses(false);
+        _close();
+
+        vm.expectRevert(DACErrorsLib.NotAllowed.selector);
+        deal_.reclaim();
+
+        // The DAC can still hand it on, and until then the income keeps coming.
+        _trade();
+        deal_.claim();
+        assertGt(bal(BBULL, treasury), 0);
+        sendDacMessage(h.dealId, BnkrDealMessage.TRANSFER_PROXY, abi.encode(creator));
+        assertEq(proxy.owner(), creator);
     }
 
     /*//////////////////////////////////////////////////////////////

@@ -9,6 +9,7 @@ import {
   DAC_MESSAGE,
   dopplerFeesAbi,
   holderScope,
+  DELAYED_PROPOSALS,
   mergeTransfers,
   poolIdOf,
   PROPOSAL,
@@ -60,6 +61,18 @@ describe("token deal proposal types", () => {
       i: `0x${"00".repeat(32)}`,
       data: "0x",
     });
+  });
+});
+
+describe("the proposals that wait", () => {
+  it("are the three that hand a role to somebody else, as in BnkrRewardsDealBase._waits", () => {
+    expect(DELAYED_PROPOSALS).toEqual([
+      toFunctionSelector("setFeeRecipient()"),
+      toFunctionSelector("transferRebalancer()"),
+      toFunctionSelector("transferProxy()"),
+    ]);
+    expect(DELAYED_PROPOSALS).not.toContain(PROPOSAL.PROPOSE_REBALANCE);
+    expect(DELAYED_PROPOSALS).not.toContain(PROPOSAL.PUBLISH_EPOCH);
   });
 });
 

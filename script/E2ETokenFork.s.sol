@@ -25,6 +25,7 @@ import {BankrTrade} from "../src/bankr/BankrTrade.sol";
 import {
     BankrAddresses,
     TokenDealConfig,
+    GovernanceTerms,
     TimeUnlockConfig,
     BnkrDealType,
     BnkrEvaluatorType
@@ -277,6 +278,14 @@ contract E2ETokenFork is Script, Deployers {
         vm.stopBroadcast();
     }
 
+    /// Two months in, every reward is unlocked and the kernel closes the deal.
+    function stage11() external {
+        vm.startBroadcast(AGENT_KEY);
+        DealManager(DACCell(dac).getDealManager()).evaluateDeal(dealId, 0);
+        vm.stopBroadcast();
+        require(IDealCell(dealCell).isClosed(), "the deal should be closed");
+    }
+
     /// Final state, read back from the chain.
     function verify() external view {
         BnkrTokenDeal d = BnkrTokenDeal(deal);
@@ -288,8 +297,12 @@ contract E2ETokenFork is Script, Deployers {
         uint256 vestedSoFar = BnkrFeeProxy(payable(proxy)).vestedForwarded(token);
         uint256 returnedWrapped = IDealCell(dealCell).getReturnedCapital(wrapped);
 
-        require(uint8(d.status()) == uint8(BnkrTokenDeal.Status.ACTIVE), "deal not active");
-        require(BnkrFeeProxy(payable(proxy)).owner() == deal, "deal does not own the proxy");
+        // The deal ran with locked roles, was closed, and gave the proxy back to its creator.
+        require(d.rolesLocked() && IDealCell(dealCell).isClosed(), "deal should be locked and closed");
+        require(uint8(d.status()) == uint8(BnkrTokenDeal.Status.RECLAIMED), "proxy not given back");
+        require(
+            BnkrFeeProxy(payable(proxy)).owner() == vm.addr(CREATOR_KEY), "the creator does not own the proxy again"
+        );
         require(FEES.getShares(poolId, proxy) == 0.95e18, "proxy lost the fee share");
         require(d.mainTokenWrapsToken(), "the DAC's main token should wrap the token");
 
@@ -323,6 +336,7 @@ contract E2ETokenFork is Script, Deployers {
         console2.log("holder paid, index tokens     ", IERC20(BBULL).balanceOf(member));
         console2.log("holder paid, tokens           ", IERC20(token).balanceOf(member) - (MEMBER_TOKENS - MEMBER_WRAPS));
         console2.log("agent reward, main token      ", WrappedMainToken(wrapped).balanceOf(agent));
+        console2.log("proxy back with its creator   ", BnkrFeeProxy(payable(proxy)).owner());
         console2.log("E2E OK");
     }
 
@@ -360,7 +374,10 @@ contract E2ETokenFork is Script, Deployers {
             vestingRecipient: address(0),
             vestingLocked: BankrLaunch.VESTED,
             holderFeeShareBps: 2_000,
-            claimDelay: 1 hours
+            claimDelay: 1 hours,
+            // The proxy can never be handed to anybody else: it goes back to the
+            // creator when the deal ends. With that, no proposal has to wait.
+            governance: GovernanceTerms({executionDelay: 0, lockRoles: true})
         });
 
         return DealParams({

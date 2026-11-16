@@ -37,6 +37,7 @@ import {
     BankrAddresses,
     AttachConfig,
     RewardsConfig,
+    GovernanceTerms,
     BnkrDealType,
     BnkrProposalType,
     BnkrDealMessage
@@ -74,6 +75,7 @@ contract E2EFork is Script, Deployers {
     address constant AAPL = 0xb200000000000000000000C2e324d24d7eEcd1fb;
 
     uint256 constant FOUNDER_COMMITMENT = 2_000e6;
+    uint64 constant EXECUTION_DELAY = 6 hours; // how long handing a role to somebody else waits
     uint256 constant DEAL_FUNDING = 500e6;
 
     // Persisted between stages
@@ -412,7 +414,8 @@ contract E2EFork is Script, Deployers {
             expectedFeeBps: 50,
             expectedCreatorShareBps: 6000,
             expectedComponents: components,
-            rewards: RewardsConfig({holderFeeShareBps: 2_000, investToleranceBps: 200, claimDelay: 1 hours})
+            rewards: RewardsConfig({holderFeeShareBps: 2_000, investToleranceBps: 200, claimDelay: 1 hours}),
+            governance: GovernanceTerms({executionDelay: EXECUTION_DELAY, lockRoles: false})
         });
 
         return DealParams({

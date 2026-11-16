@@ -30,7 +30,8 @@ contract FeeProxyTest is TokenFixture {
             expectedFeeBps: 50,
             expectedCreatorShareBps: 0,
             expectedComponents: new address[](0),
-            rewards: defaultRewards()
+            rewards: defaultRewards(),
+            governance: defaultGovernance()
         });
         return createDeal(dealParams(BnkrDealType.BNKR_INDEX_MANAGER, abi.encode(c), 0));
     }
@@ -212,6 +213,7 @@ contract FeeProxyTest is TokenFixture {
         vm.prank(h.dealAddr);
         proxy.attach(h.dealId);
         assertEq(proxy.owner(), h.dealAddr);
+        assertEq(proxy.previousOwner(), creator);
         assertTrue(proxy.attached());
     }
 
@@ -300,6 +302,8 @@ contract FeeProxyTest is TokenFixture {
         vm.stopPrank();
 
         assertEq(proxy.owner(), stranger);
+        // The proxy remembers who held it before: where a deal gives it back.
+        assertEq(proxy.previousOwner(), creator);
         // The new owner decides which DAC may attach.
         vm.expectRevert(BnkrFeeProxy.NotOwner.selector);
         vm.prank(creator);

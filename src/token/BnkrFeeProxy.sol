@@ -43,6 +43,8 @@ contract BnkrFeeProxy is ReentrancyGuard {
 
     /// Receives everything this proxy earns.
     address public owner;
+    /// Who owned the proxy before the present owner: where a deal sends it back.
+    address public previousOwner;
     /// The DAC the owner agreed to hand the proxy to. Zero when none.
     address public allowedDac;
     /// True once a deal has taken the proxy over.
@@ -144,6 +146,7 @@ contract BnkrFeeProxy is ReentrancyGuard {
 
     function _setOwner(address to) internal {
         emit OwnershipTransferred(owner, to);
+        previousOwner = owner;
         owner = to;
     }
 

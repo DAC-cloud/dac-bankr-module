@@ -14,17 +14,18 @@ evm_version = "prague"
 hardfork = "base:Cobalt"
 optimizer = true
 optimizer_runs = 1
-# The kernel sits under lib/dac-cloud-contracts: a symlink to a checkout next to
-# this repository (see README, "Requirements"), which `allow_paths` permits. It
-# must be reachable through ONE path only: mixing "../dac-cloud-contracts" and
-# "lib/dac-cloud-contracts" compiles every kernel file twice with different
-# metadata hashes, and the kernel's CREATE2 address prediction then disagrees
-# with the proxy it deploys.
-allow_paths = ["../dac-cloud-contracts"]
+# Dependencies are git submodules under lib/: the DAC.cloud kernel, and the
+# OpenZeppelin and forge-std commits the kernel is built against. The kernel's
+# own lib/ is not used: these four remappings are the only ones, for this
+# repository's sources and the kernel's alike, so every file is compiled from
+# one path. Compiled from two, a kernel contract gets two metadata hashes, and
+# the kernel's CREATE2 address prediction then disagrees with the proxy it
+# deploys.
+auto_detect_remappings = false
 remappings = [
-    "@openzeppelin/contracts/=lib/dac-cloud-contracts/lib/openzeppelin-contracts/contracts/",
-    "@openzeppelin/contracts-upgradeable/=lib/dac-cloud-contracts/lib/openzeppelin-contracts-upgradeable/contracts/",
-    "forge-std/=lib/dac-cloud-contracts/lib/forge-std/src/",
+    "@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/",
+    "@openzeppelin/contracts-upgradeable/=lib/openzeppelin-contracts-upgradeable/contracts/",
+    "forge-std/=lib/forge-std/src/",
     "dac-cloud/=lib/dac-cloud-contracts/src/",
 ]
 fs_permissions = [

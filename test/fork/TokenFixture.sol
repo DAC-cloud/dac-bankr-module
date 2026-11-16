@@ -85,7 +85,8 @@ abstract contract TokenFixture is BnkrFixture {
             vestingRecipient: address(0),
             vestingLocked: BankrLaunch.VESTED,
             holderFeeShareBps: 2_000,
-            claimDelay: 1 days
+            claimDelay: 1 days,
+            governance: defaultGovernance()
         });
     }
 

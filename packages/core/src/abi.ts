@@ -35,6 +35,11 @@ export const dealAbi = parseAbi([
   "function pendingPool() view returns (uint256)",
   "function seedShares() view returns (uint256)",
   "function seedUnlockAt() view returns (uint64)",
+  "function executionDelay() view returns (uint64)",
+  "function rolesLocked() view returns (bool)",
+  "error ExecutionDelayNotPassed(uint256 executableAt)",
+  "error ExecutionWindowTooShort()",
+  "error InvalidExecutionDelay()",
   "function getCell() view returns (address)",
   "function getProposal(uint256 proposalId) view returns (address)",
   "function createStakedAgentProposal(ProposalParams params) returns (uint256 proposalId)",
@@ -55,6 +60,7 @@ export const proposalAbi = parseAbi([
   "function quorum() view returns (uint256)",
   "function endTime() view returns (uint256)",
   "function isExecuted() view returns (bool)",
+  "function resolutionTime() view returns (uint256)",
   "function typ() view returns (bytes4)",
 ]);
 
@@ -105,7 +111,14 @@ export const tokenDealAbi = parseAbi([
   "function rewards() view returns (address)",
   "function holderFeeShareBps() view returns (uint16)",
   "function pendingPool() view returns (uint256)",
+  "function handoverFrom() view returns (address)",
+  "function executionDelay() view returns (uint64)",
+  "function rolesLocked() view returns (bool)",
+  "error ExecutionDelayNotPassed(uint256 executableAt)",
+  "error ExecutionWindowTooShort()",
+  "error InvalidExecutionDelay()",
   "function claim()",
+  "function reclaim()",
 ]);
 
 /** BnkrFeeProxy (src/token/BnkrFeeProxy.sol). */
@@ -113,6 +126,7 @@ export const feeProxyAbi = parseAbi([
   "function owner() view returns (address)",
   "function allowedDac() view returns (address)",
   "function attached() view returns (bool)",
+  "function previousOwner() view returns (address)",
   "function MODULE() view returns (address)",
   "function vestedForwarded(address token) view returns (uint256)",
   "function vestingCover(address token, address recipient) view returns (uint256 locked, uint256 allowance, uint256 pullable)",

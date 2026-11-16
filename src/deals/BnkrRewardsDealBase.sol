@@ -7,10 +7,10 @@ import {Deal} from "dac-cloud/kernel/Deal.sol";
 import {DealManagementProposal} from "dac-cloud/kernel/governance/DealManagementProposal.sol";
 import {IDealCell} from "dac-cloud/interfaces/IDealCell.sol";
 import {IDealCellAdapter} from "dac-cloud/kernel/interfaces/IDealCellAdapter.sol";
-import {ProposalParams} from "dac-cloud/interfaces/Structs.sol";
+import {ProposalParams, VotingConfig} from "dac-cloud/interfaces/Structs.sol";
 import {DACErrorsLib} from "dac-cloud/interfaces/DACErrorsLib.sol";
 import {IndexHolderRewards, IndexHolderRewardsFactory} from "../rewards/IndexHolderRewards.sol";
-import {BnkrProposalType, BnkrDealMessage} from "../BnkrIndexTypes.sol";
+import {BnkrProposalType, BnkrDealMessage, GovernanceTerms} from "../BnkrIndexTypes.sol";
 
 /// @title BnkrRewardsDealBase
 /// @notice What every deal of this module does with the money it earns.
@@ -23,6 +23,13 @@ import {BnkrProposalType, BnkrDealMessage} from "../BnkrIndexTypes.sol";
 ///
 ///         The deal's share of unlocked rewards (the kernel's deal reward pool)
 ///         also goes to the holders.
+///
+///         It also holds what keeps a deal's staked agents from giving the
+///         deal's roles away. A proposal that hands one to somebody else waits
+///         `executionDelay` before it can be executed, which is the time the DAC
+///         has to veto it; and a deal created with `lockRoles` has no such
+///         proposal at all. Everything else the agents pass is executable at
+///         once.
 abstract contract BnkrRewardsDealBase is Deal {
     using SafeERC20 for IERC20;
 
@@ -41,6 +48,10 @@ abstract contract BnkrRewardsDealBase is Deal {
     /// MainToken the evaluator credited to this deal and nobody has moved to the
     /// holders' budget yet.
     uint256 public pendingPool;
+    /// Seconds a proposal that hands a role to somebody else waits after the vote that passed it.
+    uint64 public executionDelay;
+    /// True when neither the agents nor the DAC can move the deal's roles out.
+    bool public rolesLocked;
 
     event FeesClaimed(address indexed token, uint256 amount, uint256 toHolders, uint256 toTreasury);
     event RewardPoolAllocated(uint256 amount);
@@ -52,6 +63,9 @@ abstract contract BnkrRewardsDealBase is Deal {
 
     error NothingToDo();
     error InsufficientIdleBalance();
+    error InvalidExecutionDelay();
+    error ExecutionWindowTooShort();
+    error ExecutionDelayNotPassed(uint256 executableAt);
 
     constructor(address rewardsFactory) {
         REWARDS_FACTORY = IndexHolderRewardsFactory(rewardsFactory);
@@ -93,6 +107,55 @@ abstract contract BnkrRewardsDealBase is Deal {
         rewards = r;
         // Controlled: MainToken waiting to be claimed must not count as votable supply.
         _registerRelatedContract(address(r), bytes32("HOLDER_REWARDS"), true, false);
+    }
+
+    /// @dev Call from `_afterInitialize`, with the voting config the kernel passes there.
+    function _setUpGovernance(GovernanceTerms memory terms, VotingConfig calldata voting) internal {
+        // The kernel lets a passed proposal be executed for a limited time. The
+        // wait has to fit well inside it, or proposals would expire unexecuted.
+        // With locked roles no proposal waits, and the term says nothing.
+        require(
+            terms.lockRoles
+                || (terms.executionDelay > 0 && uint256(terms.executionDelay) * 2 <= voting.executionValidityDuration),
+            InvalidExecutionDelay()
+        );
+        executionDelay = terms.executionDelay;
+        rolesLocked = terms.lockRoles;
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                          THE WAIT BEFORE EXECUTION
+    //////////////////////////////////////////////////////////////*/
+
+    /// @dev Only what cannot be undone waits: handing a role, or the fee proxy,
+    ///      to somebody else. Managing the index and the rewards is executable
+    ///      as soon as it has passed, as the kernel has it; a later proposal or
+    ///      the DAC can put any of that right.
+    function _waits(bytes4 typ) internal pure returns (bool) {
+        return typ == BnkrProposalType.SET_FEE_RECIPIENT || typ == BnkrProposalType.TRANSFER_REBALANCER
+            || typ == BnkrProposalType.TRANSFER_PROXY;
+    }
+
+    // The agents can change the deal's voting config, and with it how long a
+    // passed proposal stays executable. A proposal that would expire before its
+    // wait is over is refused when it is made, not left to die after the vote.
+    function _afterCreateProposal(uint256 proposalId, ProposalParams calldata params) internal override {
+        if (!_waits(params.typ)) return;
+        require(
+            DealManagementProposal(getProposal(proposalId)).executionValidityDuration() >= uint256(executionDelay) * 2,
+            ExecutionWindowTooShort()
+        );
+    }
+
+    /// @dev Call first in `_executeModuleManagementProposal`. The kernel has
+    ///      already checked that the proposal passed; a revert here undoes that
+    ///      bookkeeping too, so the proposal stays executable once its time comes.
+    ///      The wait runs from the vote that passed the proposal, which is when
+    ///      the kernel resolves it.
+    function _requireWaited(DealManagementProposal proposal, bytes4 typ) internal view {
+        if (!_waits(typ)) return;
+        uint256 executableAt = proposal.resolutionTime() + executionDelay;
+        require(block.timestamp >= executableAt, ExecutionDelayNotPassed(executableAt));
     }
 
     /*//////////////////////////////////////////////////////////////

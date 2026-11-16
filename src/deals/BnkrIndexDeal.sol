@@ -6,7 +6,7 @@ import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol
 import {DealParams} from "dac-cloud/interfaces/Structs.sol";
 import {DACErrorsLib} from "dac-cloud/interfaces/DACErrorsLib.sol";
 import {CreateParams, ModeConfig, IIndexVault} from "../bankr/IBankr.sol";
-import {BankrAddresses, RewardsConfig, CreateConfig} from "../BnkrIndexTypes.sol";
+import {BankrAddresses, RewardsConfig, GovernanceTerms, CreateConfig} from "../BnkrIndexTypes.sol";
 import {BnkrIndexDealBase} from "./BnkrIndexDealBase.sol";
 
 /// @title BnkrIndexDeal
@@ -33,7 +33,11 @@ contract BnkrIndexDeal is BnkrIndexDealBase {
 
     constructor(BankrAddresses memory a) BnkrIndexDealBase(a) {}
 
-    function _setUpIndex(DealParams calldata params) internal override returns (RewardsConfig memory) {
+    function _setUpIndex(DealParams calldata params)
+        internal
+        override
+        returns (RewardsConfig memory, GovernanceTerms memory)
+    {
         CreateConfig memory c = abi.decode(params.dealConfig, (CreateConfig));
         require(c.sponsor != address(0), DACErrorsLib.ConfigMismatchParams());
 
@@ -64,7 +68,7 @@ contract BnkrIndexDeal is BnkrIndexDealBase {
         seedUnlockAt = IIndexVault(created).createdAt() + SEED_LOCK;
 
         emit IndexCreated(created, c.sponsor, seedShares);
-        return c.rewards;
+        return (c.rewards, c.governance);
     }
 
     // The rebalancer role is checked by the base. The fee recipient can only have

@@ -90,6 +90,8 @@ export interface ProxyState {
   owner: Address;
   allowedDac: Address;
   attached: boolean;
+  /** Who owned the proxy before the present owner. */
+  previousOwner: Address;
   /** The module factory the proxy says made it. */
   module: Address;
   /** Whether that factory confirms it. A contract can name any factory; only the factory's word counts. */
@@ -99,16 +101,17 @@ export interface ProxyState {
 /** Reads a fee proxy. Throws if the address does not answer as one. */
 export async function readProxy(client: PublicClient, proxy: Address): Promise<ProxyState> {
   const read = { address: proxy, abi: feeProxyAbi } as const;
-  const [owner, allowedDac, attached, module] = await Promise.all([
+  const [owner, allowedDac, attached, previousOwner, module] = await Promise.all([
     client.readContract({ ...read, functionName: "owner" }),
     client.readContract({ ...read, functionName: "allowedDac" }),
     client.readContract({ ...read, functionName: "attached" }),
+    client.readContract({ ...read, functionName: "previousOwner" }),
     client.readContract({ ...read, functionName: "MODULE" }),
   ]);
   const genuine = await client
     .readContract({ address: module, abi: moduleAbi, functionName: "isFeeProxy", args: [proxy] })
     .catch(() => false);
-  return { owner, allowedDac, attached, module, genuine };
+  return { owner, allowedDac, attached, previousOwner, module, genuine };
 }
 
 /** A beneficiary's share of a token's pool fee; 1e18 is all of it (a Bankr creator has 0.95e18). */

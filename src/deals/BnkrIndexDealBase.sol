@@ -22,7 +22,7 @@ import {
 import {BnkrIndexLib} from "../libraries/BnkrIndexLib.sol";
 import {IndexHolderRewards} from "../rewards/IndexHolderRewards.sol";
 import {BnkrRewardsDealBase} from "./BnkrRewardsDealBase.sol";
-import {BankrAddresses, RewardsConfig, BnkrProposalType, BnkrDealMessage} from "../BnkrIndexTypes.sol";
+import {BankrAddresses, RewardsConfig, GovernanceTerms, BnkrProposalType, BnkrDealMessage} from "../BnkrIndexTypes.sol";
 
 /// @title BnkrIndexDealBase
 /// @notice A deal that holds the two control roles of one Bankr index, its
@@ -34,9 +34,11 @@ import {BankrAddresses, RewardsConfig, BnkrProposalType, BnkrDealMessage} from "
 ///           ACTIVE     approved. Approval only goes through if the deal ends up
 ///                      holding the rebalancer role, so a DAC can never activate a
 ///                      deal that controls nothing.
-///           RECLAIMED  given back before activation. The party that handed the
-///                      index over (`handoverFrom`) takes the roles back, and the
-///                      deal can never activate.
+///           RECLAIMED  given back. Before activation the party that handed the
+///                      index over (`handoverFrom`) can take the roles back, and
+///                      the deal can never activate. A deal created with
+///                      `lockRoles` also ends here: once the kernel has closed
+///                      it, the roles go back the same way.
 ///
 ///         What the two kinds differ in is only how the index gets here:
 ///         `_setUpIndex` (at deal creation) and `_takeRoles` (at activation).
@@ -115,7 +117,10 @@ abstract contract BnkrIndexDealBase is BnkrRewardsDealBase {
     //////////////////////////////////////////////////////////////*/
 
     /// @dev Runs at deal creation. Must set `vault` and `handoverFrom`.
-    function _setUpIndex(DealParams calldata params) internal virtual returns (RewardsConfig memory);
+    function _setUpIndex(DealParams calldata params)
+        internal
+        virtual
+        returns (RewardsConfig memory, GovernanceTerms memory);
 
     /// @dev Runs when the DAC approves the deal. Must revert unless the deal holds,
     ///      or by the end of the call takes, the roles its terms require.
@@ -132,13 +137,14 @@ abstract contract BnkrIndexDealBase is BnkrRewardsDealBase {
 
     // Controlled addresses can only be registered once the kernel has listed the
     // deal, which is why all of this runs after initialization, not before.
-    function _afterInitialize(DealParams calldata params, VotingConfig calldata) internal override {
-        RewardsConfig memory rc = _setUpIndex(params);
+    function _afterInitialize(DealParams calldata params, VotingConfig calldata voting) internal override {
+        (RewardsConfig memory rc, GovernanceTerms memory terms) = _setUpIndex(params);
         require(
             vault != address(0) && handoverFrom != address(0) && rc.investToleranceBps <= MAX_INVEST_TOLERANCE_BPS,
             DACErrorsLib.ConfigMismatchParams()
         );
         investToleranceBps = rc.investToleranceBps;
+        _setUpGovernance(terms, voting);
 
         IndexHolderRewards r = _setUpRewards(vault, rc.holderFeeShareBps, rc.claimDelay);
 
@@ -185,28 +191,41 @@ abstract contract BnkrIndexDealBase is BnkrRewardsDealBase {
     }
 
     /*//////////////////////////////////////////////////////////////
-                         BEFORE ACTIVATION: WAY BACK
+                              THE WAY BACK
     //////////////////////////////////////////////////////////////*/
 
-    /// @notice Gives the index back while the deal is not active. The party that
-    ///         handed it over can do this at any time before activation; once the
-    ///         approval deadline has passed anyone can, since the destination is fixed.
+    /// @notice Gives the index back to where it came from. The destination is
+    ///         fixed, so anyone may trigger it when the time has come.
+    ///
+    ///         While the deal is not active: the party that handed the index
+    ///         over, at any time; anyone, once the approval deadline has passed.
+    ///
+    ///         A deal created with `lockRoles`: anyone, once the kernel has
+    ///         closed it. Such a deal cannot hand its roles to anybody else, so
+    ///         this is where they go when it ends.
     function reclaim() external nonReentrant {
-        require(status == Status.PENDING, DACErrorsLib.NotAllowed());
         address to = _reclaimTo();
-        require(
-            msg.sender == to || block.timestamp > IDealCell(dealCell).approveDeadline(), DACErrorsLib.NotAuthorized()
-        );
+        if (status == Status.PENDING) {
+            require(
+                msg.sender == to || block.timestamp > IDealCell(dealCell).approveDeadline(),
+                DACErrorsLib.NotAuthorized()
+            );
+        } else {
+            require(status == Status.ACTIVE && rolesLocked && IDealCell(dealCell).isClosed(), DACErrorsLib.NotAllowed());
+            // What the index earned while the deal ran is the DAC's and its holders'.
+            _claimFee(address(USDC));
+            _claimFee(WETH);
+        }
         status = Status.RECLAIMED;
 
-        // Roles, and the fees that accrued to this deal in the meantime: they
-        // were never the DAC's.
+        // The roles, and for a deal that never ran the fees that accrued to it
+        // in the meantime: those were never the DAC's.
         BnkrIndexLib.releaseRoles(REBALANCER, FEE_SPLITTER, vault, to, address(USDC), WETH);
 
         emit Reclaimed(to);
     }
 
-    /// @dev Who gets the index back when the deal never activates.
+    /// @dev Who gets the index back.
     function _reclaimTo() internal view virtual returns (address) {
         return handoverFrom;
     }
@@ -307,13 +326,16 @@ abstract contract BnkrIndexDealBase is BnkrRewardsDealBase {
                           STAKED-AGENT GOVERNANCE
     //////////////////////////////////////////////////////////////*/
 
-    function _isModuleProposal(bytes4 typ) internal pure returns (bool) {
+    function _isModuleProposal(bytes4 typ) internal view returns (bool) {
+        // A deal with locked roles has no proposal that moves one out.
+        if (typ == BnkrProposalType.SET_FEE_RECIPIENT || typ == BnkrProposalType.TRANSFER_REBALANCER) {
+            return !rolesLocked;
+        }
         return typ == BnkrProposalType.PROPOSE_REBALANCE || typ == BnkrProposalType.CANCEL_PLAN
-            || typ == BnkrProposalType.SET_MODE || typ == BnkrProposalType.SET_FEE_RECIPIENT
-            || typ == BnkrProposalType.TRANSFER_REBALANCER || typ == BnkrProposalType.INVEST || _isRewardsProposal(typ);
+            || typ == BnkrProposalType.SET_MODE || typ == BnkrProposalType.INVEST || _isRewardsProposal(typ);
     }
 
-    function _checkStackedAgentProposalSupported(ProposalParams calldata params) internal pure override returns (bool) {
+    function _checkStackedAgentProposalSupported(ProposalParams calldata params) internal view override returns (bool) {
         return _isModuleProposal(params.typ);
     }
 
@@ -341,6 +363,7 @@ abstract contract BnkrIndexDealBase is BnkrRewardsDealBase {
     function _executeModuleManagementProposal(DealManagementProposal proposal) internal override {
         bytes4 typ = proposal.typ();
         require(status == Status.ACTIVE, DACErrorsLib.NotAllowed());
+        _requireWaited(proposal, typ);
 
         if (typ == BnkrProposalType.PROPOSE_REBALANCE) {
             // The targets are rebuilt from the proposal's own typed fields.
@@ -379,8 +402,11 @@ abstract contract BnkrIndexDealBase is BnkrRewardsDealBase {
         } else if (kind == BnkrDealMessage.SET_MODE) {
             _setMode(abi.decode(data, (ModeConfig)));
         } else if (kind == BnkrDealMessage.TRANSFER_REBALANCER) {
+            // With locked roles not even the DAC moves one out.
+            if (rolesLocked) return false;
             _transferRebalancer(abi.decode(data, (address)));
         } else if (kind == BnkrDealMessage.SET_FEE_RECIPIENT) {
+            if (rolesLocked) return false;
             _setFeeRecipient(abi.decode(data, (address)));
         } else {
             return _onRewardsMessage(kind, data);

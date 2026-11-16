@@ -150,7 +150,9 @@ abstract contract DacFixture is Test, Deployers {
         agentToken.stakeToDeal(dealCell, amount);
     }
 
-    /// @dev Creates a staked-agent proposal, has `voters` approve it, and executes it.
+    /// @dev Creates a staked-agent proposal, has `voters` approve it, waits as
+    ///      long as the deal makes a passed proposal of that type wait, and
+    ///      executes it.
     function passDealProposal(address dealAddr, address proposer, address[] memory voters, ProposalParams memory params)
         internal
         returns (uint256 proposalId)
@@ -164,6 +166,12 @@ abstract contract DacFixture is Test, Deployers {
             vm.prank(voters[i]);
             IVoting(proposal).vote(true);
         }
+        vm.warp(block.timestamp + executionDelayOf(dealAddr, params.typ));
         Deal(dealAddr).executeStakedAgentProposal(proposalId);
+    }
+
+    /// @dev Seconds a deal makes a passed proposal of this type wait. The kernel's own deals wait none.
+    function executionDelayOf(address, bytes4) internal view virtual returns (uint256) {
+        return 0;
     }
 }

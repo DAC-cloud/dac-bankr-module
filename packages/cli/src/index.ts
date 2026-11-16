@@ -29,6 +29,7 @@ import {
   encodeCreateProposal,
   feeProxyAbi,
   feeSplitterAbi,
+  DELAYED_PROPOSALS,
   fetchTransfersAlchemy,
   fetchTransfersLogs,
   findBlockByTimestamp,
@@ -160,6 +161,28 @@ async function isTokenDeal(client: PublicClient, deal: Address): Promise<boolean
   }
 }
 
+/** How the deal holds its agents in check: the wait before execution, and whether its roles can move. */
+async function printGovernance(client: PublicClient, deal: Address, what: "index roles" | "fee proxy"): Promise<void> {
+  const read = { address: deal, abi: dealAbi } as const;
+  const [delay, locked] = await Promise.all([
+    client.readContract({ ...read, functionName: "executionDelay" }),
+    client.readContract({ ...read, functionName: "rolesLocked" }),
+  ]);
+  const proxy = what === "fee proxy";
+  console.log(
+    locked
+      ? `  ${what.padEnd(17)} LOCKED: nobody can hand ${proxy ? "it" : "them"} on; ${proxy ? "it goes" : "they go"} back where ${proxy ? "it" : "they"} came from once the deal is closed`
+      : `  ${what.padEnd(17)} can be handed on by the DAC, or by the agents, whose proposal waits ${duration(Number(delay))} after the vote`,
+  );
+}
+
+const duration = (seconds: number): string =>
+  seconds >= 86_400 && seconds % 86_400 === 0
+    ? `${seconds / 86_400}d`
+    : seconds >= 3_600 && seconds % 3_600 === 0
+      ? `${seconds / 3_600}h`
+      : `${seconds}s`;
+
 async function printRewards(client: PublicClient, rewards: Address, tokens: Address[]): Promise<void> {
   const rewardsRead = { address: rewards, abi: rewardsAbi } as const;
   const [claimDelay, nextFromBlock] = await Promise.all([
@@ -228,6 +251,7 @@ async function printTokenDeal(client: PublicClient, deal: Address, extraTokens: 
   console.log(`  holder fee share  ${holderShare} bps`);
   console.log(`  treasury gets     ${wrapped === ZERO ? "the token as it is" : `the token wrapped as the DAC's main token ${wrapped}`}`);
   console.log(`  reward pool       ${formatUnits(pendingPool, 18)} MAIN unlocked, not yet moved to the budget`);
+  await printGovernance(client, deal, "fee proxy");
 
   await printRewards(client, rewards, [...new Set([token, index, ...(wrapped === ZERO ? [] : [wrapped]), ...extraTokens])]);
 }
@@ -300,6 +324,7 @@ program
     console.log(`  holder fee share  ${feeShare} bps`);
     console.log(`  DAC shares held   ${formatUnits(invested, 18)}  (USDC still to invest: ${formatUnits(pendingInvestment, 6)})`);
     console.log(`  reward pool       ${formatUnits(pendingPool, 18)} MAIN unlocked, not yet moved to the budget`);
+    await printGovernance(client, deal, "index roles");
 
     await printRewards(client, rewards, [BASE_MAINNET.usdc, BASE_MAINNET.weth, ...extra]);
   });
@@ -363,8 +388,14 @@ proxyCommand
     const state = await readProxy(client, proxy);
 
     console.log(`fee proxy ${proxy}`);
-    console.log(`  owner             ${state.owner}${state.attached ? "  (a DAC's deal took it over)" : "  (no DAC attached)"}`);
-    if (!state.attached) console.log(`  allowed DAC       ${state.allowedDac === ZERO ? "none" : state.allowedDac}`);
+    console.log(`  owner             ${state.owner}`);
+    if (state.previousOwner !== ZERO) console.log(`  held before by    ${state.previousOwner}`);
+    if (state.attached) {
+      console.log("  payouts           only when the owner asks: a DAC's deal has taken this proxy over at some point");
+    } else {
+      console.log("  payouts           anyone can trigger them; no DAC has attached");
+      console.log(`  allowed DAC       ${state.allowedDac === ZERO ? "none" : state.allowedDac}`);
+    }
     if (!opts.token) return;
 
     const address = getAddress(opts.token);
@@ -686,11 +717,38 @@ proposal
   .command("execute <deal> <id>")
   .description("execute a passed staked-agent proposal")
   .action(async (dealArg: string, id: string) => {
-    await send(
-      getAddress(dealArg),
-      encodeFunctionData({ abi: dealAbi, functionName: "executeStakedAgentProposal", args: [BigInt(id)] }),
-      "executed",
-    );
+    const client = publicClient();
+    const deal = getAddress(dealArg);
+
+    // A proposal that hands a role to somebody else waits before it can be
+    // executed (the DAC's time to veto it). Say when, rather than send a
+    // transaction that can only revert.
+    const proposalAddress = await client.readContract({ address: deal, abi: dealAbi, functionName: "getProposal", args: [BigInt(id)] });
+    const [typ, resolvedAt, delay, now] = await Promise.all([
+      client.readContract({ address: proposalAddress, abi: proposalAbi, functionName: "typ" }),
+      client.readContract({ address: proposalAddress, abi: proposalAbi, functionName: "resolutionTime" }),
+      // Deals of the kernel's own modules know no such wait.
+      client.readContract({ address: deal, abi: dealAbi, functionName: "executionDelay" }).catch(() => 0n),
+      chainNow(client),
+    ]);
+    const waits = delay > 0n && DELAYED_PROPOSALS.includes(typ);
+    if (waits && resolvedAt > 0n && BigInt(now) < resolvedAt + delay) {
+      const at = Number(resolvedAt + delay);
+      throw new Error(
+        `not yet: this proposal can be executed from ${new Date(at * 1000).toISOString()}, in ${duration(at - now)}`,
+      );
+    }
+
+    await send(deal, encodeFunctionData({ abi: dealAbi, functionName: "executeStakedAgentProposal", args: [BigInt(id)] }), "executed");
+  });
+
+program
+  .command("reclaim <deal>")
+  .description(
+    "give an index's roles, or a token's fee proxy, back to where they came from: for a deal that never became active, or one with locked roles that the kernel has closed. The destination is fixed",
+  )
+  .action(async (dealArg: string) => {
+    await send(getAddress(dealArg), encodeFunctionData({ abi: dealAbi, functionName: "reclaim" }), "given back");
   });
 
 /*//////////////////////////////////////////////////////////////

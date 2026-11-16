@@ -15,6 +15,7 @@ import {CreateParams, ModeConfig, Target} from "../../src/bankr/IBankr.sol";
 import {
     BankrAddresses,
     RewardsConfig,
+    GovernanceTerms,
     AttachConfig,
     CreateConfig,
     BnkrDealType,
@@ -23,6 +24,7 @@ import {
 import {BnkrIndexModuleFactory} from "../../src/BnkrIndexModuleFactory.sol";
 import {BnkrIndexProposalFactory} from "../../src/governance/BnkrIndexProposalFactory.sol";
 import {BnkrIndexDealBase} from "../../src/deals/BnkrIndexDealBase.sol";
+import {BnkrRewardsDealBase} from "../../src/deals/BnkrRewardsDealBase.sol";
 import {BnkrIndexDeal} from "../../src/deals/BnkrIndexDeal.sol";
 import {BnkrIndexManagerDeal} from "../../src/deals/BnkrIndexManagerDeal.sol";
 import {IndexHolderRewards, IndexHolderRewardsFactory} from "../../src/rewards/IndexHolderRewards.sol";
@@ -36,6 +38,7 @@ abstract contract BnkrFixture is BaseFork, DacFixture {
     address internal agent = makeAddr("agent");
 
     uint256 internal constant REWARDS_LIMIT = 1_000_000e18;
+    uint64 internal constant EXECUTION_DELAY = 1 hours; // how long handing a role on waits in these tests
     uint256 internal constant POOL_PERCENT = 25e16; // 25% of every unlock goes to index holders
     uint256 internal constant REVENUE_PROJECTION = 20e6; // USDC of fees expected per 30-day cycle
     uint256 internal constant CYCLE_UNLOCK = 10e16; // a cycle on target unlocks 10% of the rewards
@@ -59,6 +62,22 @@ abstract contract BnkrFixture is BaseFork, DacFixture {
 
     function defaultRewards() internal pure returns (RewardsConfig memory) {
         return RewardsConfig({holderFeeShareBps: 2_000, investToleranceBps: 200, claimDelay: 1 days});
+    }
+
+    function defaultGovernance() internal pure returns (GovernanceTerms memory) {
+        return GovernanceTerms({executionDelay: EXECUTION_DELAY, lockRoles: false});
+    }
+
+    /// @dev With locked roles no proposal waits, so the delay says nothing.
+    function lockedGovernance() internal pure returns (GovernanceTerms memory) {
+        return GovernanceTerms({executionDelay: 0, lockRoles: true});
+    }
+
+    /// @dev Only a proposal that hands a role to somebody else waits.
+    function executionDelayOf(address dealAddr, bytes4 typ) internal view override returns (uint256) {
+        bool waits = typ == BnkrProposalType.SET_FEE_RECIPIENT || typ == BnkrProposalType.TRANSFER_REBALANCER
+            || typ == BnkrProposalType.TRANSFER_PROXY;
+        return waits ? BnkrRewardsDealBase(dealAddr).executionDelay() : 0;
     }
 
     /// @dev Core revenue evaluator on returned USDC fees, with a fixed projection:
