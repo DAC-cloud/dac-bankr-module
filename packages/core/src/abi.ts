@@ -35,6 +35,8 @@ export const dealAbi = parseAbi([
   "function pendingPool() view returns (uint256)",
   "function seedShares() view returns (uint256)",
   "function seedUnlockAt() view returns (uint64)",
+  "function dac() view returns (address)",
+  "function dealId() view returns (uint256)",
   "function executionDelay() view returns (uint64)",
   "function rolesLocked() view returns (bool)",
   "error ExecutionDelayNotPassed(uint256 executableAt)",
@@ -62,6 +64,7 @@ export const proposalAbi = parseAbi([
   "function isExecuted() view returns (bool)",
   "function resolutionTime() view returns (uint256)",
   "function typ() view returns (bytes4)",
+  "function data() view returns (bytes)",
 ]);
 
 /** Bankr's index contracts: only what the tooling reads. */
@@ -166,4 +169,9 @@ export const dopplerTokenAbi = parseAbi([
 export const dacAbi = parseAbi([
   "function getAssetController() view returns (address)",
   "function getMainToken() view returns (address)",
+  "function getDealManager() view returns (address)",
 ]);
+
+/** The kernel's DealManager and DealCell: what it takes to check that a deal is listed in a DAC. */
+export const dealManagerAbi = parseAbi(["function deals(uint256 id) view returns (address cell)"]);
+export const dealCellAbi = parseAbi(["function deal() view returns (address)"]);

@@ -99,21 +99,28 @@ echo
 echo "=== the deal, as the CLI sees it"
 cli deal "$DEAL"
 
+# An epoch ends at a block that is final. On a local node that is 64 blocks
+# behind the head, so let the trades above become final first.
+"$BIN/cast" rpc --rpc-url "$RPC" anvil_mine 0x60 >/dev/null
+
 echo
 echo "=== build the epoch: who held the index, for how long"
 cli epoch build --rewards "$REWARDS" --token "$USDC=all" --uri "$API/v1/8453/$REWARDS/epochs/{root}" --out "$EPOCH"
 UPLOAD_TOKEN="$UPLOAD_TOKEN" cli epoch upload "$EPOCH" --api "$API"
 
 echo
-echo "=== the agents publish it by proposal"
+echo "=== the agents propose to publish it"
 PROPOSAL_ID=$(PRIVATE_KEY=$AGENT_KEY cli epoch propose "$EPOCH" --deal "$DEAL" | tee >(cat >&2) | sed -n 's/^proposal id //p')
 tick
-PRIVATE_KEY=$AGENT_KEY cli proposal vote "$DEAL" "$PROPOSAL_ID"
-PRIVATE_KEY=$AGENT_KEY cli proposal execute "$DEAL" "$PROPOSAL_ID"
 
 echo
-echo "=== anyone can work it out again from the chain: the holder rules come from the deal, not from the file"
-cli epoch verify "$EPOCH"
+echo "=== before the vote, anyone can work it out again from the chain and hold the proposal to it"
+cli epoch verify "$EPOCH" --deal "$DEAL" --proposal "$PROPOSAL_ID"
+
+echo
+echo "=== the agents pass it"
+PRIVATE_KEY=$AGENT_KEY cli proposal vote "$DEAL" "$PROPOSAL_ID"
+PRIVATE_KEY=$AGENT_KEY cli proposal execute "$DEAL" "$PROPOSAL_ID"
 
 echo
 echo "=== the holder, during the challenge window (from the API)"

@@ -1,4 +1,5 @@
 import {
+  decodeAbiParameters,
   encodeAbiParameters,
   encodeFunctionData,
   getAddress,
@@ -9,8 +10,9 @@ import {
   zeroHash,
   type Address,
   type Hex,
+  type PublicClient,
 } from "viem";
-import { dealAbi, rewardsAbi } from "./abi.ts";
+import { dacAbi, dealAbi, dealCellAbi, dealManagerAbi, rewardsAbi } from "./abi.ts";
 import type { EpochFile } from "./epoch.ts";
 
 /** A staked-agent proposal as the kernel takes it. */
@@ -120,6 +122,46 @@ export const proposals = {
   /** Token deals: hand the fee proxy, and with it all future income, to `to`. */
   transferProxy: (to: Address) => plain(PROPOSAL.TRANSFER_PROXY, getAddress(to)),
 };
+
+/** What a PUBLISH_EPOCH proposal, or the DAC's message of that kind, carries. */
+export function decodeEpochProposal(data: Hex): {
+  root: Hex;
+  fromBlock: bigint;
+  toBlock: bigint;
+  totals: { token: Address; total: bigint }[];
+  uri: string;
+} {
+  const [root, fromBlock, toBlock, tokens, totals, uri] = decodeAbiParameters(
+    [{ type: "bytes32" }, { type: "uint64" }, { type: "uint64" }, { type: "address[]" }, { type: "uint256[]" }, { type: "string" }],
+    data,
+  );
+  return { root, fromBlock, toBlock, totals: tokens.map((token, n) => ({ token: getAddress(token), total: totals[n]! })), uri };
+}
+
+/**
+ * Whether a deal is listed, under its own number, in the DAC it says it
+ * belongs to. Anybody can have a deal contract of this module made that names
+ * any DAC; only the DAC's own DealManager says which deals are its. Whether
+ * that DAC is the one you mean is for you to compare.
+ */
+export async function dealListing(client: PublicClient, deal: Address): Promise<{ dac: Address; dealId: bigint; listed: boolean }> {
+  const read = { address: deal, abi: dealAbi } as const;
+  const [dac, dealId, cell] = await Promise.all([
+    client.readContract({ ...read, functionName: "dac" }),
+    client.readContract({ ...read, functionName: "dealId" }),
+    client.readContract({ ...read, functionName: "getCell" }),
+  ]);
+  try {
+    const manager = await client.readContract({ address: dac, abi: dacAbi, functionName: "getDealManager" });
+    const [listedCell, cellsDeal] = await Promise.all([
+      client.readContract({ address: manager, abi: dealManagerAbi, functionName: "deals", args: [dealId] }),
+      client.readContract({ address: cell, abi: dealCellAbi, functionName: "deal" }),
+    ]);
+    return { dac, dealId, listed: getAddress(listedCell) === getAddress(cell) && getAddress(cellsDeal) === getAddress(deal) };
+  } catch {
+    return { dac, dealId, listed: false };
+  }
+}
 
 /** Calldata for `deal.createStakedAgentProposal(params)`. */
 export function encodeCreateProposal(params: ProposalParams): Hex {

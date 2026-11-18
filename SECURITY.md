@@ -52,10 +52,17 @@ If one of these is upgraded or misbehaves, the deals built on it are affected.
   deal, and a short one leaves little time to react.
 - **Everything else the agents pass is executable at once**, as the kernel has
   it: rebalances, the mode, the holders' share, reward epochs and funding. On
-  those the DAC's veto holds only if it is cast before the agents execute. What
-  they do can be put right afterwards: the DAC can cancel a rebalance plan or a
+  those the DAC's veto holds only if it is cast before the agents execute. Most
+  of it can be put right afterwards: the DAC can cancel a rebalance plan or a
   rewards epoch by message, and a wrong epoch is contained by its challenge
-  window. A deal with a single staked agent is managed by that agent.
+  window. One thing cannot: `FUND_REWARDS` moves the deal's idle balance,
+  later funding tranches included, into the holders' budget for good. It can
+  only ever reach the holders, but it does not come back.
+- **What "the agents" means.** A module proposal passes on the deal's quorum of
+  yes-votes; votes against do not block it. With a low quorum that can be a
+  minority of the stake, and a deal with a single staked agent is managed by
+  that agent. The same quorum can cancel every epoch others publish; the DAC
+  can then publish one itself, by message.
 - **Whether roles can leave a deal at all is a term too.** Without `lockRoles`,
   the agents (after the wait) and the DAC can hand them on. With `lockRoles`
   nobody can: the deal keeps them until the kernel closes it, and then anyone
@@ -66,11 +73,15 @@ If one of these is upgraded or misbehaves, the deals built on it are affected.
   nothing about where money goes.
 - **Reward epochs** are computed off-chain and published as Merkle roots by a
   deal's staked agents. A wrong root can misdirect only the amounts that epoch
-  set aside, and only if nobody cancels it during its challenge window. Anyone
-  can work an epoch out again from the chain with `bnkr-index epoch verify`,
-  which reads the rules for who is a holder from the deal, not from the file.
-  The challenge window is a term of the deal (`claimDelay`); with zero there is
-  none, and a published epoch is final at once.
+  set aside, and only if nobody cancels it during its challenge window. An
+  epoch may set aside the whole unallocated budget, in up to sixteen tokens, so
+  "only" can be all there is at that moment; earlier epochs' unclaimed amounts
+  are out of its reach. Anyone can work an epoch out again from the chain with
+  `bnkr-index epoch verify --deal <deal>`, which reads the rules for who is a
+  holder from that deal, not from the file. The challenge window is a term of
+  the deal (`claimDelay`); with zero there is none and a published epoch is
+  final at once, and one shorter than a DAC vote leaves the cancelling to the
+  deal's own agents.
 
 ## Known limits
 
@@ -88,6 +99,24 @@ If one of these is upgraded or misbehaves, the deals built on it are affected.
 - **Returned capital counts as revenue for the core revenue evaluator.** A deal
   that uses it should be configured knowing that DAC funding which comes back
   through an early withdrawal is counted like income.
+- **A deal is only as good as its DAC.** The kernel keeps no list of DACs, so
+  the module cannot tell a real one from a contract that calls itself one, and
+  anybody can have a deal contract of this module made for the latter. Before
+  handing an index to a deal, check which DAC it belongs to and that this DAC
+  lists it: `bnkr-index deal <deal> --dac <the DAC you mean>`. A fee proxy
+  checks this itself when a deal attaches.
+- **Activation checks an index's fee terms and components, not its weights or a
+  rebalance plan in flight.** The previous owner can change either before
+  handing over; the DAC and the agents can cancel a plan and rebalance at once
+  afterwards.
+- **Handing an index back is an offer.** A deal with locked roles that has ended
+  offers the rebalancer role to whoever handed the index over, as Bankr
+  requires. If that party never accepts, the ended deal stays the index's
+  rebalancer and nobody manages it; the lock means it cannot go to anybody else.
+- **What stays set aside for good.** Rounding dust, allocations nobody claims,
+  any part of an epoch's total that no leaf accounts for, and what a token
+  refuses to pay a holder (a blacklist) stay in the rewards contract: nothing
+  takes money back out of it except claims.
 - **One fee proxy per token.** Once a deal owns a proxy, the deal collects for
   its own token only. Income the proxy earns from another token waits until
   governance moves the proxy on.

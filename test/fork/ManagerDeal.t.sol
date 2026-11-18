@@ -853,7 +853,7 @@ contract ManagerDealTest is BnkrFixture {
         vm.prank(makeAddr("anyone"));
         deal_.reclaim();
 
-        assertEq(uint8(deal_.status()), uint8(BnkrIndexDealBase.Status.RECLAIMED));
+        assertEq(uint8(deal_.status()), uint8(BnkrIndexDealBase.Status.ENDED));
         assertEq(FEE_SPLITTER.creatorRecipientOf(vault), indexOwner);
         // Bankr's rebalancer handover has two steps: the owner accepts.
         assertEq(REBALANCER.pendingRebalancerOf(vault), indexOwner);
@@ -866,11 +866,124 @@ contract ManagerDealTest is BnkrFixture {
         assertEq(USDC.balanceOf(address(rewards)), accrued * 2_000 / 10_000);
         assertEq(IDealCell(h.dealCell).getReturnedCapital(address(USDC)), accrued - accrued * 2_000 / 10_000);
 
-        // The deal is over: no more claims, no second handover.
+        // The deal has ended: it claims no more fees and manages the index no more.
         vm.expectRevert(DACErrorsLib.NotAllowed.selector);
         deal_.claimFees();
         vm.expectRevert(DACErrorsLib.NotAllowed.selector);
+        vm.prank(agent);
+        Deal(h.dealAddr)
+            .createStakedAgentProposal(
+                ProposalParams({typ: BnkrProposalType.CANCEL_PLAN, target: address(0), i: 0, data: ""})
+            );
+        _expectMessageRefused(BnkrDealMessage.SET_MODE, abi.encode(ModeConfig({mode: 0, rule: 0, driftBps: 0})));
+    }
+
+    function test_locked_theOfferCanBeRepeatedUntilTheOwnerAccepts() public {
+        _activeDealThatCloses(true);
+        _close();
         deal_.reclaim();
+        assertEq(uint8(deal_.status()), uint8(BnkrIndexDealBase.Status.ENDED));
+        assertEq(REBALANCER.pendingRebalancerOf(vault), indexOwner);
+
+        // Bankr's handover is an offer. Calling again repeats it, and changes nothing else.
+        deal_.reclaim();
+        assertEq(REBALANCER.pendingRebalancerOf(vault), indexOwner);
+        assertEq(uint8(deal_.status()), uint8(BnkrIndexDealBase.Status.ENDED));
+    }
+
+    function test_locked_theHoldersRewardsGoOnAfterTheDealHasEnded() public {
+        _activeDealThatCloses(true);
+        Trader buyer = newTrader(2_000e6);
+        buy(buyer, vault, 2_000e6);
+        _close();
+        skipBlocks(10);
+
+        // Giving the index back claims the last fees: the holders' share of them
+        // arrives in the rewards contract in that very call.
+        deal_.reclaim();
+        uint256 budget = rewards.budget(address(USDC));
+        assertGt(budget, 0);
+
+        // The DAC publishes it. No agent is needed: they may all have left by now.
+        (bytes32 root, bytes32[] memory leaves) = _soloEpoch(holder, budget);
+        sendDacMessage(
+            h.dealId, BnkrDealMessage.PUBLISH_EPOCH, publishEpochParams(rewards, root, address(USDC), budget).data
+        );
+        assertEq(rewards.epochCount(), 1);
+        assertEq(rewards.budget(address(USDC)), 0);
+
+        // An epoch must stay cancellable through its window, and it does.
+        sendDacMessage(h.dealId, BnkrDealMessage.CANCEL_EPOCH, abi.encode(uint256(1)));
+        assertEq(rewards.budget(address(USDC)), budget);
+
+        // The agents who stayed can run the rewards too, and are paid by nobody for it.
+        skipBlocks(10);
+        passAgentProposal(h.dealAddr, publishEpochParams(rewards, root, address(USDC), budget));
+        vm.warp(block.timestamp + 1 days);
+        IndexHolderRewards.Claim[] memory claims = new IndexHolderRewards.Claim[](1);
+        claims[0] = IndexHolderRewards.Claim(2, holder, address(USDC), budget, Merkle.proof(leaves, 0));
+        rewards.claim(claims);
+        assertEq(USDC.balanceOf(holder), budget);
+    }
+
+    function test_locked_anEpochPublishedJustBeforeTheEndCanStillBeCancelled() public {
+        _activeDealThatCloses(true);
+        Trader buyer = newTrader(2_000e6);
+        buy(buyer, vault, 2_000e6);
+        deal_.claimFees();
+        // Almost at the end, the agents publish an epoch that pays one of their own.
+        vm.warp(block.timestamp + 30 days - 1 hours);
+        skipBlocks(10);
+        uint256 budget = rewards.budget(address(USDC));
+        (bytes32 root,) = _soloEpoch(agent, budget);
+        passAgentProposal(h.dealAddr, publishEpochParams(rewards, root, address(USDC), budget));
+
+        // The deal is closed and its roles handed back while the epoch is still in its window.
+        vm.warp(block.timestamp + 1 hours);
+        vm.prank(agent);
+        dealManager.evaluateDeal(h.dealId, 0);
+        deal_.reclaim();
+        assertLt(block.timestamp, rewards.epoch(1).claimableAt);
+
+        // The DAC's lever over that epoch is not gone with the deal.
+        sendDacMessage(h.dealId, BnkrDealMessage.CANCEL_EPOCH, abi.encode(uint256(1)));
+        assertTrue(rewards.epoch(1).cancelled);
+        assertEq(rewards.budget(address(USDC)), budget);
+    }
+
+    function test_locked_theIndexGoesBackToWhoeverHandedItOver_whateverTheTermsSaid() public {
+        // The deal is proposed while Alice (the index's owner) holds the index...
+        AttachConfig memory c = _attachConfig();
+        c.governance = lockedGovernance();
+        DealParams memory params = dealParams(BnkrDealType.BNKR_INDEX_MANAGER, abi.encode(c), 0);
+        params.evaluatorModuleFactory = address(module);
+        params.evaluatorSelector = BnkrEvaluatorType.TIME_UNLOCK;
+        params.evaluatorConfig = abi.encode(
+            TimeUnlockConfig({start: 0, cliff: 0, duration: 30 days, rewardShare: 1e18, closeWhenDone: true})
+        );
+        h = createDeal(params);
+        deal_ = BnkrIndexManagerDeal(h.dealAddr);
+        rewards = deal_.rewards();
+        stakeToDeal(agent, h.dealCell, 10_000);
+        assertEq(deal_.handoverFrom(), indexOwner);
+
+        // ...who then passes the index to Bob at Bankr. It is Bob who hands it to the deal.
+        address bob = makeAddr("bob");
+        vm.startPrank(indexOwner);
+        REBALANCER.transferRebalancer(vault, bob);
+        FEE_SPLITTER.setCreatorRecipient(vault, address(deal_));
+        vm.stopPrank();
+        vm.startPrank(bob);
+        REBALANCER.acceptRebalancer(vault);
+        REBALANCER.transferRebalancer(vault, address(deal_));
+        vm.stopPrank();
+        _activate();
+        assertEq(deal_.handoverFrom(), bob, "whoever held the index when the deal took it");
+
+        _close();
+        deal_.reclaim();
+        assertEq(REBALANCER.pendingRebalancerOf(vault), bob);
+        assertEq(FEE_SPLITTER.creatorRecipientOf(vault), bob);
     }
 
     function test_unlocked_aClosedDealKeepsTheRolesUntilGovernanceMovesThem() public {

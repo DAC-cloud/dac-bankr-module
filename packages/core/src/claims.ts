@@ -16,8 +16,8 @@ export interface OnChainEpoch {
   tokens: readonly Address[];
 }
 
-/** More epochs than a rewards contract sees in its life. One that reports more is not what it claims to be. */
-export const MAX_EPOCHS = 10_000;
+/** More epochs than a rewards contract sees in its life, even publishing hourly for ten years. One that reports more is not what it claims to be. */
+export const MAX_EPOCHS = 100_000;
 
 /** Every epoch the rewards contract has, oldest first. */
 export async function readEpochs(client: PublicClient, rewards: Address): Promise<OnChainEpoch[]> {
@@ -138,7 +138,13 @@ export async function accountEntries(
   }
 
   const pending: Promise<AccountEntry>[] = [];
+  // A root stands for one list of allocations. Given two files with the same
+  // root (the same holders and total in two epochs), one of them is enough:
+  // it is expanded to every epoch that carries the root below.
+  const seen = new Set<string>();
   for (const file of files) {
+    if (seen.has(file.root.toLowerCase())) continue;
+    seen.add(file.root.toLowerCase());
     const mine = file.allocations.filter((a) => a.account.toLowerCase() === whoLower);
     if (mine.length === 0) continue;
 
@@ -178,18 +184,90 @@ export async function accountEntries(
   return Promise.all(pending);
 }
 
-/** The claims that can be sent right now, and the transaction that sends them. */
+/**
+ * How many claims go into one transaction. A claim costs about 75,000 gas (a
+ * transfer to an account that never held the token, and a proof for a tree of
+ * a few hundred holders; more for a deeper tree), so a hundred stay well under
+ * what a single transaction may use.
+ */
+export const MAX_CLAIMS_PER_TRANSACTION = 100;
+
+export interface ClaimTransaction {
+  to: Address;
+  data: Hex;
+  value: "0";
+  chainId: number;
+  /** How many claims this transaction carries. */
+  claims: number;
+}
+
+/**
+ * The claims that can be sent right now, and the transactions that send them:
+ * one for up to a hundred claims, more for an account that let many epochs
+ * pile up. Anyone can send them; each claim pays its account.
+ *
+ * A transaction is all or nothing. If a token refuses to pay this account (a
+ * blacklist, a paused token), every transaction with a claim in that token
+ * fails: pass `token` to get the claims of one token only.
+ */
 export function claimTransaction(
   rewards: Address,
   chainId: number,
   account: Address,
   entries: AccountEntry[],
-): { claims: ClaimInput[]; transaction: { to: Address; data: Hex; value: "0"; chainId: number } | null } {
+  options: { token?: Address; perTransaction?: number } = {},
+): { claims: ClaimInput[]; transaction: ClaimTransaction | null; transactions: ClaimTransaction[] } {
+  const only = options.token ? getAddress(options.token) : undefined;
+  // The contract pays an account once per epoch and token, and refuses a batch that asks twice.
+  const asked = new Set<string>();
   const claims = entries
-    .filter((e) => e.status === "claimable" && !e.claimed && e.epochId !== null)
+    .filter((e) => e.status === "claimable" && !e.claimed && e.epochId !== null && (!only || getAddress(e.token) === only))
+    .filter((e) => {
+      const key = `${e.epochId}:${e.token.toLowerCase()}`;
+      if (asked.has(key)) return false;
+      asked.add(key);
+      return true;
+    })
     .map((e) => ({ epochId: e.epochId!, account: getAddress(account), token: e.token, amount: e.amount, proof: e.proof }));
-  return {
-    claims,
-    transaction: claims.length ? { to: getAddress(rewards), data: encodeClaim(claims), value: "0", chainId } : null,
-  };
+
+  const size = options.perTransaction ?? MAX_CLAIMS_PER_TRANSACTION;
+  const transactions: ClaimTransaction[] = [];
+  for (let i = 0; i < claims.length; i += size) {
+    const batch = claims.slice(i, i + size);
+    transactions.push({ to: getAddress(rewards), data: encodeClaim(batch), value: "0", chainId, claims: batch.length });
+  }
+  return { claims, transaction: transactions[0] ?? null, transactions };
+}
+
+/**
+ * Sorts claims into transactions that will go through, for whoever is about to
+ * send them. A transaction is all or nothing, so when a batch would fail (a
+ * token that refuses to pay this account, a claim somebody else sent a moment
+ * ago), its claims are tried one by one: those that would be paid stay, the
+ * others are left out with the reason.
+ *
+ * `refusal` simulates a batch and returns why it would fail, or null if it would not.
+ */
+export async function payableBatches(
+  claims: ClaimInput[],
+  refusal: (batch: ClaimInput[]) => Promise<string | null>,
+  perTransaction: number = MAX_CLAIMS_PER_TRANSACTION,
+): Promise<{ batches: ClaimInput[][]; leftOut: { claim: ClaimInput; reason: string }[] }> {
+  const batches: ClaimInput[][] = [];
+  const leftOut: { claim: ClaimInput; reason: string }[] = [];
+
+  for (let i = 0; i < claims.length; i += perTransaction) {
+    let batch = claims.slice(i, i + perTransaction);
+    if ((await refusal(batch)) !== null) {
+      const payable: ClaimInput[] = [];
+      for (const claim of batch) {
+        const reason = await refusal([claim]);
+        if (reason === null) payable.push(claim);
+        else leftOut.push({ claim, reason });
+      }
+      batch = payable;
+    }
+    if (batch.length > 0) batches.push(batch);
+  }
+  return { batches, leftOut };
 }

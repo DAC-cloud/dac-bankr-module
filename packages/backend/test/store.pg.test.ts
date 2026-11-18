@@ -28,6 +28,8 @@ describe.skipIf(!url)("PostgresStore", () => {
     expect(await store.save(first)).toBe(false); // a repeat upload changes nothing
     expect(await store.knows(CHAIN_ID, REWARDS)).toBe(true);
     expect(await store.knows(1, REWARDS)).toBe(false);
+    expect(await store.has(CHAIN_ID, REWARDS, first.root)).toBe(true);
+    expect(await store.has(CHAIN_ID, REWARDS, `0x${"00".repeat(32)}`)).toBe(false);
 
     expect(await store.get(CHAIN_ID, REWARDS, first.root)).toEqual(first);
     expect(await store.get(CHAIN_ID, REWARDS, `0x${"00".repeat(32)}`)).toBeNull();

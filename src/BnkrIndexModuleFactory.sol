@@ -181,10 +181,15 @@ contract BnkrIndexModuleFactory is IModuleFactory {
                                 DEPLOYMENT
     //////////////////////////////////////////////////////////////*/
 
-    /// @dev Called by a DAC's DealManager during `createDealProposal`, and by
-    ///      nobody else. A deal made for an outsider would be a genuine deal
-    ///      contract of this module that answers to a DealCell of the caller's
-    ///      choosing: enough to talk an index's owner into handing it the roles.
+    /// @dev Called by a DAC's DealManager during `createDealProposal`. The
+    ///      caller has to be the DealManager of the DAC it names, so nobody can
+    ///      have a deal made in somebody else's DAC. That is all this can check:
+    ///      the kernel keeps no list of DACs, and anybody can stand up a
+    ///      contract that calls itself one and have deals made for it. A deal of
+    ///      this module is therefore only as good as its DAC. Before handing an
+    ///      index or a proxy to a deal, look up which DAC it belongs to and that
+    ///      this DAC's DealManager lists it (`dac()`, `dealId()`; the fee proxy
+    ///      does this itself in `attach`).
     function deployDeal(uint256 id, DealParams calldata params, address dac, address dealCell, VotingConfig calldata)
         external
         returns (address dealAddr)

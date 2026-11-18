@@ -26,7 +26,10 @@ import {IDopplerFees, IDopplerToken, DopplerPool} from "../bankr/IDoppler.sol";
 ///           1. The creator owns the proxy and is paid everything.
 ///           2. The creator names a DAC with `allow`.
 ///           3. A deal of that DAC, made by this module, calls `attach` while
-///              the DAC approves it, and becomes the owner for good.
+///              the DAC approves it, and becomes the owner. From then on the
+///              proxy moves only as that deal's terms allow: handed on by
+///              governance, or, for a deal that cannot hand it on, released
+///              back to the previous owner when the deal ends.
 ///
 ///         For a token that was launched to somebody's own account, the fee
 ///         rights can be moved here (Doppler's `updateBeneficiary`), and the
@@ -56,6 +59,7 @@ contract BnkrFeeProxy is ReentrancyGuard {
     event OwnershipTransferred(address indexed from, address indexed to);
     event DacAllowed(address indexed dac);
     event Attached(address indexed dac, uint256 indexed dealId, address indexed deal);
+    event Released(address indexed to);
     event Collected(address indexed token, address indexed quote, uint256 quoteFees, uint256 tokenFees, uint256 vested);
     event VestedPulled(address indexed token, address indexed recipient, uint256 amount);
     event FeesNotCollected(address indexed token);
@@ -133,14 +137,28 @@ contract BnkrFeeProxy is ReentrancyGuard {
     /// @dev Not the way to hand the proxy to a DAC: use `allow`. A deal that was
     ///      given the proxy without attaching refuses to activate with it.
     function transferOwnership(address to) external onlyOwner {
-        require(to != address(0), ZeroAddress());
-        // Owned by itself the proxy would pay itself, for good.
-        require(to != address(this), InvalidOwner());
         // An offer the previous owner made is not the new owner's offer.
         if (!attached && allowedDac != address(0)) {
             allowedDac = address(0);
             emit DacAllowed(address(0));
         }
+        _handTo(to);
+    }
+
+    /// @notice Hands the proxy to `to` free of the takeover: the new owner can
+    ///         name a DAC again, and anyone can trigger its payouts. This is how
+    ///         a deal gives the proxy back when it ends.
+    function release(address to) external onlyOwner {
+        attached = false;
+        allowedDac = address(0);
+        emit Released(to);
+        _handTo(to);
+    }
+
+    function _handTo(address to) internal {
+        require(to != address(0), ZeroAddress());
+        // Owned by itself the proxy would pay itself, for good.
+        require(to != address(this), InvalidOwner());
         _setOwner(to);
     }
 

@@ -35,6 +35,8 @@ export class FakeChain {
   claimed = new Set<string>();
   nextFromBlock = 100n;
   head = 300n;
+  /** The newest final block; undefined for a node that does not report one. */
+  finalized: bigint | undefined = 250n;
   budget = 1_000_000n;
   /** Tokens that keep what is sent to the zero address instead of burning it. */
   keepsAtZero = new Set<Address>();
@@ -109,7 +111,18 @@ export class FakeChain {
         case "epochCount":
           return BigInt(this.epochs.length);
         case "epoch":
-          return this.epochs[Number(args[0] as bigint) - 1]!;
+          // An epoch that does not exist reads as all zeroes, as on the contract.
+          return (
+            this.epochs[Number(args[0] as bigint) - 1] ?? {
+              root: `0x${"00".repeat(32)}`,
+              fromBlock: 0n,
+              toBlock: 0n,
+              claimableAt: 0n,
+              cancelled: false,
+              tokens: [],
+              totals: [],
+            }
+          );
         case "epochTotal": {
           const e = this.epochs[Number(args[0] as bigint) - 1]!;
           const n = e.tokens.findIndex((t) => getAddress(t) === getAddress(args[1] as Address));
@@ -117,7 +130,13 @@ export class FakeChain {
         }
         case "claimed":
           return this.claimed.has(`${args[0]}:${getAddress(args[1] as Address)}:${getAddress(args[2] as Address)}`);
-        // The deal.
+        // The deal: a token deal names its token, an index deal its vault.
+        case "token":
+          if (this.kind === "index") throw missing(functionName);
+          return this.held;
+        case "vault":
+          if (this.kind === "token") throw missing(functionName);
+          return this.held;
         case "wrappedToken":
           if (this.kind === "index") throw missing(functionName);
           return this.wrapped;
@@ -136,7 +155,12 @@ export class FakeChain {
       readContract,
       getBlockNumber: async () => this.head,
       getChainId: async () => 8453,
-      getBlock: async ({ blockNumber }: { blockNumber?: bigint } = {}) => ({ timestamp: 900n + (blockNumber ?? this.head) }),
+      getBlock: async ({ blockNumber, blockTag }: { blockNumber?: bigint; blockTag?: string } = {}) => {
+        // The newest final block trails the head; the newest safe one a little less.
+        const number = blockNumber ?? (blockTag === "finalized" ? this.finalized : blockTag === "safe" ? this.head - 10n : this.head);
+        if (number === undefined) throw new Error(`this node does not know the ${blockTag} block`);
+        return { number, timestamp: 900n + number };
+      },
     } as unknown as PublicClient;
   }
 }

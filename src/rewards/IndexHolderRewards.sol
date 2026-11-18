@@ -34,7 +34,9 @@ import {MerkleProof} from "@openzeppelin/contracts/utils/cryptography/MerkleProo
 ///         window an epoch is final.
 ///
 ///         Claims pay the holder whoever sends the transaction, so a bot, a keeper
-///         or a friend can claim on a holder's behalf.
+///         or a friend can claim on a holder's behalf. A claim that was paid
+///         already is passed over, not refused: a keeper's batch does not fail
+///         because somebody else sent one of its claims first.
 ///
 ///         Leaves follow OpenZeppelin's StandardMerkleTree with the value
 ///         `(address account, address token, uint256 amount)`.
@@ -101,7 +103,6 @@ contract IndexHolderRewards is ReentrancyGuard {
     error EpochIsCancelled();
     error EpochIsFinal();
     error ClaimsNotOpen(uint64 claimableAt);
-    error AlreadyClaimed();
     error InvalidProof();
     error EpochTotalExceeded();
 
@@ -212,7 +213,9 @@ contract IndexHolderRewards is ReentrancyGuard {
                                   CLAIMS
     //////////////////////////////////////////////////////////////*/
 
-    /// @notice Pays each claim to its `account`. Anyone may send this.
+    /// @notice Pays each claim to its `account`. Anyone may send this. Claims
+    ///         that were paid already are passed over; anything else that
+    ///         cannot be paid fails the whole call.
     function claim(Claim[] calldata claims) external nonReentrant {
         for (uint256 i = 0; i < claims.length; i++) {
             Claim calldata c = claims[i];
@@ -221,7 +224,7 @@ contract IndexHolderRewards is ReentrancyGuard {
             require(e.root != bytes32(0), EpochNotFound());
             require(!e.cancelled, EpochIsCancelled());
             require(block.timestamp >= e.claimableAt, ClaimsNotOpen(e.claimableAt));
-            require(!claimed[c.epochId][c.account][c.token], AlreadyClaimed());
+            if (claimed[c.epochId][c.account][c.token]) continue;
 
             bytes32 leaf = keccak256(bytes.concat(keccak256(abi.encode(c.account, c.token, c.amount))));
             require(MerkleProof.verifyCalldata(c.proof, e.root, leaf), InvalidProof());

@@ -124,6 +124,41 @@ describe("allocations API", () => {
     expect(await stored()).toBe(mine.uri);
   });
 
+  it("takes a proposal whose root an earlier epoch already carries", async () => {
+    // The same holders and the same total in two epochs give the same root twice.
+    await upload(second, TOKEN);
+    chain.publish(second, 500);
+    const next = { ...second, fromBlock: "300", toBlock: "399" };
+
+    // It is a proposal like any other: with the token, and only with it.
+    const response = await upload(next, TOKEN);
+    expect(response.status).toBe(201);
+    // An outsider's copy for yet another range changes nothing: the root already has its file.
+    const outsider = await upload({ ...second, fromBlock: "400", toBlock: "499" });
+    expect(await outsider.json()).toEqual({ root: second.root, stored: false });
+
+    // Until it is published it describes no epoch; afterwards its own, not the earlier one.
+    const list = async () =>
+      ((await (await app.request(`${base}/epochs`)).json()) as { epochs: { epochId: string | null; status: string; fromBlock: string }[] })
+        .epochs;
+    expect(await list()).toEqual([expect.objectContaining({ fromBlock: "300", epochId: null, status: "unpublished" })]);
+    chain.publish(next, 600);
+    expect(await list()).toEqual([expect.objectContaining({ fromBlock: "300", epochId: "2", status: "claimable" })]);
+  });
+
+  it("does no work for an outsider's copy of a file it already has", async () => {
+    await upload(second, TOKEN);
+    chain.publish(first, 2_000);
+    expect((await upload(first)).status).toBe(201);
+
+    // Not even a look at the body: a root says which file it is.
+    const reads = chain.reads;
+    const again = await upload({ root: first.root, garbage: "x".repeat(1_000) });
+    expect(again.status).toBe(200);
+    expect(await again.json()).toEqual({ root: first.root, stored: false });
+    expect(chain.reads).toBe(reads);
+  });
+
   it("stores a clean copy of what it is sent", async () => {
     const noisy = {
       ...first,
@@ -235,6 +270,80 @@ describe("allocations API", () => {
     expect(claims.map((c) => c.epochId)).toEqual([1n, 2n]);
   });
 
+  it("hands out the claims of one token alone on request", async () => {
+    // A token that refuses to pay this holder fails every transaction it is part of.
+    await upload(first, TOKEN);
+    chain.publish(first, 500);
+    const view = async (query: string) =>
+      (await (await app.request(`${base}/accounts/${ALICE}${query}`)).json()) as {
+        transaction: { data: `0x${string}`; claims: number } | null;
+        transactions: { claims: number }[];
+      };
+    const tokensIn = (data: `0x${string}`) =>
+      (decodeFunctionData({ abi: rewardsAbi, data }).args[0] as readonly { token: string }[]).map((c) => c.token);
+
+    const all = await view("");
+    expect(all.transactions).toHaveLength(1);
+    expect(all.transaction).toMatchObject({ claims: 2 });
+    expect(tokensIn(all.transaction!.data).sort()).toEqual([MAIN, USDC].sort());
+
+    const one = await view(`?token=${MAIN}`);
+    expect(tokensIn(one.transaction!.data)).toEqual([MAIN]);
+    expect((await view(`?token=0x${"99".repeat(20)}`)).transaction).toBeNull();
+    expect((await app.request(`${base}/accounts/${ALICE}?token=nonsense`)).status).toBe(400);
+  });
+
+  it("counts a proposal as proposed, and as owed only once it is published", async () => {
+    await upload(first, TOKEN);
+    const usdc = async () => {
+      const response = await app.request(`${base}/accounts/${ALICE}`);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      const view = (await response.json()) as { totals: Record<string, string>[] };
+      return view.totals.find((t) => t.token === USDC)!;
+    };
+
+    // A file nobody has voted on may never pass: it is not owed, not pending.
+    expect(await usdc()).toMatchObject({ proposed: "60", allocated: "0", pending: "0", claimable: "0" });
+    chain.publish(first, 2_000);
+    expect(await usdc()).toMatchObject({ proposed: "0", allocated: "60", pending: "60", claimable: "0" });
+    now = 2_000;
+    expect(await usdc()).toMatchObject({ proposed: "0", allocated: "60", pending: "0", claimable: "60" });
+  });
+
+  it("offers a root that was cancelled and published again under its new epoch only", async () => {
+    await upload(first, TOKEN);
+    chain.publish(first, 500, { cancelled: true });
+    chain.publish(first, 600);
+
+    const view = (await (await app.request(`${base}/accounts/${ALICE}`)).json()) as {
+      totals: { token: string; allocated: string; claimable: string }[];
+      allocations: { epochId: string; status: string }[];
+      transaction: { data: `0x${string}` };
+    };
+    expect(view.allocations.map((a) => [a.epochId, a.status])).toEqual([
+      ["2", "claimable"],
+      ["2", "claimable"],
+    ]);
+    expect(view.totals.find((t) => t.token === USDC)).toMatchObject({ allocated: "60", claimable: "60" });
+    const claims = decodeFunctionData({ abi: rewardsAbi, data: view.transaction.data }).args[0] as readonly { epochId: bigint }[];
+    expect(claims.every((c) => c.epochId === 2n)).toBe(true);
+  });
+
+  it("lists the live epochs it has no file for", async () => {
+    // Epoch 1 was published, and nobody gave this service its allocations.
+    await upload(second, TOKEN);
+    chain.publish(first, 500);
+    chain.publish(third, 600, { cancelled: true });
+
+    const list = (await (await app.request(`${base}/epochs`)).json()) as { epochs: unknown[]; missing: Record<string, string>[] };
+    expect(list.epochs).toHaveLength(1);
+    expect(list.missing).toEqual([{ epochId: "1", root: first.root, status: "claimable", fromBlock: "100", toBlock: "199" }]);
+
+    // Anyone can supply them, and the gap closes.
+    expect((await upload(first)).status).toBe(201);
+    expect(((await (await app.request(`${base}/epochs`)).json()) as { missing: unknown[] }).missing).toEqual([]);
+  });
+
   it("shows a holder with nothing as nothing, not as an error", async () => {
     await upload(second, TOKEN);
     const view = (await (await app.request(`${base}/accounts/${BOB}`)).json()) as { allocations: unknown[]; transaction: unknown };
@@ -253,6 +362,48 @@ describe("allocations API", () => {
     // Not in the answer, and not in the log either.
     expect(logged.mock.calls.flat().join(" ")).toContain("<rpc>");
     expect(logged.mock.calls.flat().join(" ")).not.toContain("SECRET-KEY");
+  });
+
+  it("answers 502 when the chain fails halfway through an account's claims", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await upload(first, TOKEN);
+    chain.publish(first, 500);
+    chain.down = true;
+    const response = await app.request(`${base}/accounts/${ALICE}`);
+    expect(response.status).toBe(502);
+    expect(await error(response)).toBe("could not read the rewards contract on-chain");
+  });
+
+  it("remembers a contract's epochs for a while, and never a failed read", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.useFakeTimers({ now: 1_000_000 });
+    try {
+      const cached = createApp({ store: new MemoryStore(), clientFor: () => chain.client(), uploadToken: TOKEN, now: () => now, epochsTtl: 5_000 });
+      const post = (file: unknown) =>
+        cached.request(`${base}/epochs`, {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: `Bearer ${TOKEN}` },
+          body: JSON.stringify(file),
+        });
+      const status = async () =>
+        ((await (await cached.request(`${base}/epochs`)).json()) as { epochs: { status: string }[] }).epochs[0]?.status;
+      await post(second);
+
+      // A failed read is not remembered: the next request asks the chain again.
+      vi.advanceTimersByTime(10_000);
+      chain.down = true;
+      expect((await cached.request(`${base}/epochs`)).status).toBe(502);
+      chain.down = false;
+      expect(await status()).toBe("unpublished");
+
+      // Within the window an answer may be a few seconds old; after it, it is fresh.
+      chain.publish(second, 500);
+      expect(await status()).toBe("unpublished");
+      vi.advanceTimersByTime(5_001);
+      expect(await status()).toBe("claimable");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("reads a contract's epochs once for requests that arrive together", async () => {

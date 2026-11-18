@@ -822,7 +822,7 @@ contract TokenDealTest is TokenFixture {
         deal_.reclaim();
 
         assertEq(proxy.owner(), creator);
-        assertEq(uint8(deal_.status()), uint8(BnkrTokenDeal.Status.RECLAIMED));
+        assertEq(uint8(deal_.status()), uint8(BnkrTokenDeal.Status.ENDED));
         // What the token earned while the deal ran went to the DAC first.
         assertGt(bal(BBULL, treasury), treasuryBefore);
         assertGt(token.balanceOf(treasury), BankrLaunch.VESTED * 30 / 365);
@@ -833,10 +833,50 @@ contract TokenDealTest is TokenFixture {
         deal_.claim();
         vm.expectRevert(BnkrTokenDeal.ProxyNotOwned.selector);
         deal_.reclaim();
+
+        // The proxy came back as good as new: anyone can trigger a payout to its
+        // owner, and the owner can name a DAC again.
+        assertFalse(proxy.attached());
         _trade();
-        vm.prank(creator);
+        vm.prank(stranger);
         proxy.collect(tokenAddr);
         assertGt(bal(BBULL, creator), 0);
+        vm.prank(creator);
+        proxy.allow(address(dac));
+        assertEq(proxy.allowedDac(), address(dac));
+    }
+
+    function test_locked_theHoldersRewardsGoOnAfterTheDealHasEnded() public {
+        _activeDealThatCloses(true);
+        _trade();
+        _close();
+        skipBlocks(10);
+
+        // Giving the proxy back collects the last fees: the holders' share of
+        // them arrives in the rewards contract in that very call.
+        deal_.reclaim();
+        uint256 budget = bal(BBULL, address(rewards));
+        assertGt(budget, 0);
+        assertEq(rewards.budget(BBULL), budget);
+
+        // The DAC publishes it; no agent is needed. And it can still withdraw an epoch.
+        bytes32[] memory leaves = new bytes32[](1);
+        leaves[0] = Merkle.leaf(holder, BBULL, budget);
+        bytes memory epoch = publishEpochParams(rewards, Merkle.root(leaves), BBULL, budget).data;
+        sendDacMessage(h.dealId, BnkrDealMessage.PUBLISH_EPOCH, epoch);
+        sendDacMessage(h.dealId, BnkrDealMessage.CANCEL_EPOCH, abi.encode(uint256(1)));
+        assertEq(rewards.budget(BBULL), budget);
+
+        skipBlocks(10);
+        passAgentProposal(h.dealAddr, publishEpochParams(rewards, Merkle.root(leaves), BBULL, budget));
+        skip(1 days);
+        IndexHolderRewards.Claim[] memory claims = new IndexHolderRewards.Claim[](1);
+        claims[0] = IndexHolderRewards.Claim(2, holder, BBULL, budget, new bytes32[](0));
+        rewards.claim(claims);
+        assertEq(bal(BBULL, holder), budget);
+
+        // Nothing but the rewards: the ended deal takes no other order.
+        _expectMessageRejected(BnkrDealMessage.TRANSFER_PROXY, abi.encode(stranger));
     }
 
     function test_unlocked_aClosedDealKeepsTheProxyUntilGovernanceMovesIt() public {

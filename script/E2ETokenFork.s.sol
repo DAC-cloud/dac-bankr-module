@@ -299,7 +299,8 @@ contract E2ETokenFork is Script, Deployers {
 
         // The deal ran with locked roles, was closed, and gave the proxy back to its creator.
         require(d.rolesLocked() && IDealCell(dealCell).isClosed(), "deal should be locked and closed");
-        require(uint8(d.status()) == uint8(BnkrTokenDeal.Status.RECLAIMED), "proxy not given back");
+        require(uint8(d.status()) == uint8(BnkrTokenDeal.Status.ENDED), "proxy not given back");
+        require(!BnkrFeeProxy(payable(proxy)).attached(), "the proxy should have come back free of the takeover");
         require(
             BnkrFeeProxy(payable(proxy)).owner() == vm.addr(CREATOR_KEY), "the creator does not own the proxy again"
         );

@@ -73,8 +73,15 @@ contract BnkrIndexManagerDeal is BnkrIndexDealBase {
     function _takeRoles() internal override {
         require(FACTORY.isVault(vault), NotAnIndex());
 
-        // Reverts unless the owner's offer to this deal is still standing.
-        if (REBALANCER.rebalancerOf(vault) != address(this)) REBALANCER.acceptRebalancer(vault);
+        address live = REBALANCER.rebalancerOf(vault);
+        if (live != address(this)) {
+            // Whoever holds the index now is the one handing it over, and the one
+            // it goes back to: the index may have changed hands since the deal
+            // was proposed.
+            handoverFrom = live;
+            // Reverts unless that party's offer to this deal is still standing.
+            REBALANCER.acceptRebalancer(vault);
+        }
 
         require(!requireFeeRecipient || FEE_SPLITTER.creatorRecipientOf(vault) == address(this), FeeRecipientMissing());
         require(

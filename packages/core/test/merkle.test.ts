@@ -1,4 +1,4 @@
-import { writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { StandardMerkleTree } from "@openzeppelin/merkle-tree";
 import { describe, expect, it } from "vitest";
@@ -18,6 +18,33 @@ import {
 const USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913" as Address;
 const MAIN = "0x1111111111111111111111111111111111111111" as Address;
 const holder = (n: number) => `0x${n.toString(16).padStart(40, "0")}` as Address;
+
+/** Tree sizes the contract is shown proofs for: one leaf, powers of two and their neighbours. */
+const TREE_SIZES = [1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 33];
+
+/** `size` holders of one token, with amounts that tell the trees and the leaves apart. */
+const treeOf = (size: number): Allocation[] =>
+  Array.from({ length: size }, (_, i) => ({
+    account: holder(0x10000 + size * 1000 + i),
+    token: USDC,
+    amount: BigInt(size) * 1_000_000n + BigInt(i) + 1n,
+  }));
+
+/**
+ * The Forge tests read these fixtures from the repository, so the committed
+ * copies have to be the ones this code generates. A plain run compares and
+ * fails on a difference; `UPDATE_FIXTURES=1 pnpm test` rewrites them.
+ */
+function fixture(name: string, content: unknown): void {
+  const path = fileURLToPath(new URL(`../../../test/fixtures/${name}`, import.meta.url));
+  const next = JSON.stringify(content, null, 2) + "\n";
+  if (process.env.UPDATE_FIXTURES || !existsSync(path)) {
+    writeFileSync(path, next);
+    return;
+  }
+  // Compared as a yes or no: the files are too long for a readable difference.
+  expect(readFileSync(path, "utf8") === next, `test/fixtures/${name} is out of date: run UPDATE_FIXTURES=1 pnpm test and commit it`).toBe(true);
+}
 
 const allocations: Allocation[] = [
   { account: holder(0xa1), token: USDC, amount: 6_300_000n },
@@ -68,6 +95,53 @@ describe("buildTree", () => {
   it("refuses two allocations for the same account and token", () => {
     expect(() => buildTree([...allocations, allocations[0]!])).toThrow(/more than one/);
   });
+
+  it("gives every leaf a proof, whatever the shape of the tree", () => {
+    // One leaf, powers of two and their neighbours, and a tree of a thousand.
+    for (const size of [...TREE_SIZES, 64, 65, 255, 1_000]) {
+      const allocs = treeOf(size);
+      const tree = buildTree(allocs);
+      for (const a of allocs) {
+        const leaf = proofFor(tree, a.account, a.token)!;
+        expect(leaf.amount).toBe(a.amount);
+        // A proof is as long as the tree is deep: none for one leaf, ten for a thousand.
+        expect(leaf.proof.length).toBeLessThanOrEqual(Math.ceil(Math.log2(size)));
+        expect(
+          StandardMerkleTree.verify(tree.root, ["address", "address", "uint256"], [a.account, a.token, a.amount.toString()], leaf.proof),
+          `size ${size}`,
+        ).toBe(true);
+      }
+      // A leaf of the same shape that is not in the tree has no proof, and somebody else's does not fit it.
+      const stranger = { account: holder(0xdead_0000 + size), token: USDC, amount: 1n };
+      expect(proofFor(tree, stranger.account, stranger.token)).toBeUndefined();
+      expect(
+        StandardMerkleTree.verify(
+          tree.root,
+          ["address", "address", "uint256"],
+          [stranger.account, stranger.token, "1"],
+          proofFor(tree, allocs[0]!.account, USDC)!.proof,
+        ),
+      ).toBe(false);
+    }
+  });
+
+  it("keeps two accounts apart that differ in letter case only in how they are written", () => {
+    const lower = "0x00000000000000000000000000000000000000aa" as Address;
+    const upper = "0x00000000000000000000000000000000000000AA" as Address;
+    // The same account written twice is one account: one leaf, not two.
+    expect(() => buildTree([{ account: lower, token: USDC, amount: 1n }, { account: upper, token: USDC, amount: 2n }])).toThrow(
+      /more than one/,
+    );
+  });
+
+  it("takes amounts up to the largest a contract can hold", () => {
+    const max = 2n ** 256n - 1n;
+    const tree = buildTree([
+      { account: holder(1), token: USDC, amount: max },
+      { account: holder(2), token: USDC, amount: 1n },
+    ]);
+    expect(proofFor(tree, holder(1), USDC)!.amount).toBe(max);
+  });
 });
 
 describe("checkEpochFile", () => {
@@ -91,13 +165,13 @@ describe("checkEpochFile", () => {
 describe("the Solidity side reads what this side writes", () => {
   // test/EpochFixture.t.sol publishes this root and claims every leaf with these
   // proofs, and decodes the proposal. It is the check that both sides hash alike.
-  it("writes the fixture the Forge test consumes", () => {
+  it("keeps the fixture the Forge test consumes", () => {
     const tree = buildTree(allocations);
     const proposal = proposals.publishEpoch(file);
     expect(proposal.typ).toBe(PROPOSAL.PUBLISH_EPOCH);
 
     const claims = allocations.map((a) => ({ epochId: 1n, ...a, proof: proofFor(tree, a.account, a.token)!.proof }));
-    const fixture = {
+    const content = {
       root: file.root,
       fromBlock: Number(file.fromBlock),
       toBlock: Number(file.toBlock),
@@ -115,7 +189,24 @@ describe("the Solidity side reads what this side writes", () => {
       proposalTypes: Object.values(PROPOSAL),
       dacMessages: Object.values(DAC_MESSAGE),
     };
-    const path = fileURLToPath(new URL("../../../test/fixtures/epoch.json", import.meta.url));
-    writeFileSync(path, JSON.stringify(fixture, null, 2) + "\n");
+    fixture("epoch.json", content);
+  });
+
+  // test/EpochFixture.t.sol publishes each of these roots and sends the one
+  // transaction that claims every leaf: every proof this library produces, for
+  // every shape of tree, goes through the contract's own verification.
+  it("keeps trees of every shape for the Forge test to claim", () => {
+    const trees = TREE_SIZES.map((size) => {
+      const allocs = treeOf(size);
+      const tree = buildTree(allocs);
+      const claims = allocs.map((a) => ({ epochId: 1n, ...a, proof: proofFor(tree, a.account, a.token)!.proof }));
+      return {
+        size,
+        root: tree.root,
+        total: allocs.reduce((sum, a) => sum + a.amount, 0n).toString(),
+        claimCalldata: encodeClaim(claims),
+      };
+    });
+    fixture("trees.json", { token: USDC, count: trees.length, trees });
   });
 });

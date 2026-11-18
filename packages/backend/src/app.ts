@@ -97,19 +97,29 @@ export function createApp(config: AppConfig) {
   };
 
   /**
-   * The epoch a file belongs to. A root stands for a list of allocations, which
-   * can be published more than once: the live epoch for the file's own block
-   * range comes first, then any live one, then the last attempt.
+   * The epoch a file describes: the one published with its root for its own
+   * block range, the live one if there is one, else the last cancelled attempt.
+   * A root stands for a list of allocations and can repeat (the same holders
+   * and total in two epochs), so an epoch that carries the root for other
+   * blocks is not this file's.
    */
   const epochFor = (file: EpochSummary, epochs: OnChainEpoch[]): OnChainEpoch | undefined => {
-    const published = epochs.filter((e) => e.root.toLowerCase() === file.root.toLowerCase());
-    const live = published.filter((e) => !e.cancelled);
-    return (
-      live.find((e) => e.fromBlock === BigInt(file.fromBlock) && e.toBlock === BigInt(file.toBlock)) ??
-      live[0] ??
-      published.at(-1)
+    const mine = epochs.filter(
+      (e) =>
+        e.root.toLowerCase() === file.root.toLowerCase() &&
+        e.fromBlock === BigInt(file.fromBlock) &&
+        e.toBlock === BigInt(file.toBlock),
     );
+    return mine.find((e) => !e.cancelled) ?? mine.at(-1);
   };
+
+  /** Any failure to read the chain is the upstream's, not the caller's and not ours. */
+  const fromChain = <T>(read: Promise<T>): Promise<T> =>
+    read.catch((error: unknown) => {
+      if (error instanceof HTTPException) throw error;
+      console.error(redact(error instanceof Error ? error.message : String(error)));
+      throw new HTTPException(502, { message: "could not read the rewards contract on-chain" });
+    });
 
   const summary = (file: EpochSummary, epoch: OnChainEpoch | undefined, now: number) => ({
     root: file.root,
@@ -133,8 +143,21 @@ export function createApp(config: AppConfig) {
     const files = await store.list(chainId, rewards);
     if (files.length === 0) return c.json({ rewards, epochs: [] });
 
-    const [epochs, now] = await Promise.all([epochsOf(chainId, client, rewards), timeOn(client)]);
-    return c.json({ rewards, epochs: files.map((f) => summary(f, epochFor(f, epochs), now)) });
+    const [epochs, now] = await Promise.all([epochsOf(chainId, client, rewards), fromChain(timeOn(client))]);
+    // Live epochs whose allocations this service was never given: holders are
+    // owed something there and cannot be told what. Anyone can rebuild such a
+    // file from the chain (`bnkr-index epoch rebuild`) and upload it.
+    const known = new Set(files.map((f) => f.root.toLowerCase()));
+    const missing = epochs
+      .filter((e) => !e.cancelled && !known.has(e.root.toLowerCase()))
+      .map((e) => ({
+        epochId: e.epochId.toString(),
+        root: e.root,
+        status: statusOf(e, now),
+        fromBlock: e.fromBlock.toString(),
+        toBlock: e.toBlock.toString(),
+      }));
+    return c.json({ rewards, epochs: files.map((f) => summary(f, epochFor(f, epochs), now)), missing });
   });
 
   // One full file: every account, token and amount behind a root.
@@ -153,24 +176,42 @@ export function createApp(config: AppConfig) {
     const { chainId, client, rewards } = scope(c.req.param("chainId"), c.req.param("rewards"));
     const account = address(c.req.param("account"), "account");
 
+    // What an account is owed changes with every claim: nothing in front of this may keep an answer.
+    c.header("Cache-Control", "no-store");
     const files = await store.listFor(chainId, rewards, account);
     const entries = files.length
-      ? await accountEntries(client, rewards, files, account, {
-          now: await timeOn(client),
-          epochs: await epochsOf(chainId, client, rewards),
-          trees,
-        })
+      ? await fromChain(
+          (async () =>
+            accountEntries(client, rewards, files, account, {
+              now: await timeOn(client),
+              epochs: await epochsOf(chainId, client, rewards),
+              trees,
+            }))(),
+        )
       : [];
-    const { transaction } = claimTransaction(rewards, chainId, account, entries);
+    // One token only, on request: a token that refuses to pay this account
+    // fails every transaction it is part of, and the others should not wait.
+    const only = c.req.query("token");
+    const { transaction, transactions } = claimTransaction(rewards, chainId, account, entries, {
+      token: only === undefined ? undefined : address(only, "token"),
+    });
 
-    const totals = new Map<Address, { allocated: bigint; claimed: bigint; claimable: bigint; pending: bigint }>();
+    // `allocated` is what published epochs give the account: claimed, claimable
+    // now, or pending in a challenge window. A file whose epoch is not
+    // published is a proposal, which may never pass: it is `proposed`, and
+    // counted as nothing else.
+    type Totals = { allocated: bigint; claimed: bigint; claimable: bigint; pending: bigint; proposed: bigint };
+    const totals = new Map<Address, Totals>();
     for (const e of entries) {
       if (e.status === "cancelled") continue;
-      const t = totals.get(e.token) ?? { allocated: 0n, claimed: 0n, claimable: 0n, pending: 0n };
-      t.allocated += e.amount;
-      if (e.claimed) t.claimed += e.amount;
-      else if (e.status === "claimable") t.claimable += e.amount;
-      else t.pending += e.amount;
+      const t = totals.get(e.token) ?? { allocated: 0n, claimed: 0n, claimable: 0n, pending: 0n, proposed: 0n };
+      if (e.status === "unpublished") t.proposed += e.amount;
+      else {
+        t.allocated += e.amount;
+        if (e.claimed) t.claimed += e.amount;
+        else if (e.status === "claimable") t.claimable += e.amount;
+        else t.pending += e.amount;
+      }
       totals.set(e.token, t);
     }
 
@@ -183,6 +224,7 @@ export function createApp(config: AppConfig) {
         claimed: t.claimed.toString(),
         claimable: t.claimable.toString(),
         pending: t.pending.toString(),
+        proposed: t.proposed.toString(),
       })),
       allocations: entries.map((e) => ({
         root: e.root,
@@ -193,7 +235,10 @@ export function createApp(config: AppConfig) {
         amount: e.amount.toString(),
         proof: e.proof,
       })),
+      // `transaction` claims everything claimable, or its first hundred claims;
+      // `transactions` is all of them, for an account with more than that.
       transaction,
+      transactions,
     });
   });
 
@@ -228,6 +273,13 @@ export function createApp(config: AppConfig) {
       throw bad("invalid epoch file: root is not a 32-byte hex value");
     }
 
+    // Whoever came first with the allocations behind a root has supplied them:
+    // nothing an outsider sends afterwards is stored, so nothing is read or
+    // worked out for it.
+    if (!trusted && (await store.has(chainId, rewards, root as Hex))) {
+      return c.json({ root, stored: false }, 200);
+    }
+
     const epochs = await epochsOf(chainId, client, rewards);
     const live = epochs.filter((e) => e.root.toLowerCase() === root.toLowerCase() && !e.cancelled);
     if (!trusted && live.length === 0) {
@@ -244,14 +296,20 @@ export function createApp(config: AppConfig) {
       throw bad("the file is for another chain or rewards contract");
     }
 
-    if (live.length > 0) {
-      const same = live.find((e) => e.fromBlock === BigInt(file.fromBlock) && e.toBlock === BigInt(file.toBlock));
-      if (!same) throw bad("the file's block range is not the one this root was published for");
-      const onChain = await readEpochTotals(client, rewards, same);
+    // An epoch published with this root for this very block range has its
+    // totals on record, and the file has to agree with them. A root can repeat
+    // (the same holders and total in two epochs): an epoch that carries it for
+    // other blocks says nothing about this file, which is then a proposal like
+    // any other, and so needs the token.
+    const same = live.find((e) => e.fromBlock === BigInt(file.fromBlock) && e.toBlock === BigInt(file.toBlock));
+    if (same) {
+      const onChain = await fromChain(readEpochTotals(client, rewards, same));
       const stated = new Map(file.totals.map((t) => [t.token, BigInt(t.total)]));
       if (onChain.size !== stated.size || [...onChain].some(([token, total]) => stated.get(token) !== total)) {
         throw bad("the file's totals are not the ones this root was published with");
       }
+    } else if (!trusted) {
+      throw bad("the file's block range is not the one this root was published for");
     }
 
     const stored = await store.save(file, trusted);

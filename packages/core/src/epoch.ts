@@ -10,7 +10,7 @@ import {
   type Hex,
   type PublicClient,
 } from "viem";
-import { dacAbi, rewardsAbi, tokenDealAbi } from "./abi.ts";
+import { dacAbi, dealAbi, rewardsAbi, tokenDealAbi } from "./abi.ts";
 import { BASE_MAINNET, DEAD_ADDRESS, ZERO_ADDRESS } from "./addresses.ts";
 import { buildTree } from "./merkle.ts";
 import { mergeTransfers, type Transfer } from "./transfers.ts";
@@ -108,6 +108,7 @@ export function tokenExclusions(scope: {
     scope.proxy,
     scope.treasury,
     BASE_MAINNET.poolManager,
+    BASE_MAINNET.hook,
     BASE_MAINNET.dopplerFees,
     BASE_MAINNET.dopplerAirlock,
     BASE_MAINNET.dopplerRehypeHook,
@@ -127,26 +128,46 @@ function isMissingFunction(error: unknown): boolean {
 /**
  * Who is not a holder, and what else counts as holding the token, read from
  * the deal behind a rewards contract. An index deal and a token deal differ.
+ *
+ * Which kind the deal is, is taken from what it says it is about: a token deal
+ * names the token, an index deal its vault. A deal that names neither, or
+ * cannot be read, is an error; it is never taken for the other kind, whose
+ * rules would leave fewer addresses out.
+ *
+ * Read at `blockNumber`, the epoch's last block, when given: the rules for a
+ * past epoch are the ones in force when it ended, whatever changed since.
  */
 export async function holderScope(
   client: PublicClient,
   held: Address,
   deal: Address,
   rewards: Address,
+  blockNumber?: bigint,
 ): Promise<{ heldAs: Address[]; excluded: Address[] }> {
-  let wrapped: Address;
-  try {
-    wrapped = await client.readContract({ address: deal, abi: tokenDealAbi, functionName: "wrappedToken" });
-  } catch (error) {
-    if (!isMissingFunction(error)) throw error;
-    return { heldAs: [], excluded: defaultExclusions(held, deal, rewards) };
+  const at = blockNumber === undefined ? {} : { blockNumber };
+  const subject = async (abi: typeof tokenDealAbi | typeof dealAbi, functionName: "token" | "vault") => {
+    try {
+      return getAddress(
+        await client.readContract({ address: deal, abi: abi as typeof tokenDealAbi, functionName: functionName as "token", ...at }),
+      );
+    } catch (error) {
+      if (isMissingFunction(error)) return undefined;
+      throw error;
+    }
+  };
+  const [token, vault] = await Promise.all([subject(tokenDealAbi, "token"), subject(dealAbi, "vault")]);
+
+  if (vault === getAddress(held)) return { heldAs: [], excluded: defaultExclusions(held, deal, rewards) };
+  if (token !== getAddress(held)) {
+    throw new Error(`cannot tell what kind of deal ${deal} is: it is about neither a token nor an index called ${held}`);
   }
 
-  const [proxy, dac] = await Promise.all([
-    client.readContract({ address: deal, abi: tokenDealAbi, functionName: "proxy" }),
-    client.readContract({ address: deal, abi: tokenDealAbi, functionName: "dac" }),
+  const [wrapped, proxy, dac] = await Promise.all([
+    client.readContract({ address: deal, abi: tokenDealAbi, functionName: "wrappedToken", ...at }),
+    client.readContract({ address: deal, abi: tokenDealAbi, functionName: "proxy", ...at }),
+    client.readContract({ address: deal, abi: tokenDealAbi, functionName: "dac", ...at }),
   ]);
-  const treasury = await client.readContract({ address: dac, abi: dacAbi, functionName: "getAssetController" });
+  const treasury = await client.readContract({ address: dac, abi: dacAbi, functionName: "getAssetController", ...at });
   const heldAs = wrapped === ZERO_ADDRESS ? [] : [getAddress(wrapped)];
   return { heldAs, excluded: tokenExclusions({ token: held, deal, rewards, proxy, treasury, wrapped: heldAs[0] }) };
 }
@@ -227,29 +248,104 @@ export async function checkHistory(client: PublicClient, token: Address, transfe
 
 /**
  * The histories of the token and of everything that counts as holding it, as
- * one, each checked against the token it came from.
+ * one, each checked against the token it came from: at the epoch's last block,
+ * and at the block before its first. Most of an epoch's weight comes from
+ * balances held since before it began, so both ends are held to the chain;
+ * what could still go unnoticed is a pair of records inside the window that
+ * cancel each other out.
  */
 export async function loadHoldings(
   client: PublicClient,
   loadTransfers: BuildEpochInput["loadTransfers"],
   tokens: Address[],
   toBlock: bigint,
+  fromBlock?: bigint,
 ): Promise<Transfer[]> {
   const histories: Transfer[][] = [];
   // One after another: transfer history is the heaviest thing asked of the RPC.
   for (const token of tokens) {
     const history = await loadTransfers(token, toBlock);
     await checkHistory(client, token, history, toBlock);
+    // Before its first transfer a token has nothing to compare, and may not exist yet.
+    if (fromBlock !== undefined && fromBlock > 0n && history.some((t) => t.blockNumber < fromBlock)) {
+      await checkHistory(client, token, history, fromBlock - 1n);
+    }
     histories.push(history);
   }
   return mergeTransfers(histories);
 }
 
-const CONFIRMATIONS = 5n;
+/** The newest block that cannot be reorganised any more, or failing that the newest safe one. */
+async function settledBlock(client: PublicClient): Promise<bigint> {
+  for (const blockTag of ["finalized", "safe"] as const) {
+    try {
+      const block = await client.getBlock({ blockTag });
+      if (block?.number !== null && block?.number !== undefined) return block.number;
+    } catch {
+      // Not every RPC knows these tags.
+    }
+  }
+  throw new Error("this RPC does not say which blocks are final: pass the epoch's last block explicitly");
+}
+
+/** What an epoch is computed from, once its block range and totals are settled. */
+interface EpochTerms {
+  client: PublicClient;
+  rewards: Address;
+  index: Address;
+  deal: Address;
+  chainId: number;
+  fromBlock: bigint;
+  toBlock: bigint;
+  totals: { token: Address; total: bigint }[];
+  exclude?: Address[];
+  uri?: string;
+  loadTransfers: BuildEpochInput["loadTransfers"];
+}
+
+/** Who held the token over a block range, weighted by time, and what each gets of the totals. */
+async function computeEpoch(terms: EpochTerms): Promise<EpochFile> {
+  const { client, rewards, index, deal, fromBlock, toBlock } = terms;
+  const [startBlock, endBlock] = await Promise.all([
+    client.getBlock({ blockNumber: fromBlock }),
+    client.getBlock({ blockNumber: toBlock + 1n }),
+  ]);
+  const window = { fromBlock, toBlock, start: Number(startBlock.timestamp), end: Number(endBlock.timestamp) };
+
+  const scope = await holderScope(client, index, deal, rewards, toBlock);
+  const excluded = [...new Set([...scope.excluded, ...(terms.exclude ?? []).map((a) => getAddress(a))])];
+  const transfers = await loadHoldings(client, terms.loadTransfers, [index, ...scope.heldAs], toBlock, fromBlock);
+  const weights = computeWeights(transfers, window, excluded);
+  const allocations = allocate(weights, terms.totals);
+  const root = buildTree(allocations).root as Hex;
+
+  return {
+    version: 1,
+    chainId: terms.chainId,
+    rewards: getAddress(rewards),
+    index: getAddress(index),
+    ...(scope.heldAs.length ? { heldAs: scope.heldAs } : {}),
+    fromBlock: fromBlock.toString(),
+    toBlock: toBlock.toString(),
+    windowStart: window.start,
+    windowEnd: window.end,
+    excluded,
+    totals: terms.totals.map((t) => ({ token: getAddress(t.token), total: t.total.toString() })),
+    holders: weights.byAccount.size,
+    totalWeight: weights.total.toString(),
+    root,
+    allocations: allocations.map((a) => ({ account: a.account, token: a.token, amount: a.amount.toString() })),
+    uri: (terms.uri ?? "").replaceAll("{root}", root),
+  };
+}
 
 /**
  * Builds the next epoch for a rewards contract: who held the index, for how long,
  * between the end of the previous epoch and `toBlock`, and what each is owed.
+ *
+ * Without `toBlock` the epoch ends at the newest block that is final: a root
+ * published for blocks that are later reorganised would describe a history
+ * that did not happen.
  */
 export async function buildEpoch(input: BuildEpochInput): Promise<EpochFile> {
   const { client, rewards } = input;
@@ -263,8 +359,8 @@ export async function buildEpoch(input: BuildEpochInput): Promise<EpochFile> {
     client.getChainId(),
   ]);
 
-  const toBlock = input.toBlock ?? head - CONFIRMATIONS;
-  if (toBlock < fromBlock) throw new Error(`nothing to cover: next epoch starts at block ${fromBlock}`);
+  const toBlock = input.toBlock ?? (await settledBlock(client));
+  if (toBlock < fromBlock) throw new Error(`nothing to cover yet: the next epoch starts at block ${fromBlock}, and block ${toBlock} is the newest it could end at`);
   if (toBlock >= head) throw new Error(`block ${toBlock} is not finished yet (head is ${head})`);
 
   for (const { token, total } of input.totals) {
@@ -272,42 +368,50 @@ export async function buildEpoch(input: BuildEpochInput): Promise<EpochFile> {
     if (total > budget) throw new Error(`total ${total} of ${token} exceeds the budget ${budget}`);
   }
 
-  const [startBlock, endBlock] = await Promise.all([
-    client.getBlock({ blockNumber: fromBlock }),
-    client.getBlock({ blockNumber: toBlock + 1n }),
+  return computeEpoch({ ...input, index, deal, chainId, fromBlock, toBlock });
+}
+
+/**
+ * Builds the allocation file of an epoch that is already published, from the
+ * chain alone: its block range and totals are the ones the contract recorded.
+ * This is how a lost file is recovered. Addresses that were left out beyond the
+ * deal's own rules have to be named again; with other holder rules the root
+ * comes out different, and `matches` says so.
+ */
+export async function rebuildEpoch(input: {
+  client: PublicClient;
+  rewards: Address;
+  epochId: bigint;
+  loadTransfers: BuildEpochInput["loadTransfers"];
+  exclude?: Address[];
+  uri?: string;
+}): Promise<{ file: EpochFile; published: Hex; matches: boolean }> {
+  const { client, rewards, epochId } = input;
+  const read = { address: rewards, abi: rewardsAbi } as const;
+  const [index, deal, chainId, epoch] = await Promise.all([
+    client.readContract({ ...read, functionName: "index" }),
+    client.readContract({ ...read, functionName: "deal" }),
+    client.getChainId(),
+    client.readContract({ ...read, functionName: "epoch", args: [epochId] }),
   ]);
-  const window = {
-    fromBlock,
-    toBlock,
-    start: Number(startBlock.timestamp),
-    end: Number(endBlock.timestamp),
-  };
+  if (BigInt(epoch.root) === 0n) throw new Error(`${rewards} has no epoch ${epochId}`);
 
-  const scope = await holderScope(client, index, deal, rewards);
-  const excluded = [...new Set([...scope.excluded, ...(input.exclude ?? []).map((a) => getAddress(a))])];
-  const transfers = await loadHoldings(client, input.loadTransfers, [index, ...scope.heldAs], toBlock);
-  const weights = computeWeights(transfers, window, excluded);
-  const allocations = allocate(weights, input.totals);
-  const root = buildTree(allocations).root as Hex;
-
-  return {
-    version: 1,
+  const totals = await Promise.all(
+    epoch.tokens.map(async (token) => ({
+      token,
+      total: await client.readContract({ ...read, functionName: "epochTotal", args: [epochId, token] }),
+    })),
+  );
+  const file = await computeEpoch({
+    ...input,
+    index,
+    deal,
     chainId,
-    rewards: getAddress(rewards),
-    index: getAddress(index),
-    ...(scope.heldAs.length ? { heldAs: scope.heldAs } : {}),
-    fromBlock: fromBlock.toString(),
-    toBlock: toBlock.toString(),
-    windowStart: window.start,
-    windowEnd: window.end,
-    excluded,
-    totals: input.totals.map((t) => ({ token: getAddress(t.token), total: t.total.toString() })),
-    holders: weights.byAccount.size,
-    totalWeight: weights.total.toString(),
-    root,
-    allocations: allocations.map((a) => ({ account: a.account, token: a.token, amount: a.amount.toString() })),
-    uri: (input.uri ?? "").replaceAll("{root}", root),
-  };
+    fromBlock: epoch.fromBlock,
+    toBlock: epoch.toBlock,
+    totals,
+  });
+  return { file, published: epoch.root, matches: file.root.toLowerCase() === epoch.root.toLowerCase() };
 }
 
 export function allocationsOf(file: EpochFile): Allocation[] {
@@ -319,7 +423,10 @@ export function allocationsOf(file: EpochFile): Allocation[] {
 }
 
 /** What an epoch file may hold. The contract takes at most 16 tokens per epoch. */
-export const EPOCH_LIMITS = { tokens: 16, allocations: 2_000_000, excluded: 1_000, heldAs: 8, uri: 2_048 } as const;
+export const EPOCH_LIMITS = { tokens: 16, allocations: 200_000, excluded: 1_000, heldAs: 8, uri: 2_048 } as const;
+
+const MAX_UINT256 = 2n ** 256n - 1n;
+const MAX_UINT64 = 2n ** 64n - 1n;
 
 const DECIMAL = /^(0|[1-9][0-9]{0,77})$/;
 
@@ -337,8 +444,8 @@ export function parseEpochFile(raw: unknown): EpochFile {
 
   const address = (value: unknown, what: string): Address =>
     typeof value === "string" && isAddress(value) ? getAddress(value) : fail(`${what} is not an address`);
-  const amount = (value: unknown, what: string): string =>
-    typeof value === "string" && DECIMAL.test(value) ? value : fail(`${what} is not a decimal amount`);
+  const amount = (value: unknown, what: string, most: bigint = MAX_UINT256): string =>
+    typeof value === "string" && DECIMAL.test(value) && BigInt(value) <= most ? value : fail(`${what} is not a decimal amount`);
   const count = (value: unknown, what: string): number =>
     typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : fail(`${what} is not a count`);
   const list = (value: unknown, what: string, most: number): unknown[] =>
@@ -373,8 +480,8 @@ export function parseEpochFile(raw: unknown): EpochFile {
     rewards: address(f.rewards, "rewards"),
     index: address(f.index, "index"),
     ...(heldAs.length ? { heldAs } : {}),
-    fromBlock: amount(f.fromBlock, "fromBlock"),
-    toBlock: amount(f.toBlock, "toBlock"),
+    fromBlock: amount(f.fromBlock, "fromBlock", MAX_UINT64),
+    toBlock: amount(f.toBlock, "toBlock", MAX_UINT64),
     windowStart: count(f.windowStart, "windowStart"),
     windowEnd: count(f.windowEnd, "windowEnd"),
     excluded: list(f.excluded, "excluded", EPOCH_LIMITS.excluded).map((a, n) => address(a, `excluded[${n}]`)),

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createPublicClient, erc20Abi, http, type Address } from "viem";
+import { createPublicClient, erc20Abi, http, type Address, type PublicClient } from "viem";
 import { base } from "viem/chains";
 import {
   allocate,
@@ -18,7 +18,7 @@ const MAXI = "0xF77Ed8624B9b07aC71Bdc5FF92832539f9707Ba3" as Address; // a token
 const TO_BLOCK = 56_526_757n;
 
 describe.skipIf(!rpcUrl?.includes("alchemy"))("a live index, from Alchemy's transfer history", () => {
-  const client = createPublicClient({ chain: base, transport: http(rpcUrl) });
+  const client = createPublicClient({ chain: base, transport: http(rpcUrl) }) as PublicClient;
 
   it("finds both histories complete, balance by balance, and notices one that is not", async () => {
     for (const token of [AI12, MAXI]) {

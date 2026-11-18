@@ -22,22 +22,32 @@ export interface EpochVerification {
 /**
  * Works an epoch out again from the chain and compares it with a file.
  *
- * Nothing that decides who is paid is taken from the file. The token, the
- * deal, what counts as holding the token and who is left out are read from the
- * rewards contract and the deal behind it; the block range and the totals are
- * compared with what the contract recorded, or, before publication, with where
- * its next epoch has to start. A file that leaves out more addresses than the
- * deal's rules do fails unless each of them is accepted by name.
+ * Nothing that decides who is paid is taken from the file. The rewards
+ * contract is the one the caller names (`options.rewards`): the one the epoch
+ * is, or is about to be, published to. The token, the deal, what counts as
+ * holding the token and who is left out are read from that contract and the
+ * deal behind it; the block range and the totals are compared with what the
+ * contract recorded, or, before publication, with where its next epoch has to
+ * start. A file that leaves out more addresses than the deal's rules do fails
+ * unless each of them is accepted by name.
+ *
+ * Without `options.rewards` the contract named in the file is used. That
+ * proves the file consistent with a contract of its builder's choosing, and
+ * nothing more: a made-up contract can state any token and any rules. Always
+ * pass it when the file comes from somebody else.
  */
 export async function recomputeEpoch(
   file: EpochFile,
   client: PublicClient,
   loadTransfers: BuildEpochInput["loadTransfers"],
-  options: { acceptExclusions?: Address[] } = {},
+  options: { rewards?: Address; acceptExclusions?: Address[] } = {},
 ): Promise<EpochVerification> {
-  const rewards = getAddress(file.rewards);
+  const rewards = getAddress(options.rewards ?? file.rewards);
   const read = { address: rewards, abi: rewardsAbi } as const;
   const problems: string[] = [];
+  if (getAddress(file.rewards) !== rewards) {
+    problems.push(`the file is for rewards contract ${getAddress(file.rewards)}, not for ${rewards}`);
+  }
 
   const [index, deal, nextFromBlock, chainId, epochs] = await Promise.all([
     client.readContract({ ...read, functionName: "index" }),
@@ -51,8 +61,10 @@ export async function recomputeEpoch(
     problems.push(`the contract pays the holders of ${getAddress(index)}, the file counts holders of ${file.index}`);
   }
 
-  // Who counts as a holder: the deal's rules, not the file's word.
-  const scope = await holderScope(client, index, deal, rewards);
+  // Who counts as a holder: the deal's rules as they stood at the epoch's last
+  // block, not the file's word.
+  const toBlock = BigInt(file.toBlock);
+  const scope = await holderScope(client, index, deal, rewards, toBlock);
   const fileHeldAs = (file.heldAs ?? []).map((a) => getAddress(a));
   if (fileHeldAs.length !== scope.heldAs.length || fileHeldAs.some((a) => !scope.heldAs.includes(a))) {
     problems.push(
@@ -69,26 +81,26 @@ export async function recomputeEpoch(
     problems.push(`the file leaves out ${unaccepted.join(", ")}, which the deal's rules do not: accept each by name if it is justified`);
   }
 
-  // Which blocks, and how much: the contract's record, or where its next epoch must start.
+  // Which blocks, and how much: the contract's record for this very range, or,
+  // for a file that is not published, where the next epoch must start. A root
+  // can repeat (the same holders and total in two epochs), so an epoch that
+  // carries the root for other blocks says nothing about this file.
   const fromBlock = BigInt(file.fromBlock);
-  const toBlock = BigInt(file.toBlock);
   const published = epochs.filter((e) => e.root.toLowerCase() === file.root.toLowerCase());
   const live = published.filter((e) => !e.cancelled);
-  if (live.length === 0) {
-    if (fromBlock !== nextFromBlock) {
-      problems.push(`the next epoch has to start at block ${nextFromBlock}, the file starts at ${fromBlock}`);
-    }
-  } else {
-    const same = live.find((e) => e.fromBlock === fromBlock && e.toBlock === toBlock);
-    if (!same) {
-      const ranges = live.map((e) => `epoch ${e.epochId} for blocks ${e.fromBlock}..${e.toBlock}`).join(", ");
-      problems.push(`published as ${ranges}; the file covers ${fromBlock}..${toBlock}`);
-    } else {
-      const onChain = await readEpochTotals(client, rewards, same);
-      const stated = new Map(file.totals.map((t) => [getAddress(t.token), BigInt(t.total)]));
-      const differs = onChain.size !== stated.size || [...onChain].some(([token, total]) => stated.get(token) !== total);
-      if (differs) problems.push(`epoch ${same.epochId} set other totals aside than the file states`);
-    }
+  const same = live.find((e) => e.fromBlock === fromBlock && e.toBlock === toBlock);
+  if (same) {
+    const onChain = await readEpochTotals(client, rewards, same);
+    const stated = new Map(file.totals.map((t) => [getAddress(t.token), BigInt(t.total)]));
+    const differs = onChain.size !== stated.size || [...onChain].some(([token, total]) => stated.get(token) !== total);
+    if (differs) problems.push(`epoch ${same.epochId} set other totals aside than the file states`);
+  } else if (fromBlock !== nextFromBlock) {
+    const elsewhere = live.map((e) => `epoch ${e.epochId} for blocks ${e.fromBlock}..${e.toBlock}`).join(", ");
+    problems.push(
+      live.length
+        ? `published as ${elsewhere}; the file covers ${fromBlock}..${toBlock}, and the next epoch has to start at block ${nextFromBlock}`
+        : `the next epoch has to start at block ${nextFromBlock}, the file starts at ${fromBlock}`,
+    );
   }
 
   const [startBlock, endBlock] = await Promise.all([
@@ -100,7 +112,7 @@ export async function recomputeEpoch(
     problems.push("the file's window times are not those of its blocks");
   }
 
-  const transfers = await loadHoldings(client, loadTransfers, [index, ...scope.heldAs], toBlock);
+  const transfers = await loadHoldings(client, loadTransfers, [index, ...scope.heldAs], toBlock, fromBlock);
   const weights = computeWeights(transfers, window, [...scope.excluded, ...extraExclusions]);
   const allocations = allocate(
     weights,

@@ -310,6 +310,40 @@ contract FeeProxyTest is TokenFixture {
         proxy.allow(address(dac));
     }
 
+    function test_Release_HandsTheProxyOnAsGoodAsNew() public {
+        DealHandle memory h = _pendingDeal();
+        vm.prank(creator);
+        proxy.allow(address(dac));
+        vm.prank(h.dealAddr);
+        proxy.attach(h.dealId);
+        assertTrue(proxy.attached());
+
+        // Only the owner, which is the deal now.
+        vm.expectRevert(BnkrFeeProxy.NotOwner.selector);
+        vm.prank(creator);
+        proxy.release(creator);
+        vm.startPrank(h.dealAddr);
+        vm.expectRevert(BnkrFeeProxy.ZeroAddress.selector);
+        proxy.release(address(0));
+        vm.expectRevert(BnkrFeeProxy.InvalidOwner.selector);
+        proxy.release(address(proxy));
+        proxy.release(creator);
+        vm.stopPrank();
+
+        assertEq(proxy.owner(), creator);
+        assertEq(proxy.previousOwner(), h.dealAddr);
+        assertFalse(proxy.attached());
+        assertEq(proxy.allowedDac(), address(0));
+
+        // The whole way is open again: name a DAC, and a deal of it can attach.
+        vm.prank(creator);
+        proxy.allow(address(dac));
+        DealHandle memory next = _pendingDeal();
+        vm.prank(next.dealAddr);
+        proxy.attach(next.dealId);
+        assertEq(proxy.owner(), next.dealAddr);
+    }
+
     function test_Ownership_AnOfferDoesNotOutliveItsOwner() public {
         DealHandle memory h = _pendingDeal();
         vm.startPrank(creator);

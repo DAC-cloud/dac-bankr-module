@@ -52,10 +52,17 @@ interface IWrappedMainToken {
 contract BnkrTokenDeal is BnkrRewardsDealBase {
     using SafeERC20 for IERC20;
 
+    /// PENDING and ACTIVE as for any deal. RECLAIMED: handed the proxy without
+    /// being approved, and gave it back; it can never activate. ENDED: created
+    /// with `lockRoles`, closed by the kernel, and the proxy released to whoever
+    /// held it before. An ended deal earns nothing more, but still answers for
+    /// the holders' rewards: what it earned to the last has to be paid out, and
+    /// an epoch must stay cancellable through its challenge window.
     enum Status {
         PENDING,
         ACTIVE,
-        RECLAIMED
+        RECLAIMED,
+        ENDED
     }
 
     uint256 internal constant WAD = 1e18;
@@ -291,16 +298,24 @@ contract BnkrTokenDeal is BnkrRewardsDealBase {
                 msg.sender == to || block.timestamp > IDealCell(dealCell).approveDeadline(),
                 DACErrorsLib.NotAuthorized()
             );
+            status = Status.RECLAIMED;
+            p.transferOwnership(to);
         } else {
             require(status == Status.ACTIVE && rolesLocked && IDealCell(dealCell).isClosed(), DACErrorsLib.NotAllowed());
             to = handoverFrom;
             // What the token earned while the deal ran is the DAC's and its holders'.
             _claim(p);
+            status = Status.ENDED;
+            // Free of the takeover: its owner can name another DAC, as with a new proxy.
+            p.release(to);
         }
-        status = Status.RECLAIMED;
-
-        p.transferOwnership(to);
         emit Reclaimed(to);
+    }
+
+    /// @dev Handing the proxy on takes an active deal. The holders' rewards are
+    ///      still run by one that has ended.
+    function _requireOpenFor(bool rewards) internal view {
+        require(status == Status.ACTIVE || (rewards && status == Status.ENDED), DACErrorsLib.NotAllowed());
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -319,7 +334,7 @@ contract BnkrTokenDeal is BnkrRewardsDealBase {
 
     function _beforeCreateProposal(ProposalParams calldata params) internal view override {
         if (!_isModuleProposal(params.typ)) return;
-        require(status == Status.ACTIVE, DACErrorsLib.NotAllowed());
+        _requireOpenFor(_isRewardsProposal(params.typ));
 
         if (params.typ == BnkrProposalType.TRANSFER_PROXY) {
             require(params.target != address(0), DACErrorsLib.NotAllowed());
@@ -330,7 +345,7 @@ contract BnkrTokenDeal is BnkrRewardsDealBase {
 
     function _executeModuleManagementProposal(DealManagementProposal proposal) internal override {
         bytes4 typ = proposal.typ();
-        require(status == Status.ACTIVE, DACErrorsLib.NotAllowed());
+        _requireOpenFor(_isRewardsProposal(typ));
         _requireWaited(proposal, typ);
 
         if (typ == BnkrProposalType.TRANSFER_PROXY) {
@@ -347,6 +362,8 @@ contract BnkrTokenDeal is BnkrRewardsDealBase {
     // Reached through a DAC `DEAL_MESSAGE` proposal; see BnkrIndexDealBase for
     // the pattern. Returning false makes the kernel reject the message.
     function _onMessageDeal(bytes4 kind, bytes calldata data) internal override returns (bool) {
+        // A deal that has ended holds no proxy, but its holders' rewards go on.
+        if (status == Status.ENDED) return _onRewardsMessage(kind, data);
         if (status != Status.ACTIVE) return false;
 
         if (kind == BnkrDealMessage.TRANSFER_PROXY) {

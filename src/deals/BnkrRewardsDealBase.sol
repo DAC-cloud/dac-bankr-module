@@ -84,9 +84,16 @@ abstract contract BnkrRewardsDealBase is Deal {
         moduleFactory = _factory;
     }
 
-    /// @notice The DAC this deal belongs to.
+    /// @notice The DAC this deal says it belongs to. A deal is what it claims to
+    ///         be only if that DAC's DealManager lists it under `dealId`: check
+    ///         that before handing anything to a deal.
     function dac() external view returns (address) {
         return dacCell;
+    }
+
+    /// @notice The deal's number in its DAC.
+    function dealId() external view returns (uint256) {
+        return id;
     }
 
     /*//////////////////////////////////////////////////////////////

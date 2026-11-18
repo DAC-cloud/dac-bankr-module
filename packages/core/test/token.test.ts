@@ -127,41 +127,9 @@ describe("holding a token and its wrapped form", () => {
   });
 });
 
-/** A client that answers the handful of reads the epoch builder makes. */
-function fakeClient(deal: "token" | "index", wrapped: Address = WRAPPED): PublicClient {
-  const reads: Record<string, unknown> = {
-    index: TOKEN,
-    deal: DEAL,
-    nextFromBlock: 100n,
-    budget: 1_000n,
-    proxy: PROXY,
-    dac: DAC,
-    getAssetController: TREASURY,
-  };
-  return {
-    getBlockNumber: async () => 300n,
-    getChainId: async () => 8453,
-    getBlock: async ({ blockNumber }: { blockNumber: bigint }) => ({ timestamp: 900n + blockNumber }),
-    readContract: async ({ functionName }: { functionName: string }) => {
-      if (functionName === "wrappedToken") {
-        if (deal === "index") {
-          const { ContractFunctionExecutionError, ContractFunctionZeroDataError } = await import("viem");
-          throw new ContractFunctionExecutionError(new ContractFunctionZeroDataError({ functionName }), {
-            abi: [],
-            functionName,
-          });
-        }
-        return wrapped;
-      }
-      if (!(functionName in reads)) throw new Error(`unexpected read ${functionName}`);
-      return reads[functionName];
-    },
-  } as unknown as PublicClient;
-}
-
 describe("holderScope", () => {
   it("reads a token deal's proxy, treasury and wrapper", async () => {
-    const scope = await holderScope(fakeClient("token"), TOKEN, DEAL, REWARDS);
+    const scope = await holderScope(new FakeChain("token", TOKEN, WRAPPED).client(), TOKEN, DEAL, REWARDS);
     expect(scope.heldAs).toEqual([getAddress(WRAPPED)]);
     expect(scope.excluded).toContain(getAddress(TREASURY));
     expect(scope.excluded).toContain(getAddress(PROXY));
@@ -169,21 +137,42 @@ describe("holderScope", () => {
   });
 
   it("has nothing held in another form when the DAC does not wrap the token", async () => {
-    const scope = await holderScope(fakeClient("token", ZERO), TOKEN, DEAL, REWARDS);
+    const scope = await holderScope(new FakeChain("token", TOKEN).client(), TOKEN, DEAL, REWARDS);
     expect(scope.heldAs).toEqual([]);
     expect(scope.excluded).toContain(getAddress(TREASURY));
   });
 
-  it("falls back to the index rules for a deal without a wrapped token", async () => {
-    const scope = await holderScope(fakeClient("index"), INDEX, DEAL, REWARDS);
+  it("uses the index rules for a deal that names the index as its vault", async () => {
+    const scope = await holderScope(new FakeChain("index", INDEX).client(), INDEX, DEAL, REWARDS);
     expect(scope.heldAs).toEqual([]);
     expect(scope.excluded).toContain(getAddress(BASE_MAINNET.hook));
     expect(scope.excluded).not.toContain(getAddress(TREASURY));
   });
 
-  it("does not mistake a failing RPC for an index deal", async () => {
+  it("refuses a deal that is about something else, rather than guess its kind", async () => {
+    // The deal's token is TOKEN; the rewards contract claims to pay holders of INDEX.
+    await expect(holderScope(new FakeChain("token", TOKEN).client(), INDEX, DEAL, REWARDS)).rejects.toThrow(/cannot tell what kind/);
+    await expect(holderScope(new FakeChain("index", INDEX).client(), TOKEN, DEAL, REWARDS)).rejects.toThrow(/cannot tell what kind/);
+  });
+
+  it("does not mistake a failing RPC for either kind", async () => {
     const client = { readContract: async () => Promise.reject(new Error("socket hang up")) } as unknown as PublicClient;
     await expect(holderScope(client, TOKEN, DEAL, REWARDS)).rejects.toThrow("socket hang up");
+  });
+
+  it("reads the rules as they stood at the epoch's last block", async () => {
+    const chain = new FakeChain("token", TOKEN, WRAPPED);
+    const asked: (bigint | undefined)[] = [];
+    const client = chain.client();
+    const read = client.readContract.bind(client);
+    client.readContract = (async (call: { blockNumber?: bigint }) => {
+      asked.push(call.blockNumber);
+      return read(call as never);
+    }) as never;
+
+    await holderScope(client, TOKEN, DEAL, REWARDS, 199n);
+    expect(asked.length).toBeGreaterThan(0);
+    expect(asked.every((block) => block === 199n)).toBe(true);
   });
 });
 

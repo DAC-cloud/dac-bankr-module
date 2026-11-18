@@ -34,11 +34,15 @@ import {BankrAddresses, RewardsConfig, GovernanceTerms, BnkrProposalType, BnkrDe
 ///           ACTIVE     approved. Approval only goes through if the deal ends up
 ///                      holding the rebalancer role, so a DAC can never activate a
 ///                      deal that controls nothing.
-///           RECLAIMED  given back. Before activation the party that handed the
-///                      index over (`handoverFrom`) can take the roles back, and
-///                      the deal can never activate. A deal created with
-///                      `lockRoles` also ends here: once the kernel has closed
-///                      it, the roles go back the same way.
+///           RECLAIMED  given back before activation. The party that handed the
+///                      index over (`handoverFrom`) takes the roles back, and the
+///                      deal can never activate.
+///           ENDED      a deal created with `lockRoles`, once the kernel has
+///                      closed it and the roles have gone back the same way. It
+///                      manages the index no more, but still answers for the
+///                      holders' rewards: what it earned to the last has to be
+///                      paid out, and an epoch must stay cancellable through
+///                      its challenge window.
 ///
 ///         What the two kinds differ in is only how the index gets here:
 ///         `_setUpIndex` (at deal creation) and `_takeRoles` (at activation).
@@ -48,7 +52,8 @@ abstract contract BnkrIndexDealBase is BnkrRewardsDealBase {
     enum Status {
         PENDING,
         ACTIVE,
-        RECLAIMED
+        RECLAIMED,
+        ENDED
     }
 
     uint8 internal constant MODE_MANUAL = 1;
@@ -202,7 +207,8 @@ abstract contract BnkrIndexDealBase is BnkrRewardsDealBase {
     ///
     ///         A deal created with `lockRoles`: anyone, once the kernel has
     ///         closed it. Such a deal cannot hand its roles to anybody else, so
-    ///         this is where they go when it ends.
+    ///         this is where they go when it ends. Bankr's rebalancer handover
+    ///         is an offer the other side accepts; calling this again repeats it.
     function reclaim() external nonReentrant {
         address to = _reclaimTo();
         if (status == Status.PENDING) {
@@ -210,13 +216,17 @@ abstract contract BnkrIndexDealBase is BnkrRewardsDealBase {
                 msg.sender == to || block.timestamp > IDealCell(dealCell).approveDeadline(),
                 DACErrorsLib.NotAuthorized()
             );
+            status = Status.RECLAIMED;
         } else {
-            require(status == Status.ACTIVE && rolesLocked && IDealCell(dealCell).isClosed(), DACErrorsLib.NotAllowed());
+            require(
+                (status == Status.ACTIVE || status == Status.ENDED) && rolesLocked && IDealCell(dealCell).isClosed(),
+                DACErrorsLib.NotAllowed()
+            );
             // What the index earned while the deal ran is the DAC's and its holders'.
             _claimFee(address(USDC));
             _claimFee(WETH);
+            status = Status.ENDED;
         }
-        status = Status.RECLAIMED;
 
         // The roles, and for a deal that never ran the fees that accrued to it
         // in the meantime: those were never the DAC's.
@@ -326,6 +336,13 @@ abstract contract BnkrIndexDealBase is BnkrRewardsDealBase {
                           STAKED-AGENT GOVERNANCE
     //////////////////////////////////////////////////////////////*/
 
+    /// @dev Managing the index takes an active deal. The holders' rewards are
+    ///      still run by one that has ended: its last income has to be paid
+    ///      out, and an epoch must stay cancellable through its window.
+    function _requireOpenFor(bool rewards) internal view {
+        require(status == Status.ACTIVE || (rewards && status == Status.ENDED), DACErrorsLib.NotAllowed());
+    }
+
     function _isModuleProposal(bytes4 typ) internal view returns (bool) {
         // A deal with locked roles has no proposal that moves one out.
         if (typ == BnkrProposalType.SET_FEE_RECIPIENT || typ == BnkrProposalType.TRANSFER_REBALANCER) {
@@ -343,7 +360,7 @@ abstract contract BnkrIndexDealBase is BnkrRewardsDealBase {
     function _beforeCreateProposal(ProposalParams calldata params) internal override {
         bytes4 typ = params.typ;
         if (!_isModuleProposal(typ)) return;
-        require(status == Status.ACTIVE, DACErrorsLib.NotAllowed());
+        _requireOpenFor(_isRewardsProposal(typ));
 
         if (typ == BnkrProposalType.PROPOSE_REBALANCE) {
             _dryRunProposePlan(abi.decode(params.data, (Target[])));
@@ -362,7 +379,7 @@ abstract contract BnkrIndexDealBase is BnkrRewardsDealBase {
 
     function _executeModuleManagementProposal(DealManagementProposal proposal) internal override {
         bytes4 typ = proposal.typ();
-        require(status == Status.ACTIVE, DACErrorsLib.NotAllowed());
+        _requireOpenFor(_isRewardsProposal(typ));
         _requireWaited(proposal, typ);
 
         if (typ == BnkrProposalType.PROPOSE_REBALANCE) {
@@ -395,6 +412,8 @@ abstract contract BnkrIndexDealBase is BnkrRewardsDealBase {
     // kernel revert with MessageNotAccepted, so unknown kinds are never silently
     // accepted. Like proposals, each kind is a typed action with a fixed target.
     function _onMessageDeal(bytes4 kind, bytes calldata data) internal override returns (bool) {
+        // A deal that has ended manages nothing, but its holders' rewards go on.
+        if (status == Status.ENDED) return _onRewardsMessage(kind, data);
         if (status != Status.ACTIVE) return false;
 
         if (kind == BnkrDealMessage.CANCEL_PLAN) {

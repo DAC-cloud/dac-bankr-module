@@ -33,7 +33,7 @@ TRADER=$("$BIN/cast" wallet address "$(key 3)")
 CREATOR=$("$BIN/cast" wallet address "$CREATOR_KEY")
 
 mkdir -p deployments
-rm -f "$STATE" "$EPOCH"
+rm -f "$STATE" "$EPOCH" "$EPOCH.rebuilt"
 
 "$BIN/anvil" --fork-url "$BASE_RPC_URL" --hardfork base:Cobalt --port "$PORT" --auto-impersonate --silent &
 ANVIL_PID=$!
@@ -144,21 +144,33 @@ trap 'kill $ANVIL_PID $API_PID 2>/dev/null || true' EXIT
 curl -s --retry 40 --retry-delay 1 --retry-connrefused -o /dev/null "$API/health"
 echo "listening on $API"
 
+# An epoch ends at a block that is final. On a local node that is 64 blocks
+# behind the head, so let the trades above become final first.
+"$BIN/cast" rpc --rpc-url "$RPC" anvil_mine 0x60 >/dev/null
+
 echo
 echo "=== build the epoch: who held the token, wrapped or not, and for how long"
 cli epoch build --rewards "$REWARDS" --token "$TOKEN=all" --token "$BBULL=all" --uri "$API/v1/8453/$REWARDS/epochs/{root}" --out "$EPOCH"
 UPLOAD_TOKEN="$UPLOAD_TOKEN" cli epoch upload "$EPOCH" --api "$API"
 
 echo
-echo "=== the agents publish it by proposal"
+echo "=== the agents propose to publish it"
 PROPOSAL_ID=$(PRIVATE_KEY=$AGENT_KEY cli epoch propose "$EPOCH" --deal "$DEAL" | tee >(cat >&2) | sed -n 's/^proposal id //p')
 advance 2
+
+echo
+echo "=== before the vote, anyone can work it out again from the chain and hold the proposal to it"
+cli epoch verify "$EPOCH" --deal "$DEAL" --proposal "$PROPOSAL_ID"
+
+echo
+echo "=== the agents pass it"
 PRIVATE_KEY=$AGENT_KEY cli proposal vote "$DEAL" "$PROPOSAL_ID"
 PRIVATE_KEY=$AGENT_KEY cli proposal execute "$DEAL" "$PROPOSAL_ID"
 
 echo
-echo "=== anyone can work it out again from the chain: the holder rules come from the deal, not from the file"
-cli epoch verify "$EPOCH"
+echo "=== were the file ever lost, anyone could build it again from the chain: the very same file"
+cli epoch rebuild --rewards "$REWARDS" --epoch 1 --uri "$API/v1/8453/$REWARDS/epochs/{root}" --out "$EPOCH.rebuilt"
+cmp "$EPOCH" "$EPOCH.rebuilt" && echo "identical to the file the agents built"
 
 echo
 echo "=== the holder who wrapped to vote, during the challenge window (from the API)"

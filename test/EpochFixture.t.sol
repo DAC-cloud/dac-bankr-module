@@ -64,7 +64,7 @@ contract EpochFixtureTest is Test {
         uint256[] memory amounts = vm.parseJsonUintArray(json, ".amounts");
         for (uint256 i = 0; i < accounts.length; i++) {
             assertTrue(rewards.claimed(1, accounts[i], leafTokens[i]));
-            assertGe(IERC20(leafTokens[i]).balanceOf(accounts[i]), amounts[i]);
+            assertEq(IERC20(leafTokens[i]).balanceOf(accounts[i]), amounts[i], "paid exactly its leaf");
         }
         // Every allocation paid: what is left set aside is only what the totals exceeded them by.
         assertEq(rewards.reserved(tokens[0]), totals[0] - rewards.epochClaimed(1, tokens[0]));
@@ -94,6 +94,50 @@ contract EpochFixtureTest is Test {
                 vm.parseJsonBytes32Array(json, string.concat(".proofs[", vm.toString(i), "]"))
             );
             rewards.claim(claims);
+        }
+    }
+
+    /// Every proof the tooling produces, for trees of one leaf, of powers of two
+    /// and of their neighbours, is accepted by the contract: each tree is claimed
+    /// whole with the single transaction the tooling built for it.
+    function test_everyTreeShapeTheToolingBuildsClaimsInFull() public {
+        string memory trees = vm.readFile("test/fixtures/trees.json");
+        address token = vm.parseJsonAddress(trees, ".token");
+        uint256 count = vm.parseJsonUint(trees, ".count");
+        assertGe(count, 10);
+
+        address[] memory tokens = new address[](1);
+        tokens[0] = token;
+        uint256[] memory totals = new uint256[](1);
+        for (uint256 n = 0; n < count; n++) {
+            string memory at = string.concat(".trees[", vm.toString(n), "]");
+            uint256 size = vm.parseJsonUint(trees, string.concat(at, ".size"));
+            totals[0] = vm.parseJsonUint(trees, string.concat(at, ".total"));
+
+            // A contract of its own, so that the epoch is number 1, as the calldata says.
+            IndexHolderRewards r = new IndexHolderRewards(makeAddr("index"), address(this), 0);
+            vm.roll(block.number + 10);
+            TestToken(token).mint(address(r), totals[0]);
+            r.publishEpoch(
+                vm.parseJsonBytes32(trees, string.concat(at, ".root")),
+                r.nextFromBlock(),
+                uint64(block.number - 1),
+                tokens,
+                totals,
+                ""
+            );
+
+            (bool ok,) = address(r).call(vm.parseJsonBytes(trees, string.concat(at, ".claimCalldata")));
+            assertTrue(ok, string.concat("the claim for a tree of ", vm.toString(size), " leaves is accepted"));
+
+            // The holders and amounts are the ones packages/core/test/merkle.test.ts generates.
+            for (uint256 i = 0; i < size; i++) {
+                address holder = address(uint160(0x10000 + size * 1000 + i));
+                assertEq(IERC20(token).balanceOf(holder), size * 1_000_000 + i + 1);
+                assertTrue(r.claimed(1, holder, token));
+            }
+            assertEq(r.reserved(token), 0);
+            assertEq(IERC20(token).balanceOf(address(r)), 0);
         }
     }
 

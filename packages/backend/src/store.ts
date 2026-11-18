@@ -17,6 +17,8 @@ export interface EpochStore {
    */
   save(file: EpochFile, replace?: boolean): Promise<boolean>;
   get(chainId: number, rewards: Address, root: Hex): Promise<EpochFile | null>;
+  /** True when a file is stored for this root. */
+  has(chainId: number, rewards: Address, root: Hex): Promise<boolean>;
   /** True when there is at least one file for this rewards contract. */
   knows(chainId: number, rewards: Address): Promise<boolean>;
   /** Every file's summary for a rewards contract, oldest block range first. */
@@ -49,6 +51,10 @@ export class MemoryStore implements EpochStore {
 
   async get(chainId: number, rewards: Address, root: Hex) {
     return this.files.get(this.key(chainId, rewards, root)) ?? null;
+  }
+
+  async has(chainId: number, rewards: Address, root: Hex) {
+    return this.files.has(this.key(chainId, rewards, root));
   }
 
   async knows(chainId: number, rewards: Address) {
@@ -154,6 +160,15 @@ export class PostgresStore implements EpochStore {
       root.toLowerCase(),
     ]);
     return rows.length ? (rows[0].file as EpochFile) : null;
+  }
+
+  async has(chainId: number, rewards: Address, root: Hex) {
+    const { rows } = await this.pool.query("SELECT 1 FROM epochs WHERE chain_id = $1 AND rewards = $2 AND root = $3", [
+      chainId,
+      rewards.toLowerCase(),
+      root.toLowerCase(),
+    ]);
+    return rows.length > 0;
   }
 
   async knows(chainId: number, rewards: Address) {

@@ -25,17 +25,22 @@ import {
   claimTransaction,
   commitTransactions,
   dealAbi,
+  dealListing,
+  decodeEpochProposal,
+  DELAYED_PROPOSALS,
   dopplerTokenAbi,
   encodeCreateProposal,
+  encodeClaim,
   feeProxyAbi,
   feeSplitterAbi,
-  DELAYED_PROPOSALS,
   fetchTransfersAlchemy,
   fetchTransfersLogs,
   findBlockByTimestamp,
   hookAbi,
   lensAbi,
   moduleAbi,
+  payableBatches,
+  PROPOSAL,
   proposalAbi,
   proposals,
   readEpochs,
@@ -44,11 +49,13 @@ import {
   readTokenPool,
   readVesting,
   rebalancerAbi,
+  rebuildEpoch,
   recomputeEpoch,
   rewardsAbi,
   statusOf,
   tokenDealAbi,
   vaultAbi,
+  type ClaimInput,
   type EpochFile,
   type ProposalParams,
 } from "@dac-cloud/bankr-index-core";
@@ -70,15 +77,18 @@ function rpcUrl(): string {
   return url;
 }
 
+// Reads of old blocks can take a while on an archive node, and longer through a local fork of one.
+const transport = () => http(rpcUrl(), { timeout: 60_000 });
+
 function publicClient(): PublicClient {
-  return createPublicClient({ chain: base, transport: http(rpcUrl()) }) as PublicClient;
+  return createPublicClient({ chain: base, transport: transport() }) as PublicClient;
 }
 
 function wallet() {
   const key = process.env.PRIVATE_KEY;
   if (!key) throw new Error("set PRIVATE_KEY to send transactions");
   const account = privateKeyToAccount(key as Hex);
-  return { account, client: createWalletClient({ account, chain: base, transport: http(rpcUrl()) }) };
+  return { account, client: createWalletClient({ account, chain: base, transport: transport() }) };
 }
 
 async function send(to: Address, data: Hex, what: string): Promise<Hex> {
@@ -145,7 +155,7 @@ async function tokenLabel(client: PublicClient, token: Address): Promise<{ symbo
 }
 
 const MODES = ["Off", "Manual", "Auto"];
-const STATUSES = ["PENDING", "ACTIVE", "RECLAIMED"];
+const STATUSES = ["PENDING", "ACTIVE", "RECLAIMED", "ENDED"];
 const ZERO = "0x0000000000000000000000000000000000000000";
 
 const percent = (wad: bigint) => `${formatUnits(wad * 100n, 18)}%`;
@@ -159,6 +169,24 @@ async function isTokenDeal(client: PublicClient, deal: Address): Promise<boolean
   } catch {
     return false;
   }
+}
+
+/**
+ * Says which DAC the deal belongs to and whether that DAC lists it. Anybody can
+ * have a deal contract of this module made that names any DAC, so this is the
+ * line to read before handing an index or a proxy to a deal.
+ */
+async function printListing(client: PublicClient, deal: Address, expectedDac?: string): Promise<void> {
+  const { dac, dealId, listed } = await dealListing(client, deal);
+  console.log(
+    listed
+      ? `  DAC               ${dac}  (lists this deal as number ${dealId})`
+      : `  DAC               ${dac}  DOES NOT LIST THIS DEAL: hand nothing to it`,
+  );
+  if (expectedDac && getAddress(expectedDac) !== getAddress(dac)) {
+    throw new Error(`this deal belongs to DAC ${dac}, not to ${getAddress(expectedDac)}`);
+  }
+  if (!listed) process.exitCode = 1;
 }
 
 /** How the deal holds its agents in check: the wait before execution, and whether its roles can move. */
@@ -206,7 +234,7 @@ async function printRewards(client: PublicClient, rewards: Address, tokens: Addr
   }
 }
 
-async function printTokenDeal(client: PublicClient, deal: Address, extraTokens: Address[]): Promise<void> {
+async function printTokenDeal(client: PublicClient, deal: Address, extraTokens: Address[], expectedDac?: string): Promise<void> {
   const read = { address: deal, abi: tokenDealAbi } as const;
   const [status, token, proxy, index, feeShare, recipient, wrapped, dac, rewards, holderShare, pendingPool] = await Promise.all([
     client.readContract({ ...read, functionName: "status" }),
@@ -229,7 +257,7 @@ async function printTokenDeal(client: PublicClient, deal: Address, extraTokens: 
   const held = await readFeeShare(client, pool, proxy);
 
   console.log(`token deal ${deal}  ${STATUSES[status] ?? status}`);
-  console.log(`  DAC               ${dac}`);
+  await printListing(client, deal, expectedDac);
   console.log(`  token             ${label.symbol}  ${token}`);
   console.log(`  paired index      ${index}`);
   console.log(`  fee proxy         ${proxy}  (${owner === deal ? "owned by this deal" : `owned by ${owner}`})`);
@@ -300,11 +328,12 @@ program
   .command("deal <deal>")
   .description("show a deal: status, its index, the holders' budget and reward epochs")
   .option("--token <address...>", "extra reward tokens to show budgets for")
-  .action(async (dealArg: string, opts: { token?: string[] }) => {
+  .option("--dac <address>", "the DAC this deal should belong to; fails if it belongs to another")
+  .action(async (dealArg: string, opts: { token?: string[]; dac?: string }) => {
     const client = publicClient();
     const deal = getAddress(dealArg);
     const extra = (opts.token ?? []).map((t) => getAddress(t));
-    if (await isTokenDeal(client, deal)) return printTokenDeal(client, deal, extra);
+    if (await isTokenDeal(client, deal)) return printTokenDeal(client, deal, extra, opts.dac);
 
     const read = { address: deal, abi: dealAbi } as const;
     const [status, vault, rewards, handoverFrom, feeShare, invested, pendingInvestment, pendingPool] = await Promise.all([
@@ -319,6 +348,7 @@ program
     ]);
 
     console.log(`deal ${deal}  ${STATUSES[status] ?? status}`);
+    await printListing(client, deal, opts.dac);
     console.log(`  index             ${vault}`);
     console.log(`  handed over by    ${handoverFrom}`);
     console.log(`  holder fee share  ${feeShare} bps`);
@@ -468,7 +498,13 @@ token
       throw new Error(`${proxy} was made by ${state.module}, not by ${getAddress(opts.module)}`);
     }
     console.error(`proxy made by module ${state.module}; owner ${state.owner}${state.attached ? ", attached to a deal" : ""}`);
-    if (!opts.module) console.error("  check that this is the module you mean, or pass --module to have it checked");
+    // A contract can name any factory, and a made-up factory vouches for
+    // anything. Moving the fee rights cannot be undone, so before it is sent
+    // the factory has to be the one the sender names.
+    if (!opts.module) {
+      if (opts.send) throw new Error("to send, name the module factory the proxy must come from: --module <address>");
+      console.error("  check that this is the module you mean; --send will ask for it with --module");
+    }
 
     const { transactions, feeShare, locked } = await commitTransactions(client, { token: getAddress(tokenArg), proxy, recipient });
     console.error(`fee share at the recipient: ${percent(feeShare)}; vested tokens still locked: ${locked}`);
@@ -561,20 +597,57 @@ epoch
 epoch
   .command("verify <file>")
   .description("work an epoch out again from the chain and compare it with a file and with what is published")
+  .option("--deal <address>", "the deal the epoch is, or is about to be, published by")
+  .option("--rewards <address>", "or: that deal's IndexHolderRewards contract")
+  .option("--proposal <id>", "with --deal: also hold the file to this proposal's root, blocks and totals")
   .option("--accept-exclusion <address...>", "an address the file leaves out beyond the deal's own rules, accepted as justified")
-  .action(async (path: string, opts: { acceptExclusion?: string[] }) => {
+  .action(async (path: string, opts: { deal?: string; rewards?: string; proposal?: string; acceptExclusion?: string[] }) => {
     const client = publicClient();
     const file = readEpochFile(path);
 
-    // Who is paid is decided by the deal's rules, read from the chain: nothing
-    // of that is taken on the file's word.
+    // The file names a rewards contract, and whoever built the file chose it. A
+    // made-up contract can state any token and any rules, so the contract to
+    // verify against has to come from the verifier.
+    if (!opts.deal && !opts.rewards) {
+      throw new Error("say which deal this epoch is for: --deal <address> (or --rewards <address>)");
+    }
+    const deal = opts.deal ? getAddress(opts.deal) : undefined;
+    const rewards = opts.rewards
+      ? getAddress(opts.rewards)
+      : getAddress(await client.readContract({ address: deal!, abi: dealAbi, functionName: "rewards" }));
+
     const result = await recomputeEpoch(file, client, transferLoader(client), {
+      rewards,
       acceptExclusions: opts.acceptExclusion?.map((a) => getAddress(a)),
     });
+    const problems = [...result.problems];
+
+    if (opts.proposal !== undefined) {
+      if (!deal) throw new Error("--proposal needs --deal");
+      const proposalAddress = await client.readContract({ address: deal, abi: dealAbi, functionName: "getProposal", args: [BigInt(opts.proposal)] });
+      const [typ, data] = await Promise.all([
+        client.readContract({ address: proposalAddress, abi: proposalAbi, functionName: "typ" }),
+        client.readContract({ address: proposalAddress, abi: proposalAbi, functionName: "data" }),
+      ]);
+      if (typ !== PROPOSAL.PUBLISH_EPOCH) problems.push(`proposal ${opts.proposal} does not publish an epoch`);
+      else {
+        const proposed = decodeEpochProposal(data);
+        const sameTotals =
+          proposed.totals.length === file.totals.length &&
+          proposed.totals.every((t) => file.totals.some((f) => f.token === t.token && BigInt(f.total) === t.total));
+        if (proposed.root.toLowerCase() !== file.root.toLowerCase()) problems.push(`proposal ${opts.proposal} is for root ${proposed.root}, not this file's`);
+        if (proposed.fromBlock !== BigInt(file.fromBlock) || proposed.toBlock !== BigInt(file.toBlock)) {
+          problems.push(`proposal ${opts.proposal} is for blocks ${proposed.fromBlock}..${proposed.toBlock}, the file for ${file.fromBlock}..${file.toBlock}`);
+        }
+        if (!sameTotals) problems.push(`proposal ${opts.proposal} sets other totals aside than the file states`);
+      }
+    }
+
+    console.log(`verified against rewards contract ${rewards}${deal ? `, of deal ${deal}` : ""}`);
     console.log(`recomputed root ${result.root}`);
     console.log(result.rootMatches ? "the same as the file's" : `NOT the file's (${file.root})`);
     for (const a of result.extraExclusions) console.log(`left out beyond the deal's rules: ${a}`);
-    for (const problem of result.problems) console.log(`PROBLEM: ${problem}`);
+    for (const problem of problems) console.log(`PROBLEM: ${problem}`);
 
     if (result.published.length === 0) console.log("this root is not published on-chain");
     const now = await chainNow(client);
@@ -582,8 +655,39 @@ epoch
       console.log(`published as epoch ${e.epochId} (${statusOf(e, now)}), blocks ${e.fromBlock}..${e.toBlock}`);
     }
 
-    console.log(result.matches ? "VERIFIED" : "NOT VERIFIED");
-    if (!result.matches) process.exitCode = 1;
+    const verified = result.rootMatches && problems.length === 0;
+    console.log(verified ? "VERIFIED" : "NOT VERIFIED");
+    if (!verified) process.exitCode = 1;
+  });
+
+epoch
+  .command("rebuild")
+  .description("build the allocation file of an epoch that is already published, from the chain alone: how a lost file is recovered")
+  .requiredOption("--rewards <address>", "the deal's IndexHolderRewards contract")
+  .requiredOption("--epoch <n>", "the epoch's number")
+  .option("--exclude <address...>", "addresses the epoch left out beyond the deal's own rules")
+  .option("--uri <uri>", "where the file will be published. {root} stands for the root", "")
+  .requiredOption("--out <file>", "where to write the epoch file")
+  .action(async (opts: { rewards: string; epoch: string; exclude?: string[]; uri: string; out: string }) => {
+    const client = publicClient();
+    const { file, published, matches } = await rebuildEpoch({
+      client,
+      rewards: getAddress(opts.rewards),
+      epochId: BigInt(opts.epoch),
+      loadTransfers: transferLoader(client),
+      exclude: opts.exclude?.map((a) => getAddress(a)),
+      uri: opts.uri,
+    });
+    console.log(`epoch ${opts.epoch} of ${file.rewards}, blocks ${file.fromBlock}..${file.toBlock}, ${file.holders} holders`);
+    if (!matches) {
+      // Not written: a file with another root proves nothing and claims nothing.
+      throw new Error(
+        `the allocations come out as root ${file.root}, the epoch was published with ${published}. ` +
+          "It was built with other holder rules: if it left addresses out, name them with --exclude",
+      );
+    }
+    writeFileSync(opts.out, JSON.stringify(file, null, 2) + "\n");
+    console.log(`root ${file.root}: the same as published. Written to ${opts.out}`);
   });
 
 epoch
@@ -761,8 +865,9 @@ program
   .requiredOption("--rewards <address>", "the index's IndexHolderRewards contract")
   .option("--file <path...>", "epoch files to claim from")
   .option("--api <url>", "or: base URL of the allocations API")
+  .option("--token <address>", "claim in this token only")
   .option("--send", "send the claim now; any account can, the holder is paid")
-  .action(async (accountArg: string, opts: { rewards: string; file?: string[]; api?: string; send?: boolean }) => {
+  .action(async (accountArg: string, opts: { rewards: string; file?: string[]; api?: string; token?: string; send?: boolean }) => {
     const client = publicClient();
     const account = getAddress(accountArg);
     const rewards = getAddress(opts.rewards);
@@ -771,6 +876,7 @@ program
     // Files are taken from wherever they come; each has to hash to its own
     // root, and the contract checks every proof again. One bad file is left
     // out, so it cannot hold back the claims from the good ones.
+    if (opts.file && opts.api) throw new Error("pass --file or --api, not both");
     const sources: { from: string; load: () => Promise<unknown> }[] = [];
     if (opts.file) {
       for (const path of opts.file) sources.push({ from: path, load: async () => JSON.parse(readFileSync(path, "utf8")) });
@@ -791,35 +897,82 @@ program
     }
 
     const files: EpochFile[] = [];
+    let skipped = 0;
     for (const source of sources) {
       try {
         const file = checkEpochFile(await source.load());
         if (file.rewards === rewards && file.chainId === chainId) files.push(file);
-        else console.error(`skipping ${source.from}: it is for another rewards contract or chain`);
+        else {
+          skipped++;
+          console.error(`skipping ${source.from}: it is for another rewards contract or chain`);
+        }
       } catch (error) {
+        skipped++;
         console.error(`skipping ${source.from}: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
-
-    const entries = await accountEntries(client, rewards, files, account);
-    if (entries.length === 0) console.log("nothing allocated to this account in these epochs");
-    for (const e of entries) {
-      const label = await tokenLabel(client, e.token);
-      const state = e.claimed ? "claimed" : e.status;
-      console.log(`  epoch ${e.epochId ?? "-"}  ${formatUnits(e.amount, label.decimals)} ${label.symbol}  ${state}`);
+    // A file that could not be used may hold something for this account: say so, and do not report success.
+    if (skipped > 0) {
+      console.error(`${skipped} of ${sources.length} file(s) could not be used; what they allocate is not shown`);
+      process.exitCode = 1;
     }
 
-    const { claims, transaction } = claimTransaction(rewards, chainId, account, entries);
+    const entries = await accountEntries(client, rewards, files, account);
+    if (entries.length === 0) console.log(skipped ? "nothing allocated to this account in the files that could be read" : "nothing allocated to this account in these epochs");
+    for (const e of entries) {
+      // A token that cannot say what it is called is still claimable: show the raw amount.
+      const label = await tokenLabel(client, e.token).catch(() => undefined);
+      const amount = label ? `${formatUnits(e.amount, label.decimals)} ${label.symbol}` : `${e.amount} of ${e.token}`;
+      const state = e.claimed ? "claimed" : e.status;
+      console.log(`  epoch ${e.epochId ?? "-"}  ${amount}  ${state}`);
+    }
+
+    const { claims, transaction, transactions } = claimTransaction(rewards, chainId, account, entries, {
+      token: opts.token ? getAddress(opts.token) : undefined,
+    });
     if (!transaction) {
       console.log("nothing to claim right now");
       return;
     }
     if (opts.send) {
-      await send(transaction.to, transaction.data, `claimed ${claims.length} allocation(s) for ${account}`);
+      await sendClaims(rewards, account, claims);
     } else {
-      console.log(JSON.stringify({ transaction }, null, 2));
+      // `transaction` is the first, or only, one; an account with more than a hundred claims needs them all.
+      console.log(JSON.stringify({ transaction, transactions }, null, 2));
     }
   });
+
+/**
+ * Sends claims in transactions of bounded size. A transaction is all or
+ * nothing, so when one cannot go through (a token that refuses to pay this
+ * account, a claim somebody else sent a moment ago), its claims are tried one
+ * by one: those that would be paid are sent, the others are named.
+ */
+async function sendClaims(rewards: Address, account: Address, claims: ClaimInput[]): Promise<void> {
+  const from = wallet().account.address;
+  const reader = publicClient();
+  const refusal = async (batch: ClaimInput[]): Promise<string | null> => {
+    try {
+      await reader.call({ account: from, to: rewards, data: encodeClaim(batch) });
+      return null;
+    } catch (error) {
+      const e = error as { shortMessage?: string; message?: string };
+      return e.shortMessage ?? e.message ?? String(error);
+    }
+  };
+
+  const { batches, leftOut } = await payableBatches(claims, refusal);
+  for (const batch of batches) {
+    await send(rewards, encodeClaim(batch), `claimed ${batch.length} allocation(s) for ${account}`);
+  }
+  for (const { claim, reason } of leftOut) {
+    console.error(`  left out: epoch ${claim.epochId}, token ${claim.token}: ${reason}`);
+  }
+  if (leftOut.length > 0) {
+    console.error(`${leftOut.length} allocation(s) could not be claimed now`);
+    process.exitCode = 1;
+  }
+}
 
 program.parseAsync().catch((error: unknown) => {
   let message = error instanceof Error ? error.message : String(error);
