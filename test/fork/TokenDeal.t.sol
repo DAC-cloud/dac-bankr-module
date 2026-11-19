@@ -699,6 +699,23 @@ contract TokenDealTest is TokenFixture {
         assertEq(rewards.budget(BBULL), budget);
     }
 
+    function test_create_needsTheDacsVeto_unlessTheProxyIsLocked() public {
+        TokenDealConfig memory c = proxyLaunchConfig(tokenAddr, address(proxy));
+        DealParams memory p = tokenDealParams(c);
+        p.vetoEnabled = false;
+        vm.expectRevert(BnkrRewardsDealBase.VetoRequired.selector);
+        vm.prank(agent);
+        dealManager.createDealProposal(p);
+
+        // With a locked proxy there is no handover to veto.
+        c.governance = lockedGovernance();
+        p = tokenDealParams(c);
+        p.vetoEnabled = false;
+        vm.prank(agent);
+        (,, address dealAddr,) = dealManager.createDealProposal(p);
+        assertTrue(BnkrTokenDeal(dealAddr).rolesLocked());
+    }
+
     function test_create_refusesNoWaitOrOneThatCannotFit() public {
         // The kernel lets a passed proposal be executed for one day here.
         uint256 window = dac.getVotingConfig().executionValidityDuration;

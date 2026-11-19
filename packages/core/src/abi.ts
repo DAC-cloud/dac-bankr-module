@@ -145,6 +145,8 @@ export const feeProxyAbi = parseAbi([
 export const moduleAbi = parseAbi([
   "function createFeeProxy() returns (address proxy)",
   "function isFeeProxy(address proxy) view returns (bool)",
+  "function dealGovernanceFactory() view returns (address)",
+  "function moduleId() view returns (bytes32)",
   "event FeeProxyCreated(address indexed proxy, address indexed creator)",
 ]);
 
@@ -170,6 +172,8 @@ export const dacAbi = parseAbi([
   "function getAssetController() view returns (address)",
   "function getMainToken() view returns (address)",
   "function getDealManager() view returns (address)",
+  "struct VotingConfig { uint256 quorumPercent; uint256 blockingPercent; uint256 highQuorumPercent; uint256 duration; uint256 qualification; uint256 executionValidityDuration; }",
+  "function getVotingConfig() view returns (VotingConfig config)",
 ]);
 
 /** The kernel's DealManager and DealCell: what it takes to check that a deal is listed in a DAC. */

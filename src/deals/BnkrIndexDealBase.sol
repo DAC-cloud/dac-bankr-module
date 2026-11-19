@@ -96,6 +96,7 @@ abstract contract BnkrIndexDealBase is BnkrRewardsDealBase {
     event Invested(uint256 usdcIn, uint256 sharesOut);
     event InvestmentDeferred(uint256 usdcPending);
     event InvestmentReturned(uint256 shares);
+    event InvestmentReturnFailed(uint256 shares);
     event RebalanceProposed(uint64 indexed planId);
     event PlanCancelled();
     event ModeRequested(ModeConfig mode);
@@ -149,7 +150,7 @@ abstract contract BnkrIndexDealBase is BnkrRewardsDealBase {
             DACErrorsLib.ConfigMismatchParams()
         );
         investToleranceBps = rc.investToleranceBps;
-        _setUpGovernance(terms, voting);
+        _setUpGovernance(terms, voting, params.vetoEnabled);
 
         IndexHolderRewards r = _setUpRewards(vault, rc.holderFeeShareBps, rc.claimDelay);
 
@@ -303,9 +304,16 @@ abstract contract BnkrIndexDealBase is BnkrRewardsDealBase {
         if (shares > 0 && block.timestamp > seedUnlockAt) {
             investedShares = 0;
             IERC20(vault).forceApprove(dealCell, shares);
-            IDealCellAdapter(dealCell).transferCapital(vault, shares);
-
-            emit InvestmentReturned(shares);
+            // The kernel returns every funding token in a call of its own, so
+            // that one which cannot move does not hold the others. The same
+            // goes for the shares: if they cannot move now they stay counted,
+            // and go back the next time capital is withdrawn.
+            try IDealCellAdapter(dealCell).transferCapital(vault, shares) {
+                emit InvestmentReturned(shares);
+            } catch {
+                investedShares = shares;
+                emit InvestmentReturnFailed(shares);
+            }
         }
     }
 

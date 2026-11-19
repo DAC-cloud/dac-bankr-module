@@ -29,6 +29,7 @@ import {BnkrIndexDealBase} from "../../src/deals/BnkrIndexDealBase.sol";
 import {BnkrRewardsDealBase} from "../../src/deals/BnkrRewardsDealBase.sol";
 import {BnkrIndexManagerDeal} from "../../src/deals/BnkrIndexManagerDeal.sol";
 import {IndexHolderRewards} from "../../src/rewards/IndexHolderRewards.sol";
+import {TimeUnlockEvaluator} from "../../src/evaluators/TimeUnlockEvaluator.sol";
 import {Merkle} from "../base/Merkle.sol";
 
 /// @notice The existing-index deal against live Bankr contracts: a founder creates
@@ -769,6 +770,25 @@ contract ManagerDealTest is BnkrFixture {
         dealManager.createDealProposal(p);
     }
 
+    function test_create_needsTheDacsVeto_unlessTheRolesAreLocked() public {
+        // The wait before a handover is the DAC's time to veto it. In a deal
+        // the DAC cannot veto, it would be a wait for nothing.
+        AttachConfig memory c = _attachConfig();
+        DealParams memory p = dealParams(BnkrDealType.BNKR_INDEX_MANAGER, abi.encode(c), 0);
+        p.vetoEnabled = false;
+        vm.expectRevert(BnkrRewardsDealBase.VetoRequired.selector);
+        vm.prank(agent);
+        dealManager.createDealProposal(p);
+
+        // With locked roles there is no handover to veto.
+        c.governance = lockedGovernance();
+        p = dealParams(BnkrDealType.BNKR_INDEX_MANAGER, abi.encode(c), 0);
+        p.vetoEnabled = false;
+        vm.prank(agent);
+        (,, address dealAddr,) = dealManager.createDealProposal(p);
+        assertTrue(BnkrIndexManagerDeal(dealAddr).rolesLocked());
+    }
+
     /*//////////////////////////////////////////////////////////////
                                LOCKED ROLES
     //////////////////////////////////////////////////////////////*/
@@ -789,6 +809,38 @@ contract ManagerDealTest is BnkrFixture {
         stakeToDeal(agent, h.dealCell, 10_000);
         _handOver();
         _activate();
+    }
+
+    function test_theAgentsRewardsUnlockFromTheDacsApproval_notFromTheProposal() public {
+        AttachConfig memory c = _attachConfig();
+        DealParams memory params = dealParams(BnkrDealType.BNKR_INDEX_MANAGER, abi.encode(c), 0);
+        params.evaluatorModuleFactory = address(module);
+        params.evaluatorSelector = BnkrEvaluatorType.TIME_UNLOCK;
+        params.evaluatorConfig = abi.encode(
+            TimeUnlockConfig({start: 0, cliff: 0, duration: 30 days, rewardShare: 1e18, closeWhenDone: false})
+        );
+        h = createDeal(params);
+        deal_ = BnkrIndexManagerDeal(h.dealAddr);
+        stakeToDeal(agent, h.dealCell, 10_000);
+        _handOver();
+        TimeUnlockEvaluator evaluator = TimeUnlockEvaluator(h.evaluatorAddr);
+
+        // The DAC takes five days to approve. Nothing has unlocked by then.
+        vm.warp(block.timestamp + 5 days);
+        assertEq(evaluator.start(), 0);
+        assertEq(evaluator.vested(), 0);
+        _activate();
+
+        assertEq(evaluator.start(), IDealCell(h.dealCell).approvedAt());
+        assertEq(evaluator.start(), block.timestamp);
+        assertEq(evaluator.vested(), 0, "five days of voting earned nothing");
+
+        vm.warp(block.timestamp + 15 days);
+        vm.prank(agent);
+        dealManager.evaluateDeal(h.dealId, 0);
+        assertEq(
+            IDealCell(h.dealCell).rewardsConvertedPct(), 0.5e18, "half the time since the approval, half the rewards"
+        );
     }
 
     function _close() internal {
@@ -1167,6 +1219,36 @@ contract ManagerDealTest is BnkrFixture {
         assertEq(IERC20(vault).balanceOf(address(deal_)), 0);
         // Still the index's manager.
         assertEq(REBALANCER.rebalancerOf(vault), address(deal_));
+    }
+
+    function test_withdrawCapital_sharesThatCannotMoveDoNotHoldUpTheFunding() public {
+        _activeDeal(500e6);
+        uint256 shares = deal_.investedShares();
+        address treasury = dac.getAssetController();
+        // Funding the deal never invested.
+        deal(address(USDC), address(deal_), 40e6);
+        uint256 usdcBefore = USDC.balanceOf(treasury);
+
+        // The index's shares cannot be moved for now.
+        vm.mockCallRevert(vault, abi.encodeWithSelector(IERC20.transferFrom.selector), "frozen");
+        vm.warp(IDealCell(h.dealCell).dealDeadline() + 1);
+        vm.expectEmit(address(deal_));
+        emit BnkrIndexDealBase.InvestmentReturnFailed(shares);
+        vm.prank(agent);
+        IDealCellAdapter(h.dealCell).withdrawCapital();
+
+        assertEq(USDC.balanceOf(treasury), usdcBefore + 40e6, "the funding token went home");
+        assertEq(deal_.investedShares(), shares, "the shares are still counted");
+        assertEq(IERC20(vault).balanceOf(address(deal_)), shares);
+        assertEq(IERC20(vault).balanceOf(treasury), 0);
+
+        // Once they can move, the same call sends them after.
+        vm.clearMockedCalls();
+        vm.prank(agent);
+        IDealCellAdapter(h.dealCell).withdrawCapital();
+        assertEq(IERC20(vault).balanceOf(treasury), shares);
+        assertEq(IDealCell(h.dealCell).getReturnedCapital(vault), shares);
+        assertEq(deal_.investedShares(), 0);
     }
 
     /*//////////////////////////////////////////////////////////////

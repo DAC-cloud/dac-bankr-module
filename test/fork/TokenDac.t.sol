@@ -103,7 +103,9 @@ contract TokenDacTest is TokenFixture {
                 fallbackDuration: 3 days,
                 blockingOnAllProposals: false,
                 blockingOnHighQuorum: true,
-                oraclePrimaryEnabled: false
+                oraclePrimaryEnabled: false,
+                voteRetentionPercent: 0,
+                voteLockDuration: 0
             })
         });
 

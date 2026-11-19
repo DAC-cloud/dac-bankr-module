@@ -195,7 +195,9 @@ contract E2ETokenFork is Script, Deployers {
                 fallbackDuration: 3 days,
                 blockingOnAllProposals: false,
                 blockingOnHighQuorum: true,
-                oraclePrimaryEnabled: false
+                oraclePrimaryEnabled: false,
+                voteRetentionPercent: 0,
+                voteLockDuration: 0
             })
         });
 

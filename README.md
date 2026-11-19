@@ -23,14 +23,14 @@ A [DAC.cloud](https://dac.cloud) module that puts a Bankr index, and the tokens 
 - `BnkrTokenDeal` takes over a Bankr token's creator income through a `BnkrFeeProxy`. It attaches inside the DAC's approval, and only if the proxy then holds what the terms promise. Trading fees are split between the token's holders and the DAC treasury; vested tokens go to the treasury whole.
 - `BnkrFeeProxy` is the address a token is launched to before any DAC exists. It passes everything it earns to its owner: the creator at first, later the deal of the DAC the creator named.
 - `IndexHolderRewards` holds the holders' budget and pays it out by Merkle epochs. Anything sent to it is budget. Each epoch covers the blocks since the previous one and names them, so a proposal made for other blocks is refused; it sets its amounts aside, and can never pay more than that. Claims open after a challenge window and pay the holder whoever sends the transaction; a claim that was paid already is passed over, so a batch does not fail because somebody else sent one of its claims first.
-- `TimeUnlockEvaluator` unlocks a deal's rewards with time alone (cliff, then linear).
+- `TimeUnlockEvaluator` unlocks a deal's rewards with time alone (cliff, then linear). Its clock starts when the DAC approves the deal, not when the deal is proposed: the days a deal is voted on earn nothing.
 - `BnkrIndexModuleFactory`, `BnkrIndexProposalFactory` wire the three deal kinds, the evaluator and the quorum rules into the kernel. The factory also creates the fee proxies, so a deal can tell a genuine one.
 
 Staked agents act through typed proposals (`BnkrProposalType`). The DAC itself can cancel a plan or an epoch, publish an epoch, or move the roles or the proxy out, with `DEAL_MESSAGE` kinds (`BnkrDealMessage`): none of that depends on a deal still having agents.
 
 Handing an index's roles, or a token's fee proxy, to somebody else cannot be undone: Bankr has no way back. Two terms guard that step, and every deal states them when it is created (`GovernanceTerms`):
 
-- **`executionDelay`.** A proposal that hands a role or the proxy on (`SET_FEE_RECIPIENT`, `TRANSFER_REBALANCER`, `TRANSFER_PROXY`) waits this long, from the vote that passed it, before it can be executed. That is the DAC's time to veto it (`CAST_VETO_DEAL`, on a deal created with `vetoEnabled`). It is never zero and at most half of the deal's execution window, so a proposal that has waited can still be executed. Nothing else waits: rebalances, the mode, the holders' share, reward epochs and funding are executable as soon as they have passed. A later proposal or the DAC can put most of that right; moving the deal's idle funds into the holders' budget (`FUND_REWARDS`) cannot be undone, though it can only ever reach the holders.
+- **`executionDelay`.** A proposal that hands a role or the proxy on (`SET_FEE_RECIPIENT`, `TRANSFER_REBALANCER`, `TRANSFER_PROXY`) waits this long, from the vote that passed it, before it can be executed. That is the DAC's time to veto it (`CAST_VETO_DEAL`). The kernel gives the DAC that veto only in a deal created with `vetoEnabled`, so the module refuses to create a deal that can hand its roles on without it. The wait is never zero and at most half of the deal's execution window, so a proposal that has waited can still be executed. Nothing else waits: rebalances, the mode, the holders' share, reward epochs and funding are executable as soon as they have passed. A later proposal or the DAC can put most of that right; moving the deal's idle funds into the holders' budget (`FUND_REWARDS`) cannot be undone, though it can only ever reach the holders.
 - **`lockRoles`.** A deal created with this option can never hand its roles, or its fee proxy, to anybody: its agents have no such proposal and the DAC no such message. Once the kernel has closed the deal, anyone can send them back where they came from (`bnkr-index reclaim <deal>`): the index to whoever handed it over, the proxy, as good as new, to whoever held it before. The deal then manages nothing more, but its holders' rewards go on: the DAC, and agents who stayed, still publish and cancel epochs.
 
 ## Requirements
@@ -42,6 +42,7 @@ Handing an index's roles, or a token's fee proxy, to somebody else cannot be und
   git submodule update --init
   ```
 - **Node 22+ and pnpm** for the TypeScript packages.
+- **Docker**, only for the allocations API's tests on PostgreSQL, its container image and the full-stack run.
 - **`BASE_RPC_URL`**: an archive-capable Base RPC. With an Alchemy URL the tooling reads transfer history through `alchemy_getAssetTransfers`; with any other RPC it falls back to `eth_getLogs`. `.env.example` lists every variable the repository reads.
 
 ## Running
@@ -51,12 +52,22 @@ export BASE_RPC_URL=...
 
 forge test                 # contracts: unit tests + fork tests at a pinned Base block
 pnpm install
-pnpm test                  # TypeScript; also rewrites test/fixtures/epoch.json, which a Forge test reads
+pnpm test                  # TypeScript; also checks the fixtures the Forge tests read (UPDATE_FIXTURES=1 rewrites them)
 ./script/e2e-fork.sh       # an index deal, as real transactions on a local anvil fork
 ./script/e2e-token-fork.sh # a token launch, its community's DAC and the token deal, likewise
+./script/e2e-fullstack.sh  # the same product through the whole DAC.cloud stack; see below
 ```
 
-`e2e-fork.sh` needs live stock prices, so run it during the US market session. `e2e-token-fork.sh` uses a crypto index and runs at any time.
+The allocations API's tests run on its PostgreSQL store as well when given a database, each test file in a schema of its own:
+
+```bash
+docker run -d --name pg-test -e POSTGRES_PASSWORD=test -p 127.0.0.1:55432:5432 postgres:16-alpine
+TEST_DATABASE_URL=postgres://postgres:test@127.0.0.1:55432/postgres pnpm test
+```
+
+Bankr's indexes trade only while every asset in them has a fresh price; for an index of stocks that is the US market session. The end-to-end scripts check this first and say so. To run them at any other time, fork a block from inside a session: `E2E_FORK_BLOCK=<number> ./script/e2e-fork.sh`. Chain time in these runs moves by the script's own steps, so a slow machine gets the same run as a fast one.
+
+`e2e-fullstack.sh` runs the token product with everything DAC.cloud around it on one fork: the kernel deployed by its own script, this module by `Deploy.s.sol`, DAC.cloud's indexer and backend, the DAC core CLI for every step of governance (creating the DAC and the deal, voting, the DAC's veto of a handover, evaluation), and this module's CLI and allocations API for the rest. It needs Docker and checkouts of `dac-cloud-indexer`, `dac-cloud-backend` and `dac-cloud-sdk` beside this repository. Everything it starts has names and ports of its own and is removed at the end.
 
 ## Deploying
 
@@ -67,7 +78,7 @@ CORE_MODULE=<the kernel's core module factory> \
   forge script script/Deploy.s.sol --rpc-url base --broadcast --private-key <deployer key>
 ```
 
-It deploys the three deal implementations, the proposal factory, the rewards factory and the module factory, prints the addresses and writes them to `deployments/base.json`. Nothing it deploys has an owner or can be upgraded. A DAC starts using the module by approving the module factory with an `ADD_MODULE` proposal.
+It deploys the three deal implementations, the proposal factory, the rewards factory and the module factory, prints the addresses and writes them to `deployments/base.json` (`DEPLOYMENT_FILE` names another file, for a run against a fork). Build with the kernel's compiler settings, which `foundry.toml` follows: the deals inherit the kernel's contracts. Nothing it deploys has an owner or can be upgraded. A DAC starts using the module by approving the module factory with an `ADD_MODULE` proposal.
 
 ## A token paired with an index
 
@@ -84,10 +95,16 @@ PRIVATE_KEY=... pnpm bnkr-index token proxy collect <proxy> <token>
 # 2. The DAC is created on the token (the kernel's existing-token flow). The creator names it.
 PRIVATE_KEY=... pnpm bnkr-index token proxy allow <proxy> <dac>
 
-# 3. An agent proposes a BNKR_TOKEN deal; the DAC's approval takes the proxy over.
-#    From then on anyone can have the deal collect and pass the income on.
+# 3. An agent proposes a BNKR_TOKEN deal: this CLI writes its terms, the DAC core CLI creates it.
+pnpm bnkr-index deal-file token --module <module factory> --dac <dac> --name "..." \
+  --token <token> --proxy <proxy> --vesting-locked <tokens> --holder-fee-share 2000 \
+  --execution-delay 21600 --rewards-limit <main tokens> --unlock-days 60 --out deal.json
+dac deal create deal.json --dac <dac>
+
+# 4. The DAC's approval takes the proxy over. From then on anyone can have the deal
+#    collect and pass the income on.
 PRIVATE_KEY=... pnpm bnkr-index token claim <deal>
-pnpm bnkr-index deal <deal>
+pnpm bnkr-index deal <deal> --dac <dac>
 ```
 
 Where the income goes:
@@ -115,6 +132,34 @@ Things to know before using a proxy:
 - **Who can move the proxy on is a term of the deal.** Without `lockRoles`, the DAC can with a `DEAL_MESSAGE` proposal (`TRANSFER_PROXY`), and so can the deal's agents, whose proposal waits the deal's execution delay first: to a deal that follows, or to any address. With `lockRoles` nobody can; the proxy goes back to whoever held it before, once the kernel has closed the deal.
 - **Write the vesting term for the day of the approval.** `vestingLocked` is what must not have vested yet when the deal activates. Vesting runs with time, so name what will be left once the vote is over; terms that already cannot be met are refused when the deal is proposed.
 - **The deal checks the pool, not the launch.** It requires a locked pool quoted in a Bankr index. A token launched outside Bankr's standard configuration can be built so that its pool leaves the locked state later, which ends the fee income (vested tokens keep coming). Look at how a token was launched before voting on it.
+
+## With the DAC core CLI
+
+DACs, deals and votes are DAC.cloud's, and its CLI (`dac`, from `dac-cloud-sdk`) drives them. It knows the kernel's own deal kinds and proposal types; for a module's it takes them already encoded. This CLI writes those files:
+
+```bash
+# A deal of any of the three kinds, as the file `dac deal create` takes.
+pnpm bnkr-index deal-file token|manager|index --module <module factory> --dac <dac> ... --out deal.json
+dac deal create deal.json --dac <dac>
+
+# Any staked-agent proposal of the module, as the file `dac deal propose` takes (--raw, on every propose command).
+pnpm bnkr-index epoch propose epoch.json --deal <deal> --raw proposal.json
+dac deal propose <type> --input proposal.json --deal <deal>      # the command line is printed for you
+dac deal vote proposal <id> true --deal <deal>
+dac deal execute <id> --deal <deal>
+
+# The DAC's veto of a deal proposal, inside the wait a handover has to observe.
+dac propose challenge-deal <deal number> <deal proposal id> --dac <dac>
+```
+
+`deal-file` reads what it can from the chain (the proposal factory, the index a token is quoted in, the fee share a proxy holds, an index's fee terms and components as they are now) and counts deadlines from the chain's clock. It always asks for the DAC's veto: the DAC CLI's own default leaves it off, and the module then refuses any deal whose roles are not locked.
+
+Two things to know about transactions that pass through the kernel:
+
+- **Let the wallet estimate gas.** Where a deal is approved or closed the kernel wants a million of gas in hand for each module hook, however little the hook uses. `eth_estimateGas` finds that; a limit set from the gas a simulation used does not, and the transaction fails with `InsufficientGas`. `forge script --broadcast` does the latter: give such a call `--gas-estimate-multiplier`.
+- **Voting opens the second after a proposal is created.** A vote sent in the same second fails with `VotingNotStarted`; send it again.
+
+`bnkr-index` names the module's and the kernel's contract errors when a call is refused. The DAC CLI shows a module's as four bytes: `0x311615c9` is `ExecutionDelayNotPassed`, and `bnkr-index proposal execute <deal> <id>` says when the wait ends.
 
 ## Holder rewards, step by step
 
@@ -201,7 +246,10 @@ This repository doubles as a worked example of a DAC.cloud module that governs a
 - **Controlled contracts.** Anything that holds main token on the way to somebody else is registered with `_registerRelatedContract`, so it neither votes nor counts as votable supply.
 - **A factory that implements `IModuleFactory` itself** when it has to know who is asking for a deal (`BnkrIndexModuleFactory`), and a linked library when a deal outgrows the contract size limit (`BnkrIndexLib`).
 - **A wait before execution, for what cannot be undone.** The kernel lets a passed proposal be executed at once, which is right for day-to-day management. `BnkrRewardsDealBase` makes the few irreversible types wait without getting in the kernel's way: the check sits in `_executeModuleManagementProposal`, so an early call reverts as a whole and the proposal stays executable; the wait runs from the proposal's `resolutionTime`, which the kernel sets in the vote that passes it; and the wait is kept to half of `executionValidityDuration`, checked when the deal is created and again in `_afterCreateProposal`, so nothing can expire while it waits.
-- **One wiring for tests and scripts** (`script/common/Deployers.sol`), fork tests against the live protocol at a pinned block, and an end-to-end script that sends every step as a real transaction.
+- **Hooks that cannot hold the kernel up.** The kernel returns each funding token in a call of its own and closes a deal whatever its close hook does. A module should do the same with what it moves in a hook: `_beforeWithdrawCapital` sends the DAC's index shares home inside `try`/`catch`, keeps them counted if they cannot move, and sends them after on the next call. Giving the roles back when a deal ends is a call of its own (`reclaim`), not a close hook.
+- **An evaluator that measures from the approval.** `TimeUnlockEvaluator` reads `IDealCell.approvedAt()` at every evaluation, so the days a deal is voted on earn nothing and an evaluator added to a live deal starts when it is created.
+- **Terms the DAC.cloud tooling can carry.** The DAC core CLI creates a third-party deal from a selector and pre-encoded terms. `packages/core/src/deals.ts` encodes them, and a test on each side of a shared fixture (`deals.test.ts`, `DealFixture.t.sol`) fails when a struct changes on one side only.
+- **One wiring for tests and scripts** (`script/common/Deployers.sol`), fork tests against the live protocol at a pinned block, end-to-end scripts that send every step as a real transaction, and one that runs the module inside the whole DAC.cloud stack (`e2e-fullstack.sh`).
 
 ## Security and status
 

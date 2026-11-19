@@ -1,14 +1,33 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { decodeFunctionData } from "viem";
 import { rewardsAbi } from "@dac-cloud/bankr-index-core";
 import { createApp } from "../src/app.ts";
-import { MemoryStore } from "../src/store.ts";
+import { MemoryStore, type EpochStore } from "../src/store.ts";
 import { ALICE, BOB, CHAIN_ID, epochFile, FakeChain, MAIN, REWARDS, USDC } from "./fixtures.ts";
+import { isolatedStore } from "./pg.ts";
 
 const TOKEN = "upload-secret-for-tests";
 const base = `/v1/${CHAIN_ID}/${REWARDS}`;
 
-describe("allocations API", () => {
+// The whole API is tested on the store a deployment uses as well as on the one
+// in memory: TEST_DATABASE_URL=postgres://... pnpm test
+const databaseUrl = process.env.TEST_DATABASE_URL;
+
+describe.each(databaseUrl ? ["memory", "postgres"] : ["memory"])("allocations API, %s store", (kind) => {
+  let database: Awaited<ReturnType<typeof isolatedStore>> | undefined;
+  beforeAll(async () => {
+    if (kind === "postgres") database = await isolatedStore(databaseUrl!, "api_test");
+  });
+  afterAll(async () => {
+    await database?.close();
+  });
+  /** An empty store of the kind under test. */
+  const emptyStore = async (): Promise<EpochStore> => {
+    if (!database) return new MemoryStore();
+    await database.reset();
+    return database.store;
+  };
+
   let chain: FakeChain;
   let app: ReturnType<typeof createApp>;
   let now: number;
@@ -29,11 +48,11 @@ describe("allocations API", () => {
     });
   const error = async (response: Response) => ((await response.json()) as { error: string }).error;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     chain = new FakeChain();
     now = 1_000;
     app = createApp({
-      store: new MemoryStore(),
+      store: await emptyStore(),
       clientFor: (id) => (id === CHAIN_ID ? chain.client() : undefined),
       uploadToken: TOKEN,
       now: () => now,
@@ -378,7 +397,7 @@ describe("allocations API", () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     vi.useFakeTimers({ now: 1_000_000 });
     try {
-      const cached = createApp({ store: new MemoryStore(), clientFor: () => chain.client(), uploadToken: TOKEN, now: () => now, epochsTtl: 5_000 });
+      const cached = createApp({ store: await emptyStore(), clientFor: () => chain.client(), uploadToken: TOKEN, now: () => now, epochsTtl: 5_000 });
       const post = (file: unknown) =>
         cached.request(`${base}/epochs`, {
           method: "POST",
@@ -408,7 +427,7 @@ describe("allocations API", () => {
 
   it("reads a contract's epochs once for requests that arrive together", async () => {
     const cached = createApp({
-      store: new MemoryStore(),
+      store: await emptyStore(),
       clientFor: () => chain.client(),
       uploadToken: TOKEN,
       now: () => now,

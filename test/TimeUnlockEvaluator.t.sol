@@ -8,10 +8,12 @@ import {TimeUnlockEvaluator} from "../src/evaluators/TimeUnlockEvaluator.sol";
 import {TimeUnlockConfig} from "../src/BnkrIndexTypes.sol";
 
 /// @dev Stands in for the DAC cell (it names the deal manager) and the deal cell
-///      (it reports how much of the rewards has been converted).
+///      (it reports when the DAC approved the deal and how much of the rewards
+///      has been converted).
 contract KernelStub {
     address public getDealManager;
     uint256 public rewardsConvertedPct;
+    uint256 public approvedAt;
 
     constructor(address manager) {
         getDealManager = manager;
@@ -19,6 +21,10 @@ contract KernelStub {
 
     function setConverted(uint256 pct) external {
         rewardsConvertedPct = pct;
+    }
+
+    function approve() external {
+        approvedAt = block.timestamp;
     }
 }
 
@@ -33,7 +39,17 @@ contract TimeUnlockEvaluatorTest is Test {
         kernel = new KernelStub(manager);
     }
 
+    /// @dev A deal the DAC approves in the second it is proposed, so that `t0` is
+    ///      the start in the tests that are not about the approval.
     function _deploy(uint64 start, uint64 cliff, uint64 duration, uint256 share, bool close)
+        internal
+        returns (TimeUnlockEvaluator e)
+    {
+        e = _deployUnapproved(start, cliff, duration, share, close);
+        kernel.approve();
+    }
+
+    function _deployUnapproved(uint64 start, uint64 cliff, uint64 duration, uint256 share, bool close)
         internal
         returns (TimeUnlockEvaluator)
     {
@@ -111,6 +127,59 @@ contract TimeUnlockEvaluatorTest is Test {
         vm.warp(t0 + 5 days);
         assertEq(e.vested(), 0);
         vm.warp(start + 5 days);
+        assertEq(e.vested(), 0.5e18);
+    }
+
+    function test_nothingUnlocksBeforeTheDacApprovesTheDeal() public {
+        TimeUnlockEvaluator e = _deployUnapproved(0, 0, 10 days, 1e18, true);
+
+        // However long the DAC takes to vote, and whatever start the terms named.
+        vm.warp(t0 + 400 days);
+        assertEq(e.start(), 0);
+        assertEq(e.cliffAt(), 0);
+        assertEq(e.endAt(), 0);
+        assertEq(e.vested(), 0);
+        assertEq(_evaluate(e).length, 0, "no unlock and no close");
+    }
+
+    function test_theClockStartsAtTheApproval_notAtTheProposal() public {
+        TimeUnlockEvaluator e = _deployUnapproved(0, 10 days, 100 days, 1e18, false);
+
+        // The DAC votes for a week. That week earns nothing.
+        vm.warp(t0 + 7 days);
+        kernel.approve();
+        assertEq(e.start(), t0 + 7 days);
+        assertEq(e.cliffAt(), t0 + 17 days);
+        assertEq(e.endAt(), t0 + 107 days);
+
+        vm.warp(t0 + 7 days + 10 days - 1);
+        assertEq(e.vested(), 0, "the cliff counts from the approval too");
+        vm.warp(t0 + 7 days + 25 days);
+        assertEq(_evaluate(e)[0].percent, 0.25e18);
+        vm.warp(t0 + 7 days + 100 days);
+        assertEq(_evaluate(e)[0].percent, 0.75e18);
+    }
+
+    function test_aStartNamedInTheTerms_isMovedToTheApprovalIfItCameFirst() public {
+        // The terms name a start three days out; the DAC approves after seven.
+        TimeUnlockEvaluator e = _deployUnapproved(uint64(t0 + 3 days), 0, 10 days, 1e18, false);
+        vm.warp(t0 + 7 days);
+        kernel.approve();
+
+        assertEq(e.start(), t0 + 7 days);
+        vm.warp(t0 + 12 days);
+        assertEq(e.vested(), 0.5e18);
+    }
+
+    function test_anEvaluatorAddedToALiveDeal_startsWhenItIsCreated() public {
+        // The deal was approved long ago.
+        kernel.approve();
+        vm.warp(t0 + 200 days);
+        TimeUnlockEvaluator e = _deployUnapproved(0, 0, 10 days, 1e18, false);
+
+        assertEq(e.start(), t0 + 200 days, "not at the old approval");
+        assertEq(e.vested(), 0);
+        vm.warp(t0 + 205 days);
         assertEq(e.vested(), 0.5e18);
     }
 

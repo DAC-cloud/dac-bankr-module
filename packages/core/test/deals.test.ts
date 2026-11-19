@@ -1,0 +1,157 @@
+import { describe, expect, it } from "vitest";
+import { zeroAddress, type Address } from "viem";
+import {
+  DEAL_KIND,
+  EVALUATOR_KIND,
+  dealFile,
+  encodeAttachConfig,
+  encodeCreateConfig,
+  encodeTimeUnlockConfig,
+  encodeTokenDealConfig,
+  proposals,
+  rawProposalFile,
+  type AttachConfig,
+  type CreateConfig,
+  type TimeUnlockConfig,
+  type TokenDealConfig,
+} from "../src/index.ts";
+import { fixture } from "./fixture.ts";
+
+const address = (n: number) => `0x${n.toString(16).padStart(40, "0")}` as Address;
+
+// Every field its own value, so that two fields swapped cannot pass.
+const token: TokenDealConfig = {
+  token: address(0xa1),
+  proxy: address(0xa2),
+  index: address(0xa3),
+  feeShare: 950_000_000_000_000_000n,
+  vestingRecipient: address(0xa4),
+  vestingLocked: 15_000_000_000n * 10n ** 18n,
+  holderFeeShareBps: 2_000,
+  claimDelay: 3_600n,
+  governance: { executionDelay: 21_600n, lockRoles: false },
+};
+
+const attach: AttachConfig = {
+  vault: address(0xb1),
+  currentRebalancer: address(0xb2),
+  requireFeeRecipient: true,
+  expectedFeeBps: 50,
+  expectedCreatorShareBps: 6_000,
+  expectedComponents: [address(0xc1), address(0xc2), address(0xc3)],
+  rewards: { holderFeeShareBps: 2_500, investToleranceBps: 300, claimDelay: 86_400n },
+  governance: { executionDelay: 0n, lockRoles: true },
+};
+
+const create: CreateConfig = {
+  name: "DAC Stocks Index",
+  symbol: "DACX",
+  components: [address(0xd1), address(0xd2)],
+  weightsBps: [6_000, 4_000],
+  feeBps: 50,
+  holderShareBps: 0,
+  deadMintAmount: 1_000_000n,
+  creatorBuyAmount: 150_000_000n,
+  creatorBuyMinShares: 148n * 10n ** 18n,
+  salt: `0x${"5a".repeat(32)}`,
+  sponsor: address(0xd3),
+  rewards: { holderFeeShareBps: 1_000, investToleranceBps: 150, claimDelay: 7_200n },
+  governance: { executionDelay: 43_200n, lockRoles: false },
+};
+
+const unlock: TimeUnlockConfig = {
+  start: 1_800_000_000n,
+  cliff: 2_592_000n,
+  duration: 31_536_000n,
+  rewardShare: 900_000_000_000_000_000n,
+  closeWhenDone: true,
+};
+
+const strings = (value: unknown): unknown =>
+  typeof value === "bigint"
+    ? value.toString()
+    : Array.isArray(value)
+      ? value.map(strings)
+      : value && typeof value === "object"
+        ? Object.fromEntries(Object.entries(value).map(([k, v]) => [k, strings(v)]))
+        : value;
+
+describe("deal terms for the DAC core CLI", () => {
+  it("keeps the fixture the Forge test decodes into the contracts' own structs", () => {
+    fixture("deals.json", {
+      kinds: DEAL_KIND,
+      evaluators: EVALUATOR_KIND,
+      token: { config: strings(token), encoded: encodeTokenDealConfig(token) },
+      attach: { config: strings(attach), encoded: encodeAttachConfig(attach) },
+      create: { config: strings(create), encoded: encodeCreateConfig(create) },
+      unlock: { config: strings(unlock), encoded: encodeTimeUnlockConfig(unlock) },
+    });
+  });
+
+  it("refuses an index whose components and weights do not pair up", () => {
+    expect(() => encodeCreateConfig({ ...create, weightsBps: [10_000] })).toThrow(/weight/);
+  });
+
+  it("writes a deal file the DAC core CLI takes as it is", () => {
+    const file = dealFile("token", encodeTokenDealConfig(token), {
+      name: "Community token",
+      description: "The token's income, run by its holders",
+      module: address(0xe1),
+      governanceFactory: address(0xe2),
+      fundingToken: address(0xe3),
+      fundingAmount: 0n,
+      rewardsLimit: 1_000_000n * 10n ** 18n,
+      dealRewardPoolPercent: 10n ** 17n,
+      approveDeadline: 1_800_000_000n,
+      evaluationDeadline: 1_805_000_000n,
+      dealDeadline: 1_830_000_000n,
+      evaluator: { selector: EVALUATOR_KIND.timeUnlock, config: encodeTimeUnlockConfig(unlock), module: address(0xe1) },
+    });
+
+    // The fields of the DAC CLI's deal file schema (dac-cloud-sdk, `dac deal create`).
+    expect(Object.keys(file).sort()).toEqual(
+      [
+        "agentsLimit",
+        "approveDeadline",
+        "dealConfig",
+        "dealDeadline",
+        "dealKind",
+        "dealRewardPoolPercent",
+        "description",
+        "evaluationDeadline",
+        "evaluatorConfig",
+        "evaluatorModuleFactory",
+        "evaluatorSelector",
+        "fundingAmount",
+        "fundingToken",
+        "governanceFactory",
+        "linkHash",
+        "minimalStake",
+        "moduleFactory",
+        "name",
+        "rewardsLimit",
+        "vetoEnabled",
+      ].sort(),
+    );
+    expect(file.dealKind).toBe(DEAL_KIND.token);
+    // That CLI leaves the veto off unless told; the module refuses such a deal unless its roles are locked.
+    expect(file.vetoEnabled).toBe(true);
+    // A third-party kind goes through as a selector with its terms already encoded.
+    expect(file.dealKind).toMatch(/^0x[0-9a-f]{8}$/);
+    expect(file.dealConfig).toMatch(/^0x[0-9a-f]+$/);
+    expect(file.evaluatorConfig).toMatch(/^0x[0-9a-f]+$/);
+    // Numbers as decimal strings: JSON has no integers this large.
+    expect(file.rewardsLimit).toBe("1000000000000000000000000");
+    expect(file.fundingAmount).toBe("0");
+  });
+
+  it("writes a proposal the DAC core CLI takes as a raw one", () => {
+    // The type goes on that CLI's command line. The file holds the rest, `i` as 32 bytes of hex.
+    expect(rawProposalFile(proposals.cancelEpoch(7n))).toEqual({ target: zeroAddress, i: `0x${"0".repeat(63)}7`, data: "0x" });
+
+    const funding = rawProposalFile(proposals.fundRewards(address(0xf1), 5n));
+    expect(funding.target).toBe(address(0xf1));
+    expect(funding.i).toMatch(/^0x[0-9a-f]{64}$/);
+    expect(funding.data).toMatch(/^0x[0-9a-f]*$/);
+  });
+});

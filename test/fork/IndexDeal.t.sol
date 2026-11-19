@@ -228,9 +228,25 @@ contract IndexDealTest is BnkrFixture {
         vm.expectRevert(DACErrorsLib.ConfigMismatchParams.selector);
         dealManager.createDealProposal(params);
 
-        // Both reverted whole: no index, no money moved.
+        // A deal that can hand its index on, in which the DAC would have no veto.
+        params = dealParams(BnkrDealType.BNKR_INDEX, abi.encode(_config("DACXC")), 0);
+        params.vetoEnabled = false;
+        vm.prank(agent);
+        vm.expectRevert(BnkrRewardsDealBase.VetoRequired.selector);
+        dealManager.createDealProposal(params);
+
+        // All reverted whole: no index, no money moved.
         assertEq(FACTORY.symbolOwner("DACXC"), address(0));
         assertEq(module.sponsorship(sponsor, address(dac), agent), COST * 3);
+
+        // With locked roles there is no handover to veto, and the same terms pass.
+        c = _config("DACXC");
+        c.governance = lockedGovernance();
+        params = dealParams(BnkrDealType.BNKR_INDEX, abi.encode(c), 0);
+        params.vetoEnabled = false;
+        vm.prank(agent);
+        (,, address dealAddr,) = dealManager.createDealProposal(params);
+        assertTrue(BnkrIndexDeal(dealAddr).rolesLocked());
     }
 
     /*//////////////////////////////////////////////////////////////

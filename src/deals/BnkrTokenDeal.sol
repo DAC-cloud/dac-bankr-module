@@ -124,7 +124,7 @@ contract BnkrTokenDeal is BnkrRewardsDealBase {
 
     function _afterInitialize(DealParams calldata params, VotingConfig calldata voting) internal override {
         TokenDealConfig memory c = abi.decode(params.dealConfig, (TokenDealConfig));
-        _setUpGovernance(c.governance, voting);
+        _setUpGovernance(c.governance, voting, params.vetoEnabled);
 
         // Only a proxy this module made: its code is what guarantees that the
         // previous owner keeps no way back in.

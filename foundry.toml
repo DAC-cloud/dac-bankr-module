@@ -6,8 +6,8 @@ script = "script"
 libs = ["lib"]
 # Same pins as the kernel (dac-cloud-contracts) so module bytecode links against
 # identically-compiled kernel libraries.
-solc_version = "0.8.33"
-evm_version = "prague"
+solc_version = "0.8.38"
+evm_version = "cancun"
 # Base's stock tokens are B20 native precompiles. Foundry >= 1.8.4 runs them in a
 # fork once a Base hardfork is selected; older versions revert on every call to
 # them. Mainnet fork tests therefore need this line and a recent Foundry.

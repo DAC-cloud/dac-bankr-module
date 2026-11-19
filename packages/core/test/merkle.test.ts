@@ -1,6 +1,5 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
 import { StandardMerkleTree } from "@openzeppelin/merkle-tree";
+import { fixture } from "./fixture.ts";
 import { describe, expect, it } from "vitest";
 import type { Address, Hex } from "viem";
 import {
@@ -29,22 +28,6 @@ const treeOf = (size: number): Allocation[] =>
     token: USDC,
     amount: BigInt(size) * 1_000_000n + BigInt(i) + 1n,
   }));
-
-/**
- * The Forge tests read these fixtures from the repository, so the committed
- * copies have to be the ones this code generates. A plain run compares and
- * fails on a difference; `UPDATE_FIXTURES=1 pnpm test` rewrites them.
- */
-function fixture(name: string, content: unknown): void {
-  const path = fileURLToPath(new URL(`../../../test/fixtures/${name}`, import.meta.url));
-  const next = JSON.stringify(content, null, 2) + "\n";
-  if (process.env.UPDATE_FIXTURES || !existsSync(path)) {
-    writeFileSync(path, next);
-    return;
-  }
-  // Compared as a yes or no: the files are too long for a readable difference.
-  expect(readFileSync(path, "utf8") === next, `test/fixtures/${name} is out of date: run UPDATE_FIXTURES=1 pnpm test and commit it`).toBe(true);
-}
 
 const allocations: Allocation[] = [
   { account: holder(0xa1), token: USDC, amount: 6_300_000n },

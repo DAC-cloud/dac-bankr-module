@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import "forge-std/Test.sol";
+import {
+    AttachConfig,
+    CreateConfig,
+    TokenDealConfig,
+    TimeUnlockConfig,
+    BnkrDealType,
+    BnkrEvaluatorType
+} from "../src/BnkrIndexTypes.sol";
+
+/// @notice A deal of this module is created through the DAC.cloud tooling from
+///         terms the module's own tooling encodes (packages/core, `deals.ts`).
+///         This test reads what the TypeScript tests encoded (`pnpm test`) and
+///         decodes it the way the deals do, into the contracts' own structs: a
+///         field added, moved or retyped on one side only fails here.
+contract DealFixtureTest is Test {
+    string json;
+
+    function setUp() public {
+        json = vm.readFile("test/fixtures/deals.json");
+    }
+
+    function _uint(string memory key) internal view returns (uint256) {
+        return vm.parseJsonUint(json, key);
+    }
+
+    function test_theKindsAreCalledTheSame() public view {
+        assertEq(bytes4(vm.parseJsonBytes(json, ".kinds.index")), BnkrDealType.BNKR_INDEX);
+        assertEq(bytes4(vm.parseJsonBytes(json, ".kinds.manager")), BnkrDealType.BNKR_INDEX_MANAGER);
+        assertEq(bytes4(vm.parseJsonBytes(json, ".kinds.token")), BnkrDealType.BNKR_TOKEN);
+        assertEq(bytes4(vm.parseJsonBytes(json, ".evaluators.timeUnlock")), BnkrEvaluatorType.TIME_UNLOCK);
+    }
+
+    function test_aTokenDealsTermsDecode() public view {
+        TokenDealConfig memory c = abi.decode(vm.parseJsonBytes(json, ".token.encoded"), (TokenDealConfig));
+
+        assertEq(c.token, vm.parseJsonAddress(json, ".token.config.token"));
+        assertEq(c.proxy, vm.parseJsonAddress(json, ".token.config.proxy"));
+        assertEq(c.index, vm.parseJsonAddress(json, ".token.config.index"));
+        assertEq(c.feeShare, _uint(".token.config.feeShare"));
+        assertEq(c.vestingRecipient, vm.parseJsonAddress(json, ".token.config.vestingRecipient"));
+        assertEq(c.vestingLocked, _uint(".token.config.vestingLocked"));
+        assertEq(c.holderFeeShareBps, _uint(".token.config.holderFeeShareBps"));
+        assertEq(c.claimDelay, _uint(".token.config.claimDelay"));
+        assertEq(c.governance.executionDelay, _uint(".token.config.governance.executionDelay"));
+        assertEq(c.governance.lockRoles, vm.parseJsonBool(json, ".token.config.governance.lockRoles"));
+
+        // And nothing is left over: the encoding is exactly the struct's.
+        assertEq(abi.encode(c), vm.parseJsonBytes(json, ".token.encoded"));
+    }
+
+    function test_aManagerDealsTermsDecode() public view {
+        AttachConfig memory c = abi.decode(vm.parseJsonBytes(json, ".attach.encoded"), (AttachConfig));
+
+        assertEq(c.vault, vm.parseJsonAddress(json, ".attach.config.vault"));
+        assertEq(c.currentRebalancer, vm.parseJsonAddress(json, ".attach.config.currentRebalancer"));
+        assertEq(c.requireFeeRecipient, vm.parseJsonBool(json, ".attach.config.requireFeeRecipient"));
+        assertEq(c.expectedFeeBps, _uint(".attach.config.expectedFeeBps"));
+        assertEq(c.expectedCreatorShareBps, _uint(".attach.config.expectedCreatorShareBps"));
+        assertEq(c.expectedComponents, vm.parseJsonAddressArray(json, ".attach.config.expectedComponents"));
+        assertEq(c.rewards.holderFeeShareBps, _uint(".attach.config.rewards.holderFeeShareBps"));
+        assertEq(c.rewards.investToleranceBps, _uint(".attach.config.rewards.investToleranceBps"));
+        assertEq(c.rewards.claimDelay, _uint(".attach.config.rewards.claimDelay"));
+        assertEq(c.governance.executionDelay, _uint(".attach.config.governance.executionDelay"));
+        assertEq(c.governance.lockRoles, vm.parseJsonBool(json, ".attach.config.governance.lockRoles"));
+
+        assertEq(abi.encode(c), vm.parseJsonBytes(json, ".attach.encoded"));
+    }
+
+    function test_anIndexDealsTermsDecode() public view {
+        CreateConfig memory c = abi.decode(vm.parseJsonBytes(json, ".create.encoded"), (CreateConfig));
+
+        assertEq(c.name, vm.parseJsonString(json, ".create.config.name"));
+        assertEq(c.symbol, vm.parseJsonString(json, ".create.config.symbol"));
+        assertEq(c.components, vm.parseJsonAddressArray(json, ".create.config.components"));
+        uint256[] memory weights = vm.parseJsonUintArray(json, ".create.config.weightsBps");
+        assertEq(c.weightsBps.length, weights.length);
+        for (uint256 i = 0; i < weights.length; i++) {
+            assertEq(c.weightsBps[i], weights[i]);
+        }
+        assertEq(c.feeBps, _uint(".create.config.feeBps"));
+        assertEq(c.holderShareBps, _uint(".create.config.holderShareBps"));
+        assertEq(c.deadMintAmount, _uint(".create.config.deadMintAmount"));
+        assertEq(c.creatorBuyAmount, _uint(".create.config.creatorBuyAmount"));
+        assertEq(c.creatorBuyMinShares, _uint(".create.config.creatorBuyMinShares"));
+        assertEq(c.salt, vm.parseJsonBytes32(json, ".create.config.salt"));
+        assertEq(c.sponsor, vm.parseJsonAddress(json, ".create.config.sponsor"));
+        assertEq(c.rewards.holderFeeShareBps, _uint(".create.config.rewards.holderFeeShareBps"));
+        assertEq(c.rewards.investToleranceBps, _uint(".create.config.rewards.investToleranceBps"));
+        assertEq(c.rewards.claimDelay, _uint(".create.config.rewards.claimDelay"));
+        assertEq(c.governance.executionDelay, _uint(".create.config.governance.executionDelay"));
+        assertEq(c.governance.lockRoles, vm.parseJsonBool(json, ".create.config.governance.lockRoles"));
+
+        assertEq(abi.encode(c), vm.parseJsonBytes(json, ".create.encoded"));
+    }
+
+    function test_theEvaluatorsTermsDecode() public view {
+        TimeUnlockConfig memory c = abi.decode(vm.parseJsonBytes(json, ".unlock.encoded"), (TimeUnlockConfig));
+
+        assertEq(c.start, _uint(".unlock.config.start"));
+        assertEq(c.cliff, _uint(".unlock.config.cliff"));
+        assertEq(c.duration, _uint(".unlock.config.duration"));
+        assertEq(c.rewardShare, _uint(".unlock.config.rewardShare"));
+        assertEq(c.closeWhenDone, vm.parseJsonBool(json, ".unlock.config.closeWhenDone"));
+
+        assertEq(abi.encode(c), vm.parseJsonBytes(json, ".unlock.encoded"));
+    }
+}

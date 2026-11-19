@@ -10,7 +10,10 @@ import {Deployers} from "./common/Deployers.sol";
 ///         is already there.
 ///
 ///           CORE_MODULE=<the kernel's core module factory> \
-///             forge script script/Deploy.s.sol --rpc-url base --broadcast
+///             forge script script/Deploy.s.sol --rpc-url base --broadcast --private-key <deployer key>
+///
+///         (or `--account <keystore>` in place of the key: without either,
+///         forge refuses to broadcast from its default sender.)
 ///
 ///         Nothing deployed here has an owner or an admin key. The contracts are
 ///         bound at construction, for good, to Bankr's and Doppler's Base mainnet
@@ -18,6 +21,9 @@ import {Deployers} from "./common/Deployers.sol";
 ///         revenue evaluator the deals accept. A DAC starts using the module by
 ///         approving the printed factory address with an ADD_MODULE proposal.
 contract Deploy is Script, Deployers {
+    /// Where the addresses are written. A run against a fork names another file
+    /// (DEPLOYMENT_FILE, under deployments/), so that this one stays the record
+    /// of the real deployment.
     string internal constant OUT = "deployments/base.json";
 
     function run() external returns (BnkrModule memory m) {
@@ -48,6 +54,6 @@ contract Deploy is Script, Deployers {
         vm.serializeAddress(o, "rewardsFactory", address(m.rewardsFactory));
         vm.serializeAddress(o, "indexDealImpl", m.indexDealImpl);
         vm.serializeAddress(o, "managerDealImpl", m.managerDealImpl);
-        vm.writeJson(vm.serializeAddress(o, "tokenDealImpl", m.tokenDealImpl), OUT);
+        vm.writeJson(vm.serializeAddress(o, "tokenDealImpl", m.tokenDealImpl), vm.envOr("DEPLOYMENT_FILE", OUT));
     }
 }

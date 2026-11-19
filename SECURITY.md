@@ -46,10 +46,13 @@ If one of these is upgraded or misbehaves, the deals built on it are affected.
   another address cannot be undone at Bankr. Every deal states an
   `executionDelay` when it is created, and an agent proposal of that kind
   (`SET_FEE_RECIPIENT`, `TRANSFER_REBALANCER`, `TRANSFER_PROXY`) can be executed
-  only that long after the vote; on a deal created with `vetoEnabled` the DAC
-  can hold it with `CAST_VETO_DEAL` in that time. The delay is never zero, but
-  the module sets no minimum length: it is a term the DAC approves with the
-  deal, and a short one leaves little time to react.
+  only that long after the vote. In that time the DAC can hold it with
+  `CAST_VETO_DEAL`. The kernel gives the DAC that veto only in a deal created
+  with `vetoEnabled`, so the module refuses to create a deal without it unless
+  the deal's roles are locked. The delay is never zero, but the module sets no
+  minimum length: it is a term the DAC approves with the deal, and a short one
+  leaves little time to react. A veto has to be opened inside the wait; once
+  opened it holds the proposal for as long as the DAC votes on it.
 - **Everything else the agents pass is executable at once**, as the kernel has
   it: rebalances, the mode, the holders' share, reward epochs and funding. On
   those the DAC's veto holds only if it is cast before the agents execute. Most
@@ -99,6 +102,17 @@ If one of these is upgraded or misbehaves, the deals built on it are affected.
 - **Returned capital counts as revenue for the core revenue evaluator.** A deal
   that uses it should be configured knowing that DAC funding which comes back
   through an early withdrawal is counted like income.
+- **The agents' rewards unlock from the DAC's approval.** `TimeUnlockEvaluator`
+  starts its clock when the kernel records the approval (or at the configured
+  start, if that is later), never when the deal is proposed.
+- **Gas for the kernel's hooks.** Where a deal is approved, closed or has its
+  capital returned, the kernel guarantees each module hook a million of gas and
+  reverts with `InsufficientGas` if it is not in hand. A wallet's gas estimate
+  accounts for it; a limit set from the gas a simulation used does not.
+- **The return of the DAC's index shares is kept apart from its funding.** When
+  capital is withdrawn the shares go back in kind. If they cannot move at that
+  moment, the funding tokens still return, the shares stay counted, and the
+  next withdrawal sends them after.
 - **A deal is only as good as its DAC.** The kernel keeps no list of DACs, so
   the module cannot tell a real one from a contract that calls itself one, and
   anybody can have a deal contract of this module made for the latter. Before

@@ -172,7 +172,9 @@ struct RewardsConfig {
 
 /// `evaluatorConfig` of a TIME_UNLOCK evaluator.
 struct TimeUnlockConfig {
-    uint64 start; // unix time the clock starts; 0 = when the deal is created. A past time counts as already elapsed.
+    // Unix time the clock starts; 0 = at once. Never before the DAC approves the
+    // deal, whatever is set here: the time a deal is voted on earns nothing.
+    uint64 start;
     uint64 cliff; // seconds after start before anything unlocks
     uint64 duration; // seconds after start by which everything is unlocked; cliff == duration unlocks all at once
     uint256 rewardShare; // share of the deal's rewards this evaluator unlocks in total (1e18 = all)

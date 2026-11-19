@@ -35,7 +35,11 @@ CREATOR=$("$BIN/cast" wallet address "$CREATOR_KEY")
 mkdir -p deployments
 rm -f "$STATE" "$EPOCH" "$EPOCH.rebuilt"
 
-"$BIN/anvil" --fork-url "$BASE_RPC_URL" --hardfork base:Cobalt --port "$PORT" --auto-impersonate --silent &
+# Bankr's indexes of stocks trade only while their prices are fresh, which is
+# during the US market session. Outside it, fork a block from inside one:
+# E2E_FORK_BLOCK=<number>. The upstream node has to serve that block's state.
+"$BIN/anvil" --fork-url "$BASE_RPC_URL" ${E2E_FORK_BLOCK:+--fork-block-number "$E2E_FORK_BLOCK"} \
+    --hardfork base:Cobalt --port "$PORT" --auto-impersonate --silent &
 ANVIL_PID=$!
 trap 'kill $ANVIL_PID 2>/dev/null || true' EXIT
 
@@ -45,20 +49,62 @@ for _ in $(seq 1 100); do
 done
 echo "anvil fork of Base at block $("$BIN/cast" block-number --rpc-url "$RPC")"
 
+# The index trades only while every stock in it has a fresh price. Say so here,
+# instead of failing later inside a swap with an error nobody can read.
+LENS=0x0E19BDeB4EF2443413926b9Daa72E484f63BB72b
+if ! "$BIN/cast" call "$LENS" "navUsdE18(address)(uint256,uint256,uint256,bool)" "$BBULL" --rpc-url "$RPC" | tail -1 | grep -q true; then
+    echo "the index has a stock without a fresh price at this block, so it cannot be traded." >&2
+    echo "fork a block where it could: E2E_FORK_BLOCK=<number> $0" >&2
+    exit 1
+fi
+
+# Chain time moves by this script's steps, not by how long the machine takes
+# over them: one second a block, and `advance` for the waits. A run is then the
+# same on a slow machine as on a fast one, and the index's prices are as fresh
+# at each step as the steps themselves say.
+"$BIN/cast" rpc --rpc-url "$RPC" anvil_setBlockTimestampInterval 1 >/dev/null
+# Fee estimates look ten blocks back. With that many blocks of its own the
+# node answers by itself; otherwise it asks the upstream for the history of
+# the blocks before the fork, which is served for recent blocks only.
+"$BIN/cast" rpc --rpc-url "$RPC" anvil_mine 0xc >/dev/null
+
 # Test USDC for the trader, taken from the v4 PoolManager.
 "$BIN/cast" rpc --rpc-url "$RPC" anvil_setBalance "$POOL_MANAGER" 0x56BC75E2D63100000 >/dev/null
 "$BIN/cast" send "$USDC" "transfer(address,uint256)" "$TRADER" 5000000000 --from "$POOL_MANAGER" --unlocked --rpc-url "$RPC" >/dev/null
 
 advance() {
-    "$BIN/cast" rpc --rpc-url "$RPC" evm_increaseTime "$1" >/dev/null
+    local now
+    now=$("$BIN/cast" block latest --field timestamp --rpc-url "$RPC")
+    "$BIN/cast" rpc --rpc-url "$RPC" evm_setNextBlockTimestamp $((now + $1)) >/dev/null
     "$BIN/cast" rpc --rpc-url "$RPC" evm_mine >/dev/null
 }
 
+# A stage that passes in simulation can still fail on the chain. The script
+# output names the transaction and nothing else: show what it ran into.
+explain_failure() {
+    local hash
+    hash=$(printf '%s\n' "$1" | sed -n 's/.*Transaction Failure: \(0x[0-9a-f]\{64\}\).*/\1/p' | head -1)
+    [ -n "$hash" ] || return 0
+    echo "--- the failed transaction, $hash:"
+    "$BIN/cast" run "$hash" --rpc-url "$RPC" 2>&1 | grep -E "Revert|revert|Error|OutOfGas|← \[" | tail -12 || true
+}
+
+# The kernel guarantees a module's hooks their gas: where a deal is approved or
+# closed it wants a million of gas in hand for each hook, however little the
+# hook then uses. A wallet's gas estimate finds that by itself. forge sets the
+# limit from what its simulation used, which is too little, so the stages that
+# pass through such a hook ask for a wider margin (third argument, in percent).
 stage() {
+    local out
     echo
     echo "=== $1: $2"
-    "$BIN/forge" script script/E2ETokenFork.s.sol:E2ETokenFork --sig "$1()" --rpc-url "$RPC" --broadcast --slow 2>&1 \
-        | grep -E "Error|error|revert|ONCHAIN EXECUTION COMPLETE|Paid:|gas used" | grep -v "^$" | tail -4
+    out=$("$BIN/forge" script script/E2ETokenFork.s.sol:E2ETokenFork --sig "$1()" --rpc-url "$RPC" --broadcast --slow \
+        --gas-estimate-multiplier "${3:-130}" 2>&1) || {
+        printf '%s\n' "$out" | grep -E "Error|error|revert" | tail -4
+        explain_failure "$out"
+        exit 1
+    }
+    printf '%s\n' "$out" | grep -E "Error|error|revert|ONCHAIN EXECUTION COMPLETE|Paid:|gas used" | grep -v "^$" | tail -4
     advance 2
 }
 
@@ -115,7 +161,7 @@ advance 2
 
 stage stage7 "the agent proposes the token deal"
 advance $((WARMUP + 2))
-stage stage8 "the holders approve it; the approval takes the proxy over"
+stage stage8 "the holders approve it; the approval takes the proxy over" 400
 stage stage9 "more trading, now for the DAC"
 DEAL=$(read_state deal)
 REWARDS=$("$BIN/cast" call "$DEAL" "rewards()(address)" --rpc-url "$RPC")
@@ -197,7 +243,8 @@ stage stage10 "the agent's rewards are evaluated and paid from the treasury"
 # ─── Two months in: the deal ends ────────────────────────────────────────────
 
 advance $((30 * 24 * 3600))
-stage stage11 "every reward is unlocked: the kernel closes the deal"
+# Closing a deal passes the close hook and the return of each funding token.
+stage stage11 "every reward is unlocked: the kernel closes the deal" 1000
 
 echo
 echo "=== the deal ran with locked roles: nobody could hand the proxy on. It is closed now, and anyone sends the proxy back to its creator"

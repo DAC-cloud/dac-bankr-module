@@ -26,7 +26,11 @@ TRADER=0x90F79bf6EB2c4f870365E785982E1f101E93b906
 mkdir -p deployments
 rm -f "$STATE"
 
-"$BIN/anvil" --fork-url "$BASE_RPC_URL" --hardfork base:Cobalt --port "$PORT" --auto-impersonate --silent &
+# Bankr's indexes of stocks trade only while their prices are fresh, which is
+# during the US market session. Outside it, fork a block from inside one:
+# E2E_FORK_BLOCK=<number>. The upstream node has to serve that block's state.
+"$BIN/anvil" --fork-url "$BASE_RPC_URL" ${E2E_FORK_BLOCK:+--fork-block-number "$E2E_FORK_BLOCK"} \
+    --hardfork base:Cobalt --port "$PORT" --auto-impersonate --silent &
 ANVIL_PID=$!
 trap 'kill $ANVIL_PID 2>/dev/null || true' EXIT
 
@@ -35,6 +39,16 @@ for _ in $(seq 1 100); do
     sleep 0.3
 done
 echo "anvil fork of Base at block $("$BIN/cast" block-number --rpc-url "$RPC")"
+
+# Chain time moves by this script's steps, not by how long the machine takes
+# over them: one second a block, and `advance` for the waits. A run is then the
+# same on a slow machine as on a fast one, and the index's prices are as fresh
+# at each step as the steps themselves say.
+"$BIN/cast" rpc --rpc-url "$RPC" anvil_setBlockTimestampInterval 1 >/dev/null
+# Fee estimates look ten blocks back. With that many blocks of its own the
+# node answers by itself; otherwise it asks the upstream for the history of
+# the blocks before the fork, which is served for recent blocks only.
+"$BIN/cast" rpc --rpc-url "$RPC" anvil_mine 0xc >/dev/null
 
 # Test USDC for the four accounts, taken from the v4 PoolManager.
 "$BIN/cast" rpc --rpc-url "$RPC" anvil_setBalance "$POOL_MANAGER" 0x56BC75E2D63100000 >/dev/null
@@ -45,23 +59,47 @@ fund "$FOUNDER" 2000000000
 fund "$OWNER" 151500324
 fund "$TRADER" 5000000000
 
-tick() {
-    "$BIN/cast" rpc --rpc-url "$RPC" evm_increaseTime 2 >/dev/null
+advance() {
+    local now
+    now=$("$BIN/cast" block latest --field timestamp --rpc-url "$RPC")
+    "$BIN/cast" rpc --rpc-url "$RPC" evm_setNextBlockTimestamp $((now + $1)) >/dev/null
     "$BIN/cast" rpc --rpc-url "$RPC" evm_mine >/dev/null
 }
+tick() { advance 2; }
 
+# A stage that passes in simulation can still fail on the chain. The script
+# output names the transaction and nothing else: show what it ran into.
+explain_failure() {
+    local hash
+    hash=$(printf '%s\n' "$1" | sed -n 's/.*Transaction Failure: \(0x[0-9a-f]\{64\}\).*/\1/p' | head -1)
+    [ -n "$hash" ] || return 0
+    echo "--- the failed transaction, $hash:"
+    "$BIN/cast" run "$hash" --rpc-url "$RPC" 2>&1 | grep -E "Revert|revert|Error|OutOfGas|← \[" | tail -12 || true
+}
+
+# The kernel guarantees a module's hooks their gas: where a deal is approved or
+# closed it wants a million of gas in hand for each hook, however little the
+# hook then uses. A wallet's gas estimate finds that by itself. forge sets the
+# limit from what its simulation used, which is too little, so the stages that
+# pass through such a hook ask for a wider margin (third argument, in percent).
 stage() {
+    local out
     echo
     echo "=== $1: $2"
-    "$BIN/forge" script script/E2EFork.s.sol:E2EFork --sig "$1()" --rpc-url "$RPC" --broadcast --slow 2>&1 \
-        | grep -E "Error|error|revert|ONCHAIN EXECUTION COMPLETE|Paid:|gas used|plan in notice" | grep -v "^$" | tail -4
+    out=$("$BIN/forge" script script/E2EFork.s.sol:E2EFork --sig "$1()" --rpc-url "$RPC" --broadcast --slow \
+        --gas-estimate-multiplier "${3:-130}" 2>&1) || {
+        printf '%s\n' "$out" | grep -E "Error|error|revert" | tail -4
+        explain_failure "$out"
+        exit 1
+    }
+    printf '%s\n' "$out" | grep -E "Error|error|revert|ONCHAIN EXECUTION COMPLETE|Paid:|gas used|plan in notice" | grep -v "^$" | tail -4
     tick
 }
 
 stage stage1 "deploy kernel, Bankr index module and a DAC"
 stage stage2 "DAC proposals: approve the module, admit an agent"
 stage stage3 "founder creates a stock index, agent opens the deal, founder offers the roles"
-stage stage4 "DAC activates the deal; public buys and holds; fees collected; swap proposed"
+stage stage4 "DAC activates the deal; public buys and holds; fees collected; swap proposed" 400
 stage stage5 "agents pass the swap; DAC is asked to cancel it"
 
 echo
@@ -127,8 +165,7 @@ echo "=== the holder, during the challenge window (from the API)"
 curl -s "$API/v1/8453/$REWARDS/accounts/$TRADER" | python3 -I -c "import json,sys; d=json.load(sys.stdin); print('  totals:', d['totals']); print('  transaction:', d['transaction'])"
 
 # One hour later the window is over.
-"$BIN/cast" rpc --rpc-url "$RPC" evm_increaseTime 3600 >/dev/null
-"$BIN/cast" rpc --rpc-url "$RPC" evm_mine >/dev/null
+advance 3600
 
 echo
 echo "=== a keeper claims for the holder, from the files the API serves"

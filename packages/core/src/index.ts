@@ -8,3 +8,5 @@ export * from "./governance.ts";
 export * from "./claims.ts";
 export * from "./verify.ts";
 export * from "./token.ts";
+export * from "./deals.ts";
+export * from "./errors.ts";

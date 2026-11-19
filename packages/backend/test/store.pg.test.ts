@@ -1,11 +1,13 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { PostgresStore } from "../src/store.ts";
+import type { PostgresStore } from "../src/store.ts";
 import { ALICE, BOB, CHAIN_ID, epochFile, MAIN, REWARDS, USDC } from "./fixtures.ts";
+import { isolatedStore } from "./pg.ts";
 
 // Runs only against a real database: TEST_DATABASE_URL=postgres://... pnpm test
 const url = process.env.TEST_DATABASE_URL;
 
 describe.skipIf(!url)("PostgresStore", () => {
+  let database: Awaited<ReturnType<typeof isolatedStore>>;
   let store: PostgresStore;
   const first = epochFile(100, 199, [
     { account: ALICE, token: USDC, amount: 60n },
@@ -15,10 +17,11 @@ describe.skipIf(!url)("PostgresStore", () => {
   const second = epochFile(200, 299, [{ account: BOB, token: USDC, amount: 5n }]);
 
   beforeAll(async () => {
-    store = await PostgresStore.connect(url!);
+    database = await isolatedStore(url!, "store_test");
+    store = database.store;
   });
   afterAll(async () => {
-    await store.close();
+    await database.close();
   });
 
   it("stores files and finds them by root, by contract and by holder", async () => {

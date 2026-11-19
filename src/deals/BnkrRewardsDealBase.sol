@@ -64,6 +64,7 @@ abstract contract BnkrRewardsDealBase is Deal {
     error NothingToDo();
     error InsufficientIdleBalance();
     error InvalidExecutionDelay();
+    error VetoRequired();
     error ExecutionWindowTooShort();
     error ExecutionDelayNotPassed(uint256 executableAt);
 
@@ -117,7 +118,11 @@ abstract contract BnkrRewardsDealBase is Deal {
     }
 
     /// @dev Call from `_afterInitialize`, with the voting config the kernel passes there.
-    function _setUpGovernance(GovernanceTerms memory terms, VotingConfig calldata voting) internal {
+    function _setUpGovernance(GovernanceTerms memory terms, VotingConfig calldata voting, bool vetoEnabled) internal {
+        // The wait is the DAC's time to veto a handover, and the kernel lets the
+        // DAC veto only in a deal created with `vetoEnabled`. Without it the
+        // wait would protect nothing, so such a deal has to lock its roles.
+        require(terms.lockRoles || vetoEnabled, VetoRequired());
         // The kernel lets a passed proposal be executed for a limited time. The
         // wait has to fit well inside it, or proposals would expire unexecuted.
         // With locked roles no proposal waits, and the term says nothing.

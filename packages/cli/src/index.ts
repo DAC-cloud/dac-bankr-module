@@ -9,7 +9,10 @@ import {
   formatUnits,
   getAddress,
   http,
+  keccak256,
   parseEventLogs,
+  parseUnits,
+  toHex,
   type Address,
   type Hex,
   type PublicClient,
@@ -24,13 +27,21 @@ import {
   checkEpochFile,
   claimTransaction,
   commitTransactions,
+  dacAbi,
   dealAbi,
+  dealFile,
   dealListing,
   decodeEpochProposal,
   DELAYED_PROPOSALS,
   dopplerTokenAbi,
+  encodeAttachConfig,
+  encodeCreateConfig,
   encodeCreateProposal,
   encodeClaim,
+  encodeTimeUnlockConfig,
+  encodeTokenDealConfig,
+  EVALUATOR_KIND,
+  explainRevert,
   feeProxyAbi,
   feeSplitterAbi,
   fetchTransfersAlchemy,
@@ -48,6 +59,7 @@ import {
   readProxy,
   readTokenPool,
   readVesting,
+  rawProposalFile,
   rebalancerAbi,
   rebuildEpoch,
   recomputeEpoch,
@@ -56,7 +68,9 @@ import {
   tokenDealAbi,
   vaultAbi,
   type ClaimInput,
+  type DealKind,
   type EpochFile,
+  type GovernanceTerms,
   type ProposalParams,
 } from "@dac-cloud/bankr-index-core";
 
@@ -362,6 +376,315 @@ program
 /*//////////////////////////////////////////////////////////////
                        TOKENS PAIRED WITH AN INDEX
 //////////////////////////////////////////////////////////////*/
+
+/*//////////////////////////////////////////////////////////////
+                  DEAL FILES FOR THE DAC CORE CLI
+//////////////////////////////////////////////////////////////*/
+
+// A deal is created by the DAC.cloud tooling (`dac deal create <file>`), which
+// knows the kernel's own deal kinds. For a module's kind it takes the terms
+// already encoded. These commands write that file.
+
+interface DealTermOptions {
+  module: string;
+  dac: string;
+  name: string;
+  description: string;
+  executionDelay?: string;
+  lockRoles?: boolean;
+  rewardsLimit: string;
+  rewardPool: string;
+  approveWithin: string;
+  dealLength: string;
+  evaluateAfter?: string;
+  unlockDays?: string;
+  unlockCliffDays: string;
+  rewardShare: string;
+  closeWhenDone?: boolean;
+  evaluator?: string;
+  evaluatorConfig?: string;
+  evaluatorModule?: string;
+  agentsLimit: string;
+  minimalStake: string;
+  out: string;
+}
+
+const dealFileCommand = program
+  .command("deal-file")
+  .description("write the file `dac deal create` takes, for a deal of this module");
+
+const withDealTerms = (c: Command) =>
+  c
+    .requiredOption("--module <address>", "the Bankr index module's factory")
+    .requiredOption("--dac <address>", "the DAC the deal is for")
+    .requiredOption("--name <text>", "the deal's name")
+    .option("--description <text>", "what the deal is about", "")
+    .option("--execution-delay <seconds>", "how long a proposal that hands a role or the proxy on waits after it passed: the DAC's time to veto it")
+    .option("--lock-roles", "instead: the deal never hands its roles or its proxy to anybody, and gives them back when it ends")
+    .requiredOption("--rewards-limit <amount>", "most of the DAC's main token the deal's agents can earn, in whole tokens")
+    .option("--reward-pool <percent>", "share of the unlocked rewards that goes to the holders' budget", "0")
+    .option("--approve-within <days>", "how long the DAC has to approve the deal", "7")
+    .option("--deal-length <days>", "after which the DAC's capital can be withdrawn", "365")
+    .option("--evaluate-after <days>", "after which anybody in the DAC may have the deal evaluated (default: the deal's length)")
+    .option("--unlock-days <days>", "the agents' rewards unlock with time alone, evenly over this long from the DAC's approval")
+    .option("--unlock-cliff-days <days>", "with --unlock-days: nothing unlocks before this", "0")
+    .option("--reward-share <percent>", "with --unlock-days: share of the rewards unlocked in total", "100")
+    .option("--close-when-done", "with --unlock-days: close the deal once everything has unlocked")
+    .option("--evaluator <selector>", "another evaluator instead of the time unlock: its kind...")
+    .option("--evaluator-config <hex>", "...its encoded config...")
+    .option("--evaluator-module <address>", "...and the module that makes it")
+    .option("--agents-limit <n>", "most agents that may stake (0 = no limit)", "0")
+    .option("--minimal-stake <units>", "least stake of an agent, in the agent token's smallest units", "0")
+    .requiredOption("--out <file>", "where to write the deal file");
+
+const days = (text: string) => BigInt(Math.round(Number(text) * 86_400));
+/** A percentage as the kernel scales it: 1e18 is all. */
+const scaled = (percent: string) => parseUnits(percent, 16);
+
+function governanceTerms(opts: DealTermOptions, window: bigint): GovernanceTerms {
+  if (opts.lockRoles) {
+    if (opts.executionDelay) throw new Error("--lock-roles rules handovers out; --execution-delay has nothing to delay then");
+    return { executionDelay: 0n, lockRoles: true };
+  }
+  const delay = BigInt(opts.executionDelay ?? 0);
+  if (delay === 0n) {
+    throw new Error("say how long a handover waits for the DAC's veto: --execution-delay <seconds>. Or rule handovers out: --lock-roles");
+  }
+  // A proposal that has waited must still be executable: the module refuses a
+  // wait longer than half of the time the kernel leaves for execution.
+  if (delay * 2n > window) {
+    throw new Error(`--execution-delay can be at most ${window / 2n}s: half of the ${window}s this DAC's deals have to execute a passed proposal`);
+  }
+  return { executionDelay: delay, lockRoles: false };
+}
+
+/** What every deal file needs from the chain: the proposal factory, the DAC's execution window and main token, the time. */
+async function dealContext(client: PublicClient, opts: DealTermOptions) {
+  const module = getAddress(opts.module);
+  const dac = getAddress(opts.dac);
+  const [governanceFactory, voting, mainToken, now] = await Promise.all([
+    client.readContract({ address: module, abi: moduleAbi, functionName: "dealGovernanceFactory" }),
+    client.readContract({ address: dac, abi: dacAbi, functionName: "getVotingConfig" }),
+    client.readContract({ address: dac, abi: dacAbi, functionName: "getMainToken" }),
+    chainNow(client),
+  ]);
+  const decimals = await client.readContract({ address: mainToken, abi: erc20Abi, functionName: "decimals" });
+  return { module, dac, governanceFactory, governance: governanceTerms(opts, voting.executionValidityDuration), decimals, now: BigInt(now) };
+}
+
+function writeDealFile(
+  kind: DealKind,
+  dealConfig: Hex,
+  funding: bigint,
+  opts: DealTermOptions,
+  context: Awaited<ReturnType<typeof dealContext>>,
+): void {
+  let evaluator: { selector: Hex; config: Hex; module: Address };
+  if (opts.evaluator) {
+    if (!opts.evaluatorConfig || !opts.evaluatorModule) throw new Error("--evaluator needs --evaluator-config and --evaluator-module");
+    evaluator = { selector: opts.evaluator as Hex, config: opts.evaluatorConfig as Hex, module: getAddress(opts.evaluatorModule) };
+  } else {
+    if (!opts.unlockDays) throw new Error("say how the agents' rewards unlock: --unlock-days <days>, or name another evaluator with --evaluator");
+    evaluator = {
+      selector: EVALUATOR_KIND.timeUnlock,
+      config: encodeTimeUnlockConfig({
+        start: 0n,
+        cliff: days(opts.unlockCliffDays),
+        duration: days(opts.unlockDays),
+        rewardShare: scaled(opts.rewardShare),
+        closeWhenDone: Boolean(opts.closeWhenDone),
+      }),
+      module: context.module,
+    };
+  }
+
+  // Deadlines count from the chain's clock, not from this machine's.
+  const dealDeadline = context.now + days(opts.dealLength);
+  const file = dealFile(kind, dealConfig, {
+    name: opts.name,
+    description: opts.description,
+    module: context.module,
+    governanceFactory: context.governanceFactory,
+    fundingToken: BASE_MAINNET.usdc,
+    fundingAmount: funding,
+    rewardsLimit: parseUnits(opts.rewardsLimit, context.decimals),
+    dealRewardPoolPercent: scaled(opts.rewardPool),
+    approveDeadline: context.now + days(opts.approveWithin),
+    evaluationDeadline: opts.evaluateAfter ? context.now + days(opts.evaluateAfter) : dealDeadline,
+    dealDeadline,
+    evaluator,
+    agentsLimit: BigInt(opts.agentsLimit),
+    minimalStake: BigInt(opts.minimalStake),
+  });
+  writeFileSync(opts.out, JSON.stringify(file, null, 2) + "\n");
+  console.log(`written to ${opts.out}`);
+  console.log(`create the deal with the DAC core CLI:  dac deal create ${opts.out} --dac ${context.dac}`);
+}
+
+withDealTerms(dealFileCommand.command("token").description("a token deal: a Bankr token's creator income, through its fee proxy"))
+  .requiredOption("--token <address>", "the token, launched through Bankr")
+  .requiredOption("--proxy <address>", "the fee proxy that holds, or will hold, the token's income")
+  .requiredOption("--vesting-locked <amount>", "least amount of the token still unvested when the DAC approves, in whole tokens (0 if none is promised)")
+  .option("--vesting-recipient <address>", "the launch's vesting recipient, if it is not the proxy itself")
+  .option("--fee-share <percent>", "least share of the pool fee the proxy must hold (default: what it holds now)")
+  .option("--holder-fee-share <bps>", "share of the trading fees that goes to the token's holders", "0")
+  .option("--claim-delay <seconds>", "challenge window of a holder-rewards epoch", "86400")
+  .action(
+    async (
+      opts: DealTermOptions & {
+        token: string;
+        proxy: string;
+        vestingLocked: string;
+        vestingRecipient?: string;
+        feeShare?: string;
+        holderFeeShare: string;
+        claimDelay: string;
+      },
+    ) => {
+      const client = publicClient();
+      const context = await dealContext(client, opts);
+      const tokenAddress = getAddress(opts.token);
+      const proxy = getAddress(opts.proxy);
+
+      const [pool, state, label] = await Promise.all([readTokenPool(client, tokenAddress), readProxy(client, proxy), tokenLabel(client, tokenAddress)]);
+      if (!state.genuine || getAddress(state.module) !== context.module) {
+        throw new Error(`${proxy} is not a fee proxy of the module ${context.module}`);
+      }
+      const held = await readFeeShare(client, pool, proxy);
+      const feeShare = opts.feeShare ? scaled(opts.feeShare) : held;
+      if (feeShare === 0n) throw new Error("the proxy holds no share of the pool fee yet: commit the token's income to it first, or name the share with --fee-share");
+
+      // The deal activates only if the proxy's owner has named this DAC. Not needed yet, but worth knowing now.
+      if (getAddress(state.allowedDac) !== context.dac) {
+        console.error(`note: the proxy's owner has not named this DAC yet (bnkr-index token proxy allow ${proxy} ${context.dac}); the DAC cannot approve the deal before`);
+      }
+
+      const config = encodeTokenDealConfig({
+        token: tokenAddress,
+        proxy,
+        index: pool.quote,
+        feeShare,
+        vestingRecipient: opts.vestingRecipient ? getAddress(opts.vestingRecipient) : "0x0000000000000000000000000000000000000000",
+        vestingLocked: parseUnits(opts.vestingLocked, label.decimals),
+        holderFeeShareBps: Number(opts.holderFeeShare),
+        claimDelay: BigInt(opts.claimDelay),
+        governance: context.governance,
+      });
+      console.log(`token deal for ${label.symbol}: ${percent(feeShare)} of the pool fee, quoted in the index ${pool.quote}`);
+      writeDealFile("token", config, 0n, opts, context);
+    },
+  );
+
+withDealTerms(dealFileCommand.command("manager").description("an index deal for an index that exists: the DAC takes over its management"))
+  .requiredOption("--vault <address>", "the index")
+  .option("--funding <usdc>", "USDC the DAC puts into the index through the deal", "0")
+  .option("--no-require-fee-recipient", "do not require the deal to be the index's fee recipient at activation")
+  .option("--holder-fee-share <bps>", "share of the claimed index fees that goes to the index's holders", "0")
+  .option("--invest-tolerance <bps>", "most a buy of the index may fall short of its NAV, the index fee included", "200")
+  .option("--claim-delay <seconds>", "challenge window of a holder-rewards epoch", "86400")
+  .action(
+    async (
+      opts: DealTermOptions & {
+        vault: string;
+        funding: string;
+        requireFeeRecipient: boolean;
+        holderFeeShare: string;
+        investTolerance: string;
+        claimDelay: string;
+      },
+    ) => {
+      const client = publicClient();
+      const context = await dealContext(client, opts);
+      const vault = getAddress(opts.vault);
+
+      // The terms the DAC votes on are the index as it is now. The deal
+      // activates only if the index still matches them then.
+      const [rebalancer, feeBps, creatorShare, components] = await Promise.all([
+        client.readContract({ address: BASE_MAINNET.rebalancer, abi: rebalancerAbi, functionName: "rebalancerOf", args: [vault] }),
+        client.readContract({ address: BASE_MAINNET.hook, abi: hookAbi, functionName: "feeBpsOf", args: [vault] }),
+        client.readContract({ address: BASE_MAINNET.feeSplitter, abi: feeSplitterAbi, functionName: "creatorShareBpsOf", args: [vault] }),
+        client.readContract({ address: vault, abi: vaultAbi, functionName: "components" }),
+      ]);
+
+      const config = encodeAttachConfig({
+        vault,
+        currentRebalancer: getAddress(rebalancer),
+        requireFeeRecipient: opts.requireFeeRecipient,
+        expectedFeeBps: feeBps,
+        expectedCreatorShareBps: creatorShare,
+        expectedComponents: components.map((c) => getAddress(c)),
+        rewards: { holderFeeShareBps: Number(opts.holderFeeShare), investToleranceBps: Number(opts.investTolerance), claimDelay: BigInt(opts.claimDelay) },
+        governance: context.governance,
+      });
+      console.log(`index deal for ${vault}: handed over by ${getAddress(rebalancer)}, ${feeBps} bps fee, ${components.length} components`);
+      writeDealFile("manager", config, parseUnits(opts.funding, 6), opts, context);
+    },
+  );
+
+withDealTerms(dealFileCommand.command("index").description("an index deal that creates its index: paid by a sponsor, managed by the DAC from the start"))
+  .requiredOption("--index-name <text>", "the index's name")
+  .requiredOption("--symbol <ticker>", "the index's ticker")
+  .requiredOption("--component <address=bps...>", "every token of the basket with its weight; weights add up to 10000")
+  .requiredOption("--sponsor <address>", "who pays for the creation and owns the seed shares; has to authorize it on the module first")
+  .requiredOption("--seed <usdc>", "USDC of the sponsor's seed buy")
+  .requiredOption("--min-seed-shares <amount>", "least shares the seed buy must give, in whole shares")
+  .option("--dead-mint <usdc>", "USDC that buys the one burned share, which sets the starting share price", "1")
+  .option("--fee-bps <bps>", "the index's fee, fixed for its life", "50")
+  .option("--holder-share-bps <bps>", "Bankr's own holder share of that fee, fixed for its life", "0")
+  .option("--salt <text>", "decides the index's address (default: from its ticker)")
+  .option("--funding <usdc>", "USDC the DAC puts into the index through the deal", "0")
+  .option("--holder-fee-share <bps>", "share of the claimed index fees that goes to the index's holders", "0")
+  .option("--invest-tolerance <bps>", "most a buy of the index may fall short of its NAV, the index fee included", "200")
+  .option("--claim-delay <seconds>", "challenge window of a holder-rewards epoch", "86400")
+  .action(
+    async (
+      opts: DealTermOptions & {
+        indexName: string;
+        symbol: string;
+        component: string[];
+        sponsor: string;
+        seed: string;
+        minSeedShares: string;
+        deadMint: string;
+        feeBps: string;
+        holderShareBps: string;
+        salt?: string;
+        funding: string;
+        holderFeeShare: string;
+        investTolerance: string;
+        claimDelay: string;
+      },
+    ) => {
+      const client = publicClient();
+      const context = await dealContext(client, opts);
+
+      const basket = opts.component.map((spec) => {
+        const [tokenAddress, bps] = spec.split("=");
+        if (!tokenAddress || !bps) throw new Error(`--component wants address=bps, got ${spec}`);
+        return { token: getAddress(tokenAddress), weightBps: Number(bps) };
+      });
+      const sum = basket.reduce((total, c) => total + c.weightBps, 0);
+      if (sum !== 10_000) throw new Error(`the weights add up to ${sum}, not 10000`);
+
+      const config = encodeCreateConfig({
+        name: opts.indexName,
+        symbol: opts.symbol,
+        components: basket.map((c) => c.token),
+        weightsBps: basket.map((c) => c.weightBps),
+        feeBps: Number(opts.feeBps),
+        holderShareBps: Number(opts.holderShareBps),
+        deadMintAmount: parseUnits(opts.deadMint, 6),
+        creatorBuyAmount: parseUnits(opts.seed, 6),
+        creatorBuyMinShares: parseUnits(opts.minSeedShares, 18),
+        salt: keccak256(toHex(opts.salt ?? opts.symbol)),
+        sponsor: getAddress(opts.sponsor),
+        rewards: { holderFeeShareBps: Number(opts.holderFeeShare), investToleranceBps: Number(opts.investTolerance), claimDelay: BigInt(opts.claimDelay) },
+        governance: context.governance,
+      });
+      console.log(`index deal creating ${opts.symbol}: ${basket.length} components, sponsored by ${getAddress(opts.sponsor)}`);
+      writeDealFile("index", config, parseUnits(opts.funding, 6), opts, context);
+    },
+  );
 
 const token = program
   .command("token")
@@ -695,7 +1018,8 @@ epoch
   .description("open the staked-agent proposal that publishes an epoch")
   .requiredOption("--deal <address>", "the deal that governs the index")
   .option("--dry", "print the proposal instead of sending it")
-  .action(async (path: string, opts: { deal: string; dry?: boolean }) => {
+  .option("--raw <file>", "instead of sending: write the proposal as a file for `dac deal propose <type> --input <file>`")
+  .action(async (path: string, opts: { deal: string; dry?: boolean; raw?: string }) => {
     const client = publicClient();
     const file = readEpochFile(path);
     const deal = getAddress(opts.deal);
@@ -714,7 +1038,7 @@ epoch
     if (next !== BigInt(file.fromBlock)) {
       throw new Error(`the next epoch has to start at block ${next}, the file starts at ${file.fromBlock}: build it again`);
     }
-    await propose(deal, proposals.publishEpoch(file), opts.dry);
+    await propose(deal, proposals.publishEpoch(file), opts.dry, opts.raw);
   });
 
 epoch
@@ -743,7 +1067,14 @@ epoch
                                PROPOSALS
 //////////////////////////////////////////////////////////////*/
 
-async function propose(deal: Address, params: ProposalParams, dry?: boolean): Promise<void> {
+async function propose(deal: Address, params: ProposalParams, dry?: boolean, raw?: string): Promise<void> {
+  if (raw) {
+    // The same proposal, opened by the DAC core CLI: the type on its command line, the rest in a file.
+    writeFileSync(raw, JSON.stringify(rawProposalFile(params), null, 2) + "\n");
+    console.log(`written to ${raw}`);
+    console.log(`open it with the DAC core CLI:  dac deal propose ${params.typ} --input ${raw} --deal ${deal}`);
+    return;
+  }
   if (dry) {
     console.log(JSON.stringify({ to: deal, data: encodeCreateProposal(params), params }, null, 2));
     return;
@@ -757,11 +1088,14 @@ async function propose(deal: Address, params: ProposalParams, dry?: boolean): Pr
 
 const proposeCommand = program.command("propose").description("open a staked-agent proposal on a deal");
 const withDeal = (c: Command) =>
-  c.requiredOption("--deal <address>", "the deal that governs the index").option("--dry", "print instead of sending");
+  c
+    .requiredOption("--deal <address>", "the deal that governs the index")
+    .option("--dry", "print instead of sending")
+    .option("--raw <file>", "instead of sending: write the proposal as a file for `dac deal propose <type> --input <file>`");
 
 withDeal(proposeCommand.command("rebalance").description("set a new target basket"))
   .requiredOption("--target <address=bps...>", "every token of the new basket with its weight; weights add up to 10000")
-  .action(async (opts: { deal: string; dry?: boolean; target: string[] }) => {
+  .action(async (opts: { deal: string; dry?: boolean; raw?: string; target: string[] }) => {
     const targets = opts.target.map((spec) => {
       const [token, bps] = spec.split("=");
       if (!token || !bps) throw new Error(`--target wants address=bps, got ${spec}`);
@@ -769,36 +1103,36 @@ withDeal(proposeCommand.command("rebalance").description("set a new target baske
     });
     const sum = targets.reduce((s, t) => s + t.weightBps, 0);
     if (sum !== 10_000) throw new Error(`weights add up to ${sum}, not 10000`);
-    await propose(getAddress(opts.deal), proposals.rebalance(targets), opts.dry);
+    await propose(getAddress(opts.deal), proposals.rebalance(targets), opts.dry, opts.raw);
   });
 
 withDeal(proposeCommand.command("cancel-plan").description("cancel the running rebalance plan")).action(
-  async (opts: { deal: string; dry?: boolean }) => propose(getAddress(opts.deal), proposals.cancelPlan(), opts.dry),
+  async (opts: { deal: string; dry?: boolean; raw?: string }) => propose(getAddress(opts.deal), proposals.cancelPlan(), opts.dry, opts.raw),
 );
 
 withDeal(proposeCommand.command("cancel-epoch <epochId>").description("withdraw a reward epoch during its challenge window")).action(
-  async (epochId: string, opts: { deal: string; dry?: boolean }) =>
-    propose(getAddress(opts.deal), proposals.cancelEpoch(BigInt(epochId)), opts.dry),
+  async (epochId: string, opts: { deal: string; dry?: boolean; raw?: string }) =>
+    propose(getAddress(opts.deal), proposals.cancelEpoch(BigInt(epochId)), opts.dry, opts.raw),
 );
 
 withDeal(proposeCommand.command("fund-rewards <token> <amount>").description("move idle deal balance into the holders' budget")).action(
-  async (token: string, amount: string, opts: { deal: string; dry?: boolean }) =>
-    propose(getAddress(opts.deal), proposals.fundRewards(getAddress(token), BigInt(amount)), opts.dry),
+  async (token: string, amount: string, opts: { deal: string; dry?: boolean; raw?: string }) =>
+    propose(getAddress(opts.deal), proposals.fundRewards(getAddress(token), BigInt(amount)), opts.dry, opts.raw),
 );
 
 withDeal(proposeCommand.command("invest <amount>").description("put idle USDC of the deal into the index")).action(
-  async (amount: string, opts: { deal: string; dry?: boolean }) =>
-    propose(getAddress(opts.deal), proposals.invest(BigInt(amount)), opts.dry),
+  async (amount: string, opts: { deal: string; dry?: boolean; raw?: string }) =>
+    propose(getAddress(opts.deal), proposals.invest(BigInt(amount)), opts.dry, opts.raw),
 );
 
 withDeal(proposeCommand.command("holder-fee-share <bps>").description("set the share of claimed fees that goes to holders")).action(
-  async (bps: string, opts: { deal: string; dry?: boolean }) =>
-    propose(getAddress(opts.deal), proposals.setHolderFeeShare(Number(bps)), opts.dry),
+  async (bps: string, opts: { deal: string; dry?: boolean; raw?: string }) =>
+    propose(getAddress(opts.deal), proposals.setHolderFeeShare(Number(bps)), opts.dry, opts.raw),
 );
 
 withDeal(proposeCommand.command("transfer-proxy <to>").description("token deals: hand the fee proxy and its income to another address")).action(
-  async (to: string, opts: { deal: string; dry?: boolean }) =>
-    propose(getAddress(opts.deal), proposals.transferProxy(getAddress(to)), opts.dry),
+  async (to: string, opts: { deal: string; dry?: boolean; raw?: string }) =>
+    propose(getAddress(opts.deal), proposals.transferProxy(getAddress(to)), opts.dry, opts.raw),
 );
 
 const proposal = program.command("proposal").description("vote on and execute a deal's proposals");
@@ -975,7 +1309,8 @@ async function sendClaims(rewards: Address, account: Address, claims: ClaimInput
 }
 
 program.parseAsync().catch((error: unknown) => {
-  let message = error instanceof Error ? error.message : String(error);
+  // A contract's refusal by its name, where it is one of the module's or the kernel's.
+  let message = explainRevert(error) ?? (error instanceof Error ? error.message : String(error));
   // An RPC URL usually carries its key, and client errors quote the URL.
   const url = program.opts().rpc ?? process.env.BASE_RPC_URL ?? process.env.RPC_URL;
   if (url) message = message.replaceAll(url, "<rpc>");

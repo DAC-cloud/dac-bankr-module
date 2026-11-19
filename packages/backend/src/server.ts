@@ -44,4 +44,21 @@ const app = createApp({
   redact,
 });
 
-serve({ fetch: app.fetch, port }, () => console.log(`allocations API for chain ${chainId} on :${port}`));
+const server = serve({ fetch: app.fetch, port }, () => console.log(`allocations API for chain ${chainId} on :${port}`));
+
+// In a container the server is the first process, and a first process is not
+// stopped by a signal it does not handle: without this, every redeploy would
+// wait out the platform's kill timeout and cut the requests still open.
+let stopping = false;
+const stop = (signal: string) => {
+  if (stopping) return;
+  stopping = true;
+  console.log(`${signal}: finishing open requests`);
+  server.close(() => {
+    void (store instanceof PostgresStore ? store.close() : Promise.resolve()).finally(() => process.exit(0));
+  });
+  // A request that will not finish does not hold the stop.
+  setTimeout(() => process.exit(0), 10_000).unref();
+};
+process.on("SIGTERM", () => stop("SIGTERM"));
+process.on("SIGINT", () => stop("SIGINT"));
