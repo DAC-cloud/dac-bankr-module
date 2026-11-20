@@ -144,6 +144,8 @@ interface IIndexVault {
 }
 
 interface IIndexLens {
+    /// The price module the lens values every component with.
+    function priceModule() external view returns (address);
     function navUsdE18(address vault)
         external
         view
@@ -156,6 +158,8 @@ interface IIndexLens {
 
 interface IPriceModule {
     function price(address asset) external view returns (uint256 usdE18, uint8 mode, uint64 observedAt);
+    /// What `amount` of the asset is worth at that price. Reverts when the asset has no fresh price.
+    function valueUsd(address asset, uint256 amount, bool roundUp) external view returns (uint256 usdE18, uint8 mode);
 }
 
 interface IComponentRegistry {

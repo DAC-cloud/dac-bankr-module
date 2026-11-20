@@ -37,6 +37,7 @@ import {BnkrIndexDeal} from "../../src/deals/BnkrIndexDeal.sol";
 import {BnkrIndexManagerDeal} from "../../src/deals/BnkrIndexManagerDeal.sol";
 import {BnkrTokenDeal} from "../../src/deals/BnkrTokenDeal.sol";
 import {IndexHolderRewardsFactory} from "../../src/rewards/IndexHolderRewards.sol";
+import {BnkrIndexEvaluatorFactory} from "../../src/evaluators/BnkrIndexEvaluatorFactory.sol";
 
 /// @notice Bankr's index contracts, the Uniswap contracts they trade through and
 ///         the Doppler contract Bankr tokens earn their fees in, on Base mainnet.
@@ -77,6 +78,7 @@ abstract contract Deployers {
         BnkrIndexModuleFactory module;
         BnkrIndexProposalFactory proposalFactory;
         IndexHolderRewardsFactory rewardsFactory;
+        BnkrIndexEvaluatorFactory evaluatorFactory;
         address indexDealImpl;
         address managerDealImpl;
         address tokenDealImpl;
@@ -128,11 +130,15 @@ abstract contract Deployers {
         m.managerDealImpl = address(new BnkrIndexManagerDeal(a));
         m.tokenDealImpl = address(new BnkrTokenDeal(a));
         m.proposalFactory = new BnkrIndexProposalFactory();
+        // The evaluators read an index's price through Bankr's lens, and take
+        // the price module from the lens itself: the one the index is valued with.
+        m.evaluatorFactory = new BnkrIndexEvaluatorFactory(a.lens);
         m.module = new BnkrIndexModuleFactory(
             m.indexDealImpl,
             m.managerDealImpl,
             m.tokenDealImpl,
             address(m.proposalFactory),
+            address(m.evaluatorFactory),
             coreModule,
             BaseMainnet.USDC,
             BaseMainnet.DOPPLER_FEES

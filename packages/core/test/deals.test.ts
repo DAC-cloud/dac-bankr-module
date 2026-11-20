@@ -1,17 +1,20 @@
 import { describe, expect, it } from "vitest";
 import { zeroAddress, type Address } from "viem";
 import {
+  CURVES,
   DEAL_KIND,
   EVALUATOR_KIND,
   dealFile,
   encodeAttachConfig,
   encodeCreateConfig,
+  encodeIndexPerformanceConfig,
   encodeTimeUnlockConfig,
   encodeTokenDealConfig,
   proposals,
   rawProposalFile,
   type AttachConfig,
   type CreateConfig,
+  type IndexPerformanceConfig,
   type TimeUnlockConfig,
   type TokenDealConfig,
 } from "../src/index.ts";
@@ -67,6 +70,15 @@ const unlock: TimeUnlockConfig = {
   closeWhenDone: true,
 };
 
+// Rewards from 10% up to 60% up, mostly near the target, with a little at the hurdle and a dip a curve may have.
+const performance: IndexPerformanceConfig = {
+  hurdle: 1_100_000_000_000_000_000n,
+  target: 1_600_000_000_000_000_000n,
+  curve: [50_000_000_000_000_000n, -150_000_000_000_000_000n, 1_100_000_000_000_000_000n],
+  rewardShare: 800_000_000_000_000_000n,
+  closeAfter: 15_552_000n,
+};
+
 const strings = (value: unknown): unknown =>
   typeof value === "bigint"
     ? value.toString()
@@ -85,7 +97,28 @@ describe("deal terms for the DAC core CLI", () => {
       attach: { config: strings(attach), encoded: encodeAttachConfig(attach) },
       create: { config: strings(create), encoded: encodeCreateConfig(create) },
       unlock: { config: strings(unlock), encoded: encodeTimeUnlockConfig(unlock) },
+      performance: { config: strings(performance), encoded: encodeIndexPerformanceConfig(performance) },
     });
+  });
+
+  it("names the curves by what they pay halfway to the target", () => {
+    const at = (curve: readonly bigint[], x: bigint) => curve.reduceRight((y, c) => (y * x) / 10n ** 18n + c, 0n);
+    const half = 5n * 10n ** 17n;
+    expect(at(CURVES.linear, half)).toBe(half);
+    expect(at(CURVES.square, half)).toBe(half / 2n);
+    expect(at(CURVES.cube, half)).toBe(half / 4n);
+    for (const curve of Object.values(CURVES)) {
+      expect(at(curve, 0n)).toBe(0n);
+      expect(at(curve, 10n ** 18n)).toBe(10n ** 18n);
+    }
+  });
+
+  it("refuses evaluator terms the contract would refuse", () => {
+    expect(() => encodeIndexPerformanceConfig({ ...performance, target: performance.hurdle })).toThrow(/above the hurdle/);
+    expect(() => encodeIndexPerformanceConfig({ ...performance, hurdle: 0n })).toThrow(/above zero/);
+    expect(() => encodeIndexPerformanceConfig({ ...performance, curve: [] })).toThrow(/coefficients/);
+    expect(() => encodeIndexPerformanceConfig({ ...performance, curve: Array(9).fill(1n) })).toThrow(/coefficients/);
+    expect(() => encodeIndexPerformanceConfig({ ...performance, rewardShare: 10n ** 18n + 1n })).toThrow(/at most all/);
   });
 
   it("refuses an index whose components and weights do not pair up", () => {

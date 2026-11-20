@@ -26,11 +26,20 @@ library BnkrDealType {
 
 interface IBnkrIndexEvaluators {
     function createTimeUnlockEvaluator() external pure returns (bytes4);
+    function createIndexPriceEvaluator() external pure returns (bytes4);
+    function createIndexBasketEvaluator() external pure returns (bytes4);
 }
 
 library BnkrEvaluatorType {
     /// Unlocks rewards with time alone. `evaluatorConfig` = abi.encode(TimeUnlockConfig).
     bytes4 internal constant TIME_UNLOCK = IBnkrIndexEvaluators.createTimeUnlockEvaluator.selector;
+    /// Unlocks rewards as the index's price rises above where it stood when the DAC
+    /// approved the deal. For the two index deal kinds. `evaluatorConfig` =
+    /// abi.encode(IndexPerformanceConfig).
+    bytes4 internal constant INDEX_PRICE = IBnkrIndexEvaluators.createIndexPriceEvaluator.selector;
+    /// Unlocks rewards as the index does better than the basket it held when the DAC
+    /// approved the deal would have done, left alone. Same deals, same config.
+    bytes4 internal constant INDEX_BASKET = IBnkrIndexEvaluators.createIndexBasketEvaluator.selector;
 }
 
 /*//////////////////////////////////////////////////////////////
@@ -181,6 +190,26 @@ struct TimeUnlockConfig {
     // Close the deal once everything is unlocked. The kernel closes a deal by itself
     // when all of its rewards are converted, so this matters for a share below 1e18.
     bool closeWhenDone;
+}
+
+/// `evaluatorConfig` of the INDEX_PRICE and INDEX_BASKET evaluators. What is
+/// measured is a level against a start: 1e18 = where it started, 1.5e18 = 50% up.
+/// For INDEX_PRICE the level is the index's price (NAV per share) over its price
+/// at the start; for INDEX_BASKET it is the index's price over what the basket
+/// one share stood for at the start is worth at the same moment.
+struct IndexPerformanceConfig {
+    uint256 hurdle; // the level at which unlocking begins (1.1e18 = from 10% up)
+    uint256 target; // the level at which everything is unlocked
+    // The shape in between, as the kernel's revenue evaluator writes a curve: the
+    // coefficients of a polynomial, lowest power first. Its argument runs from 0 at
+    // the hurdle to 1e18 at the target; its value, cut to 0..1e18, is the part
+    // unlocked. [0, 1e18] is a straight line, [0, 0, 1e18] pays mostly near the target.
+    int256[] curve;
+    uint256 rewardShare; // share of the deal's rewards this evaluator unlocks in total (1e18 = all)
+    // Seconds after the DAC's approval from which an evaluation closes the deal,
+    // whatever has unlocked by then. 0 = this evaluator never closes it: mind that
+    // a deal nothing closes keeps its roles, locked ones included.
+    uint64 closeAfter;
 }
 
 /// `DealParams.dealConfig` of a BNKR_INDEX_MANAGER deal. The deal activates only

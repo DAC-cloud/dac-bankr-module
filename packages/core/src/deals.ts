@@ -19,8 +19,15 @@ export const DEAL_KIND = {
 } as const;
 export type DealKind = keyof typeof DEAL_KIND;
 
-/** The module's own evaluator (BnkrEvaluatorType): rewards unlock with time alone. */
-export const EVALUATOR_KIND = { timeUnlock: toFunctionSelector("createTimeUnlockEvaluator()") } as const;
+/** The module's own evaluators (BnkrEvaluatorType). */
+export const EVALUATOR_KIND = {
+  /** Rewards unlock with time alone. */
+  timeUnlock: toFunctionSelector("createTimeUnlockEvaluator()"),
+  /** Index deals: rewards unlock as the index's price rises above where it stood at the DAC's approval. */
+  indexPrice: toFunctionSelector("createIndexPriceEvaluator()"),
+  /** Index deals: rewards unlock as the index beats the basket it held at the DAC's approval. */
+  indexBasket: toFunctionSelector("createIndexBasketEvaluator()"),
+} as const;
 
 export interface GovernanceTerms {
   /** Seconds a proposal that hands a role or the proxy on waits after it passed. Not zero unless the roles are locked. */
@@ -85,6 +92,38 @@ export interface TimeUnlockConfig {
   closeWhenDone: boolean;
 }
 
+/**
+ * Terms of the two index evaluators. A level is measured against a start:
+ * 1e18 = where it started, 1.5e18 = 50% up.
+ */
+export interface IndexPerformanceConfig {
+  /** The level at which unlocking begins. */
+  hurdle: bigint;
+  /** The level at which everything is unlocked. */
+  target: bigint;
+  /**
+   * The shape in between: coefficients of a polynomial, lowest power first. Its
+   * argument runs from 0 at the hurdle to 1e18 at the target; its value, cut to
+   * 0..1e18, is the part unlocked.
+   */
+  curve: bigint[];
+  /** Share of the deal's rewards unlocked in total (1e18 = all). */
+  rewardShare: bigint;
+  /** Seconds after the DAC's approval from which an evaluation closes the deal. 0 = never. */
+  closeAfter: bigint;
+}
+
+const ONE = 10n ** 18n;
+/** Curves by name. A steeper one keeps the rewards for a level close to the target. */
+export const CURVES = {
+  /** In proportion to the way from the hurdle to the target. */
+  linear: [0n, ONE],
+  /** Halfway there pays a quarter. */
+  square: [0n, 0n, ONE],
+  /** Halfway there pays an eighth. */
+  cube: [0n, 0n, 0n, ONE],
+} as const satisfies Record<string, readonly bigint[]>;
+
 const GOVERNANCE = "struct GovernanceTerms { uint64 executionDelay; bool lockRoles; }";
 const REWARDS = "struct RewardsConfig { uint16 holderFeeShareBps; uint16 investToleranceBps; uint64 claimDelay; }";
 
@@ -109,6 +148,19 @@ const timeUnlockParameters = parseAbiParameters([
   "TimeUnlockConfig config",
   "struct TimeUnlockConfig { uint64 start; uint64 cliff; uint64 duration; uint256 rewardShare; bool closeWhenDone; }",
 ]);
+
+const performanceParameters = parseAbiParameters([
+  "IndexPerformanceConfig config",
+  "struct IndexPerformanceConfig { uint256 hurdle; uint256 target; int256[] curve; uint256 rewardShare; uint64 closeAfter; }",
+]);
+
+/** `DealParams.evaluatorConfig` of the module's INDEX_PRICE and INDEX_BASKET evaluators. */
+export function encodeIndexPerformanceConfig(config: IndexPerformanceConfig): Hex {
+  if (config.hurdle <= 0n || config.target <= config.hurdle) throw new Error("the target has to be above the hurdle, and the hurdle above zero");
+  if (config.curve.length === 0 || config.curve.length > 8) throw new Error("a curve has one to eight coefficients");
+  if (config.rewardShare > ONE) throw new Error("a reward share is at most all of the rewards");
+  return encodeAbiParameters(performanceParameters, [config]);
+}
 
 /** `DealParams.dealConfig` of a BNKR_TOKEN deal. */
 export function encodeTokenDealConfig(config: TokenDealConfig): Hex {

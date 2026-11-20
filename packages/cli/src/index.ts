@@ -27,6 +27,7 @@ import {
   checkEpochFile,
   claimTransaction,
   commitTransactions,
+  CURVES,
   dacAbi,
   dealAbi,
   dealFile,
@@ -38,6 +39,7 @@ import {
   encodeCreateConfig,
   encodeCreateProposal,
   encodeClaim,
+  encodeIndexPerformanceConfig,
   encodeTimeUnlockConfig,
   encodeTokenDealConfig,
   EVALUATOR_KIND,
@@ -48,6 +50,7 @@ import {
   fetchTransfersLogs,
   findBlockByTimestamp,
   hookAbi,
+  indexEvaluatorAbi,
   lensAbi,
   moduleAbi,
   payableBatches,
@@ -84,6 +87,13 @@ const program = new Command()
 /*//////////////////////////////////////////////////////////////
                               PLUMBING
 //////////////////////////////////////////////////////////////*/
+
+// `bnkr-index ... | head` closes the pipe before everything is written. That is
+// the reader having seen enough, not an error to print a stack trace for.
+process.stdout.on("error", (error: NodeJS.ErrnoException) => {
+  if (error.code === "EPIPE") process.exit(0);
+  throw error;
+});
 
 function rpcUrl(): string {
   const url = program.opts().rpc ?? process.env.BASE_RPC_URL ?? process.env.RPC_URL;
@@ -381,6 +391,72 @@ program
                   DEAL FILES FOR THE DAC CORE CLI
 //////////////////////////////////////////////////////////////*/
 
+program
+  .command("evaluator <evaluator>")
+  .description("show one of the module's index evaluators: its start, the level now, and what an evaluation would unlock at this moment")
+  .option("--start", "take the start, where the DAC's approval could not (anyone can, once the deal is approved)")
+  .action(async (arg: string, opts: { start?: boolean }) => {
+    const client = publicClient();
+    const address = getAddress(arg);
+    const read = { address, abi: indexEvaluatorAbi } as const;
+    if (opts.start) {
+      await send(address, encodeFunctionData({ abi: indexEvaluatorAbi, functionName: "start" }), "start taken");
+    }
+
+    const [vault, hurdle, target, rewardShare, curve, startedAt, unlocked, closesAt, [measured, level]] = await Promise.all([
+      client.readContract({ ...read, functionName: "vault" }),
+      client.readContract({ ...read, functionName: "hurdle" }),
+      client.readContract({ ...read, functionName: "target" }),
+      client.readContract({ ...read, functionName: "rewardShare" }),
+      client.readContract({ ...read, functionName: "curve" }),
+      client.readContract({ ...read, functionName: "startedAt" }),
+      client.readContract({ ...read, functionName: "unlocked" }),
+      client.readContract({ ...read, functionName: "closesAt" }),
+      client.readContract({ ...read, functionName: "level" }),
+    ]);
+    // The two kinds differ in what they wrote down at the start.
+    const startPrice = await client.readContract({ ...read, functionName: "startPrice" }).catch(() => undefined);
+    const basket = startPrice === undefined ? await client.readContract({ ...read, functionName: "basket" }) : undefined;
+
+    const one = 10n ** 18n;
+    // To a hundredth of a percent: finer than that is rounding, not a gain.
+    const gain = (value: bigint) => `${value >= one ? "+" : ""}${Number(formatUnits(value - one, 16)).toFixed(2)}%`;
+    const closeAfter = await client.readContract({ ...read, functionName: "closeAfter" });
+    const end =
+      closesAt !== 0n
+        ? `from ${date(Number(closesAt))}`
+        : closeAfter === 0n
+          ? "never by itself"
+          : `${Number(closeAfter) / 86_400} days after the DAC's approval`;
+    console.log(`${basket ? "starting-basket" : "index price"} evaluator ${address}`);
+    console.log(`  unlocks           ${percent(rewardShare)} of the deal's rewards, from ${gain(hurdle)} to ${gain(target)}`);
+    console.log(`  curve             ${curve.map((c) => formatUnits(c, 18)).join(", ")}  (coefficients, lowest power first)`);
+    console.log(`  closes the deal   ${end}`);
+    if (startedAt === 0n) {
+      console.log("  start             not taken: the DAC has not approved the deal, or the index had no complete price when it did");
+      console.log("                    once it has, anyone can take it: bnkr-index evaluator <evaluator> --start");
+      return;
+    }
+    console.log(`  index             ${vault}`);
+    if (startPrice !== undefined) {
+      console.log(`  start             ${date(Number(startedAt))}, at $${formatUnits(startPrice, 18)} a share`);
+    } else {
+      console.log(`  start             ${date(Number(startedAt))}, with ${basket!.length} assets to a share`);
+    }
+    if (!measured) {
+      console.log("  level now         cannot be read: an asset it needs has no fresh price. An evaluation now would unlock nothing");
+    } else {
+      const due = await client.readContract({ ...read, functionName: "unlockedAt", args: [level] });
+      console.log(`  level now         ${gain(level)} ${basket ? "against the starting basket" : "on the starting price"}`);
+      console.log(
+        due > unlocked
+          ? `  evaluated now     ${percent(due - unlocked)} more of the deal's rewards would unlock`
+          : "  evaluated now     nothing more would unlock",
+      );
+    }
+    console.log(`  unlocked so far   ${percent(unlocked)}`);
+  });
+
 // A deal is created by the DAC.cloud tooling (`dac deal create <file>`), which
 // knows the kernel's own deal kinds. For a module's kind it takes the terms
 // already encoded. These commands write that file.
@@ -401,6 +477,12 @@ interface DealTermOptions {
   unlockCliffDays: string;
   rewardShare: string;
   closeWhenDone?: boolean;
+  unlockOn?: string;
+  hurdle?: string;
+  target?: string;
+  curve: string;
+  curveCoefficients?: string;
+  closeAfterDays?: string;
   evaluator?: string;
   evaluatorConfig?: string;
   evaluatorModule?: string;
@@ -428,8 +510,14 @@ const withDealTerms = (c: Command) =>
     .option("--evaluate-after <days>", "after which anybody in the DAC may have the deal evaluated (default: the deal's length)")
     .option("--unlock-days <days>", "the agents' rewards unlock with time alone, evenly over this long from the DAC's approval")
     .option("--unlock-cliff-days <days>", "with --unlock-days: nothing unlocks before this", "0")
-    .option("--reward-share <percent>", "with --unlock-days: share of the rewards unlocked in total", "100")
     .option("--close-when-done", "with --unlock-days: close the deal once everything has unlocked")
+    .option("--unlock-on <price|basket>", "index deals: the rewards unlock with the index's price since the DAC's approval, or with how much the index beats the basket it held then")
+    .option("--hurdle <percent>", "with --unlock-on: the gain at which unlocking begins (10 = from 10% up)")
+    .option("--target <percent>", "with --unlock-on: the gain at which everything is unlocked")
+    .option("--curve <linear|square|cube>", "with --unlock-on: the shape in between; a steeper one keeps the rewards for a gain near the target", "linear")
+    .option("--curve-coefficients <a,b,...>", "with --unlock-on: a curve of your own, as polynomial coefficients, lowest power first (1 = 100%)")
+    .option("--close-after-days <days>", "with --unlock-on: an evaluation this long after the DAC's approval closes the deal, whatever has unlocked")
+    .option("--reward-share <percent>", "share of the deal's rewards the evaluator unlocks in total", "100")
     .option("--evaluator <selector>", "another evaluator instead of the time unlock: its kind...")
     .option("--evaluator-config <hex>", "...its encoded config...")
     .option("--evaluator-module <address>", "...and the module that makes it")
@@ -483,8 +571,34 @@ function writeDealFile(
   if (opts.evaluator) {
     if (!opts.evaluatorConfig || !opts.evaluatorModule) throw new Error("--evaluator needs --evaluator-config and --evaluator-module");
     evaluator = { selector: opts.evaluator as Hex, config: opts.evaluatorConfig as Hex, module: getAddress(opts.evaluatorModule) };
+  } else if (opts.unlockOn) {
+    if (opts.unlockDays) throw new Error("--unlock-days and --unlock-on are two ways to unlock the rewards: choose one");
+    if (kind === "token") throw new Error("--unlock-on reads an index's price: it is for the two index deal kinds, not for a token deal");
+    if (opts.unlockOn !== "price" && opts.unlockOn !== "basket") throw new Error("--unlock-on wants price or basket");
+    if (!opts.hurdle || !opts.target) throw new Error("say between which gains the rewards unlock: --hurdle <percent> --target <percent>");
+    const named = CURVES[opts.curve as keyof typeof CURVES];
+    if (!opts.curveCoefficients && !named) throw new Error(`no curve called ${opts.curve}: linear, square or cube, or --curve-coefficients`);
+    // Nothing but this evaluator, or every reward being converted, ends such a
+    // deal. With locked roles that end is also the only way the roles go back.
+    if (context.governance.lockRoles && !opts.closeAfterDays) {
+      throw new Error("with --lock-roles the index goes back only once the deal is closed: say when with --close-after-days <days>");
+    }
+    const one = 10n ** 18n;
+    evaluator = {
+      selector: opts.unlockOn === "price" ? EVALUATOR_KIND.indexPrice : EVALUATOR_KIND.indexBasket,
+      config: encodeIndexPerformanceConfig({
+        hurdle: one + scaled(opts.hurdle),
+        target: one + scaled(opts.target),
+        curve: opts.curveCoefficients ? opts.curveCoefficients.split(",").map((c) => parseUnits(c.trim(), 18)) : [...named],
+        rewardShare: scaled(opts.rewardShare),
+        closeAfter: opts.closeAfterDays ? days(opts.closeAfterDays) : 0n,
+      }),
+      module: context.module,
+    };
   } else {
-    if (!opts.unlockDays) throw new Error("say how the agents' rewards unlock: --unlock-days <days>, or name another evaluator with --evaluator");
+    if (!opts.unlockDays) {
+      throw new Error("say how the agents' rewards unlock: --unlock-days <days>, --unlock-on price|basket for an index deal, or another evaluator with --evaluator");
+    }
     evaluator = {
       selector: EVALUATOR_KIND.timeUnlock,
       config: encodeTimeUnlockConfig({
@@ -541,6 +655,8 @@ withDealTerms(dealFileCommand.command("token").description("a token deal: a Bank
         claimDelay: string;
       },
     ) => {
+      // Said before anything is read: a token deal manages no index.
+      if (opts.unlockOn) throw new Error("--unlock-on reads an index's price: it is for the two index deal kinds, not for a token deal");
       const client = publicClient();
       const context = await dealContext(client, opts);
       const tokenAddress = getAddress(opts.token);

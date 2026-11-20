@@ -8,16 +8,18 @@ import {IModuleFactory} from "dac-cloud/interfaces/IModuleFactory.sol";
 import {IDACCell} from "dac-cloud/interfaces/IDACCell.sol";
 import {UUPSProxy} from "dac-cloud/kernel/proxies/UUPSProxy.sol";
 import {CoreEvaluatorType} from "dac-cloud/modules/core/CoreModuleDeals.sol";
-import {BnkrDealType, BnkrEvaluatorType, CreateConfig, TimeUnlockConfig} from "./BnkrIndexTypes.sol";
+import {BnkrDealType, BnkrEvaluatorType, CreateConfig} from "./BnkrIndexTypes.sol";
 import {BnkrRewardsDealBase} from "./deals/BnkrRewardsDealBase.sol";
 import {IDopplerFees} from "./bankr/IDoppler.sol";
 import {BnkrFeeProxy} from "./token/BnkrFeeProxy.sol";
-import {TimeUnlockEvaluator} from "./evaluators/TimeUnlockEvaluator.sol";
+import {BnkrIndexEvaluatorFactory} from "./evaluators/BnkrIndexEvaluatorFactory.sol";
 
 /// @title BnkrIndexModuleFactory
 /// @notice DAC module for governing Bankr indexes and the tokens paired with
-///         them. Three deal kinds, one proposal factory, and one evaluator of
-///         its own that unlocks rewards with time. Deals can also use the core
+///         them. Three deal kinds, one proposal factory, and three evaluators
+///         of its own: one that unlocks rewards with time, and two for index
+///         deals that unlock them with the index's price, or with how much the
+///         index beats the basket it started from. Deals can also use the core
 ///         module's revenue evaluator, which scores the income they return to
 ///         the DAC.
 ///
@@ -36,6 +38,8 @@ contract BnkrIndexModuleFactory is IModuleFactory {
     address public immutable tokenDealImpl;
     /// The only deal-proposal factory deals of this module may use.
     address public immutable dealGovernanceFactory;
+    /// Makes the module's evaluators: their code does not fit in here.
+    BnkrIndexEvaluatorFactory public immutable evaluatorFactory;
     /// The only module whose evaluators these deals accept.
     address public immutable coreModule;
     IERC20 public immutable usdc;
@@ -53,7 +57,6 @@ contract BnkrIndexModuleFactory is IModuleFactory {
     event FeeProxyCreated(address indexed proxy, address indexed creator);
 
     error DealKindNotSupported(bytes4 dealKind);
-    error EvaluatorKindNotSupported(bytes4 evaluatorKind);
     error SponsorshipNotAuthorized();
     error NotDealManager();
 
@@ -62,6 +65,7 @@ contract BnkrIndexModuleFactory is IModuleFactory {
         address managerDealImpl_,
         address tokenDealImpl_,
         address dealGovernanceFactory_,
+        address evaluatorFactory_,
         address coreModule_,
         address usdc_,
         address dopplerFees_
@@ -71,6 +75,7 @@ contract BnkrIndexModuleFactory is IModuleFactory {
         tokenDealImpl = tokenDealImpl_;
         dopplerFees = IDopplerFees(dopplerFees_);
         dealGovernanceFactory = dealGovernanceFactory_;
+        evaluatorFactory = BnkrIndexEvaluatorFactory(evaluatorFactory_);
         coreModule = coreModule_;
         usdc = IERC20(usdc_);
     }
@@ -99,8 +104,10 @@ contract BnkrIndexModuleFactory is IModuleFactory {
     }
 
     function supportedEvaluatorKinds() external pure returns (bytes4[] memory kinds) {
-        kinds = new bytes4[](1);
+        kinds = new bytes4[](3);
         kinds[0] = BnkrEvaluatorType.TIME_UNLOCK;
+        kinds[1] = BnkrEvaluatorType.INDEX_PRICE;
+        kinds[2] = BnkrEvaluatorType.INDEX_BASKET;
     }
 
     function supportsDealKind(bytes4 dealKind) public pure returns (bool) {
@@ -114,27 +121,35 @@ contract BnkrIndexModuleFactory is IModuleFactory {
         return supportsDealKind(dealKind);
     }
 
-    // Only what has been tested with these deals: this module's time-unlock
-    // evaluator, and the core revenue evaluator, which scores the income a deal
-    // returns through its DealCell.
+    // Only what has been tested with these deals: this module's own evaluators,
+    // and the core revenue evaluator, which scores the income a deal returns
+    // through its DealCell.
     function dealAcceptsEvaluator(bytes4 dealKind, bytes4 evaluatorKind, address evaluatorModule)
         external
         view
         returns (bool)
     {
-        if (!supportsDealKind(dealKind)) return false;
-        return (evaluatorKind == BnkrEvaluatorType.TIME_UNLOCK && evaluatorModule == address(this))
-            || (evaluatorKind == CoreEvaluatorType.REVENUE_EVALUATOR && evaluatorModule == coreModule);
+        if (evaluatorModule == address(this)) return _ownEvaluatorFits(evaluatorKind, dealKind);
+        return supportsDealKind(dealKind) && evaluatorKind == CoreEvaluatorType.REVENUE_EVALUATOR
+            && evaluatorModule == coreModule;
     }
 
-    // The time-unlock evaluator is offered to this module's own deals only.
+    // The module's evaluators are offered to its own deals only.
     function evaluatorAcceptsDeal(bytes4 evaluatorKind, bytes4 dealKind, address dealModule)
         external
         view
         returns (bool)
     {
-        return
-            evaluatorKind == BnkrEvaluatorType.TIME_UNLOCK && dealModule == address(this) && supportsDealKind(dealKind);
+        return dealModule == address(this) && _ownEvaluatorFits(evaluatorKind, dealKind);
+    }
+
+    // The time unlock fits any of the module's deals. The two that read an
+    // index's price fit the deals that manage an index, and nothing else: they
+    // ask the deal which index that is.
+    function _ownEvaluatorFits(bytes4 evaluatorKind, bytes4 dealKind) internal pure returns (bool) {
+        if (evaluatorKind == BnkrEvaluatorType.TIME_UNLOCK) return supportsDealKind(dealKind);
+        return (evaluatorKind == BnkrEvaluatorType.INDEX_PRICE || evaluatorKind == BnkrEvaluatorType.INDEX_BASKET)
+            && (dealKind == BnkrDealType.BNKR_INDEX || dealKind == BnkrDealType.BNKR_INDEX_MANAGER);
     }
 
     function dealAcceptsGovernanceFactory(bytes4 dealKind, address governanceFactory) external view returns (bool) {
@@ -251,7 +266,6 @@ contract BnkrIndexModuleFactory is IModuleFactory {
         bytes4 evaluatorSelector,
         bytes calldata evaluatorConfig
     ) external returns (address) {
-        require(evaluatorSelector == BnkrEvaluatorType.TIME_UNLOCK, EvaluatorKindNotSupported(evaluatorSelector));
-        return address(new TimeUnlockEvaluator(dac, id, dealCell, abi.decode(evaluatorConfig, (TimeUnlockConfig))));
+        return evaluatorFactory.deploy(evaluatorSelector, dac, id, dealCell, evaluatorConfig);
     }
 }

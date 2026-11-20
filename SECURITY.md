@@ -105,6 +105,23 @@ If one of these is upgraded or misbehaves, the deals built on it are affected.
 - **The agents' rewards unlock from the DAC's approval.** `TimeUnlockEvaluator`
   starts its clock when the kernel records the approval (or at the configured
   start, if that is later), never when the deal is proposed.
+- **The index evaluators read at a moment somebody picks.** `IndexPriceEvaluator`
+  and `IndexBasketEvaluator` measure the index when an evaluation is asked for,
+  and keep what a good moment unlocked. The deal's stakers choose that moment
+  until the evaluation deadline, any holder of the DAC's token after it. A
+  brief high therefore counts in full: the curve between hurdle and target, and
+  the rewards limit, are what the DAC sets against that when it approves the
+  deal. Their prices are Bankr's (Chainlink feeds, and prices pushed by Bankr's
+  signer for assets without one): whoever can move those, or the thin market a
+  pushed price is taken from, can move a reading. Tokens sent straight to an
+  index do not: Bankr counts only what its own operations brought in.
+- **A starting basket has to stay priced.** `IndexBasketEvaluator` unlocks
+  nothing while any asset of the basket it started from has no fresh price,
+  and for good if one loses its price for good. The DAC's way out is another
+  evaluator for the deal.
+- **A deal with an index evaluator ends when it says so.** Without
+  `closeAfter`, and short of every reward being converted, nothing closes such
+  a deal, and a deal that is never closed keeps its roles, locked ones included.
 - **Gas for the kernel's hooks.** Where a deal is approved, closed or has its
   capital returned, the kernel guarantees each module hook a million of gas and
   reverts with `InsufficientGas` if it is not in hand. A wallet's gas estimate

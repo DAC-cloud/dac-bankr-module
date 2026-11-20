@@ -224,6 +224,7 @@ contract FeeProxyTest is TokenFixture {
             module.managerDealImpl(),
             module.tokenDealImpl(),
             address(proposalFactory),
+            address(module.evaluatorFactory()),
             address(coreModule),
             address(USDC),
             address(FEES)

@@ -7,9 +7,21 @@ import {
     CreateConfig,
     TokenDealConfig,
     TimeUnlockConfig,
+    IndexPerformanceConfig,
     BnkrDealType,
     BnkrEvaluatorType
 } from "../src/BnkrIndexTypes.sol";
+import {BnkrIndexEvaluatorFactory} from "../src/evaluators/BnkrIndexEvaluatorFactory.sol";
+import {IndexPriceEvaluator} from "../src/evaluators/IndexPriceEvaluator.sol";
+
+/// @dev The little an index evaluator reads when it is made for a deal not yet approved.
+contract KernelAndBankrStub {
+    uint256 public approvedAt;
+
+    function priceModule() external view returns (address) {
+        return address(this);
+    }
+}
 
 /// @notice A deal of this module is created through the DAC.cloud tooling from
 ///         terms the module's own tooling encodes (packages/core, `deals.ts`).
@@ -32,6 +44,38 @@ contract DealFixtureTest is Test {
         assertEq(bytes4(vm.parseJsonBytes(json, ".kinds.manager")), BnkrDealType.BNKR_INDEX_MANAGER);
         assertEq(bytes4(vm.parseJsonBytes(json, ".kinds.token")), BnkrDealType.BNKR_TOKEN);
         assertEq(bytes4(vm.parseJsonBytes(json, ".evaluators.timeUnlock")), BnkrEvaluatorType.TIME_UNLOCK);
+        assertEq(bytes4(vm.parseJsonBytes(json, ".evaluators.indexPrice")), BnkrEvaluatorType.INDEX_PRICE);
+        assertEq(bytes4(vm.parseJsonBytes(json, ".evaluators.indexBasket")), BnkrEvaluatorType.INDEX_BASKET);
+    }
+
+    function test_theIndexEvaluatorsTermsDecode_andTheContractTakesThem() public {
+        bytes memory encoded = vm.parseJsonBytes(json, ".performance.encoded");
+        IndexPerformanceConfig memory c = abi.decode(encoded, (IndexPerformanceConfig));
+
+        assertEq(c.hurdle, _uint(".performance.config.hurdle"));
+        assertEq(c.target, _uint(".performance.config.target"));
+        int256[] memory curve = vm.parseJsonIntArray(json, ".performance.config.curve");
+        assertEq(c.curve.length, curve.length);
+        for (uint256 i = 0; i < curve.length; i++) {
+            assertEq(c.curve[i], curve[i]);
+        }
+        assertEq(c.rewardShare, _uint(".performance.config.rewardShare"));
+        assertEq(c.closeAfter, _uint(".performance.config.closeAfter"));
+        assertEq(abi.encode(c), encoded);
+
+        // The same bytes through the module's evaluator factory, as the kernel passes them on.
+        KernelAndBankrStub stub = new KernelAndBankrStub();
+        BnkrIndexEvaluatorFactory factory = new BnkrIndexEvaluatorFactory(address(stub));
+        IndexPriceEvaluator e = IndexPriceEvaluator(
+            factory.deploy(BnkrEvaluatorType.INDEX_PRICE, address(stub), 1, address(stub), encoded)
+        );
+        assertEq(e.hurdle(), c.hurdle);
+        assertEq(e.target(), c.target);
+        assertEq(e.rewardShare(), c.rewardShare);
+        assertEq(e.closeAfter(), c.closeAfter);
+        // 5% of its share on reaching the hurdle, all of it at the target, as the tooling's curve says.
+        assertEq(e.unlockedAt(c.hurdle), c.rewardShare * 5 / 100);
+        assertEq(e.unlockedAt(c.target), c.rewardShare);
     }
 
     function test_aTokenDealsTermsDecode() public view {

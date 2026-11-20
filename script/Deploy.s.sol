@@ -43,6 +43,7 @@ contract Deploy is Script, Deployers {
         console2.log("module factory     ", address(m.module));
         console2.log("proposal factory   ", address(m.proposalFactory));
         console2.log("rewards factory    ", address(m.rewardsFactory));
+        console2.log("evaluator factory  ", address(m.evaluatorFactory));
         console2.log("index deal impl    ", m.indexDealImpl);
         console2.log("manager deal impl  ", m.managerDealImpl);
         console2.log("token deal impl    ", m.tokenDealImpl);
@@ -52,6 +53,7 @@ contract Deploy is Script, Deployers {
         vm.serializeAddress(o, "module", address(m.module));
         vm.serializeAddress(o, "proposalFactory", address(m.proposalFactory));
         vm.serializeAddress(o, "rewardsFactory", address(m.rewardsFactory));
+        vm.serializeAddress(o, "evaluatorFactory", address(m.evaluatorFactory));
         vm.serializeAddress(o, "indexDealImpl", m.indexDealImpl);
         vm.serializeAddress(o, "managerDealImpl", m.managerDealImpl);
         vm.writeJson(vm.serializeAddress(o, "tokenDealImpl", m.tokenDealImpl), vm.envOr("DEPLOYMENT_FILE", OUT));

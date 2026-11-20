@@ -17,6 +17,7 @@ export const knownErrorsAbi = parseAbi([
   "error AlreadyFulfilled()",
   "error AlreadyInitialized()",
   "error AlreadyVoted()",
+  "error CannotStartNow()",
   "error CapitalCallExpired()",
   "error CapitalWithdrawNotSupported()",
   "error CheckpointUnorderedInsertion()",
@@ -166,6 +167,8 @@ const HINTS: Record<string, string> = {
   InvalidExecutionDelay: "the wait before a handover must not be zero, and at most half of the deal's execution window; or lock the roles",
   ExecutionDelayNotPassed: "a proposal that hands a role or the proxy on waits after it passed: the DAC's time to veto it",
   ProposalNotExecutable: "the proposal has not passed, has expired, or is held by the DAC's veto",
+  CannotStartNow:
+    "the evaluator's start is already taken, the DAC has not approved the deal yet, or the index has no complete price at this moment",
 };
 
 /** The revert data somewhere inside an error a client library threw. */

@@ -24,7 +24,8 @@ A [DAC.cloud](https://dac.cloud) module that puts a Bankr index, and the tokens 
 - `BnkrFeeProxy` is the address a token is launched to before any DAC exists. It passes everything it earns to its owner: the creator at first, later the deal of the DAC the creator named.
 - `IndexHolderRewards` holds the holders' budget and pays it out by Merkle epochs. Anything sent to it is budget. Each epoch covers the blocks since the previous one and names them, so a proposal made for other blocks is refused; it sets its amounts aside, and can never pay more than that. Claims open after a challenge window and pay the holder whoever sends the transaction; a claim that was paid already is passed over, so a batch does not fail because somebody else sent one of its claims first.
 - `TimeUnlockEvaluator` unlocks a deal's rewards with time alone (cliff, then linear). Its clock starts when the DAC approves the deal, not when the deal is proposed: the days a deal is voted on earn nothing.
-- `BnkrIndexModuleFactory`, `BnkrIndexProposalFactory` wire the three deal kinds, the evaluator and the quorum rules into the kernel. The factory also creates the fee proxies, so a deal can tell a genuine one.
+- `IndexPriceEvaluator` and `IndexBasketEvaluator`, for the two index deal kinds, unlock rewards with the index itself: the first as its price rises above where it stood at the DAC's approval, the second as it beats the basket it held then. See [Paying the agents for the index](#paying-the-agents-for-the-index).
+- `BnkrIndexModuleFactory`, `BnkrIndexProposalFactory`, `BnkrIndexEvaluatorFactory` wire the three deal kinds, the evaluators and the quorum rules into the kernel. The module factory also creates the fee proxies, so a deal can tell a genuine one.
 
 Staked agents act through typed proposals (`BnkrProposalType`). The DAC itself can cancel a plan or an epoch, publish an epoch, or move the roles or the proxy out, with `DEAL_MESSAGE` kinds (`BnkrDealMessage`): none of that depends on a deal still having agents.
 
@@ -160,6 +161,28 @@ Two things to know about transactions that pass through the kernel:
 - **Voting opens the second after a proposal is created.** A vote sent in the same second fails with `VotingNotStarted`; send it again.
 
 `bnkr-index` names the module's and the kernel's contract errors when a call is refused. The DAC CLI shows a module's as four bytes: `0x311615c9` is `ExecutionDelayNotPassed`, and `bnkr-index proposal execute <deal> <id>` says when the wait ends.
+
+## Paying the agents for the index
+
+A deal's evaluator decides when its agents' rewards unlock. Beside time alone (`--unlock-days`) and the core module's revenue evaluator, an index deal can pay for what the index does:
+
+```bash
+# For the index going up: from 10% above its price at the DAC's approval, everything at 50%.
+pnpm bnkr-index deal-file manager ... --unlock-on price --hurdle 10 --target 50 --curve square --close-after-days 365
+
+# For management: for how much the index beats the basket it held at the DAC's approval.
+pnpm bnkr-index deal-file manager ... --unlock-on basket --hurdle 5 --target 25 --close-after-days 365
+
+# What an evaluation would unlock at this moment.
+pnpm bnkr-index evaluator <evaluator>
+```
+
+- **The price is Bankr's own.** Both read the index's NAV per share through Bankr's lens: Chainlink feeds for stocks and majors, prices Bankr's signer pushes for the rest. That is the price the index itself mints and redeems at, so an evaluator adds no oracle to it and is worth as much as it is. The index has no market price anywhere else: its Uniswap v4 pool is empty, the hook buys and sells the basket.
+- **The moment is picked, on purpose.** A reading is taken when somebody asks the kernel for an evaluation, and what it unlocked stays unlocked. Until the deal's evaluation deadline only its stakers can ask; after it, any holder of the DAC's token can. The curve is what keeps this in proportion: `linear` pays in proportion to the way from the hurdle to the target, `square` and `cube` keep most of the rewards for a level near the target, and `--curve-coefficients` takes a polynomial of your own.
+- **`price` pays for the market as much as for the agents.** `basket` does not: it writes down what one share stood for at the start, and compares the index with what that basket is worth at the same moment. A market that rises or falls moves both alike.
+- **`basket` needs a price for every asset it started with**, including one the index has long sold. A missing price is never taken for zero, or an asset without a price for an hour would look like a gain. An asset that loses its price for good therefore stops this evaluator from unlocking more. It suits indexes of assets that keep their price feeds.
+- **No fresh price, no reading.** When Bankr has no complete NAV (a stock outside its session, a signer that stopped pushing), an evaluation unlocks nothing and can be asked for again later. The start is taken at the DAC's approval; if the index had no complete price in that block, the first complete reading afterwards is the start, and anyone can take it (`bnkr-index evaluator <evaluator> --start`).
+- **Give the deal an end.** Only the kernel closes a deal, on an evaluator's word or when every reward is converted. `--close-after-days` makes an evaluation after that time close it; a deal with locked roles gives the index back only then, so `deal-file` asks for it.
 
 ## Holder rewards, step by step
 

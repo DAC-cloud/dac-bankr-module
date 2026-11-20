@@ -127,16 +127,24 @@ cleanup() {
     for pid in "${PIDS[@]:-}"; do [ -n "$pid" ] && stop_tree "$pid"; done
     docker rm -f "$PG" "$HASURA" "$REDIS" >/dev/null 2>&1 || true
     docker network rm "$NET" >/dev/null 2>&1 || true
-    rm -rf "$WORK" "$MANIFEST" "$MODULE_FILE"
+    rm -f "$MANIFEST" "$MODULE_FILE"
     rmdir "$(dirname "$MANIFEST")" 2>/dev/null || true
+    # The copies of the indexer and the backend go either way. After a failure
+    # the logs and configs stay, so that what went wrong can be read.
+    rm -rf "$WORK/indexer" "$WORK/backend"
+    if [ "$status" -eq 0 ]; then
+        rm -rf "$WORK"
+    else
+        echo "logs of the failed run: $WORK" >&2
+    fi
     exit "$status"
 }
 trap cleanup EXIT
 
-wait_for() { # wait_for <what> <command...>
+wait_for() { # wait_for <what> <command...>; two minutes, or WAIT_TRIES half-seconds
     local what=$1
     shift
-    for _ in $(seq 1 240); do
+    for _ in $(seq 1 "${WAIT_TRIES:-240}"); do
         "$@" >/dev/null 2>&1 && return 0
         sleep 0.5
     done
@@ -275,16 +283,18 @@ python3 -I - "$WORK/indexer/config.yaml" "$(manifest dacFactory)" "$(manifest bl
 import pathlib, re, sys
 path, factory, block, rpc = sys.argv[1:5]
 config = pathlib.Path(path).read_text()
-at = config.index("chains:\n")
-head, chains = config[:at], config[at:]
-# One chain: the fork, from the block the kernel was deployed at. Base is a
-# chain Envio would read from its hosted HyperSync, which knows nothing of a
-# fork: `for: sync` makes the node the source.
-chains = re.sub(r"- id: \d+", "- id: 8453", chains, count=1)
-chains = re.sub(r"start_block: \d+", f"start_block: {block}", chains, count=1)
-chains = re.sub(r"url: \S+\n", f"url: {rpc}\n      for: sync\n", chains, count=1)
-chains, found = re.subn(r"(- name: DACFactory\n\s+address:\n\s+- )0x[0-9a-fA-F]{40}", r"\g<1>" + factory, chains, count=1)
-assert found == 1, "the indexer's config has no DACFactory address to replace"
+head = config[: config.index("chains:\n")]
+contracts = re.findall(r"^  - name: (\w+)\s*$", head, re.M)
+assert "DACFactory" in contracts, "the indexer's config names no DACFactory contract"
+# The chains are written anew, whichever ones the checkout is set up for: one
+# chain, the fork, from the block the kernel was deployed at. Base is a chain
+# Envio would read from its hosted HyperSync, which knows nothing of a fork:
+# `for: sync` makes the node the source. Only the factory has an address; the
+# indexer finds every other contract from the factory's events.
+chains = f"chains:\n  - id: 8453\n    start_block: {block}\n    rpc:\n      url: {rpc}\n      for: sync\n    contracts:\n"
+for name in contracts:
+    addresses = f"\n          - {factory}" if name == "DACFactory" else " []"
+    chains += f"      - name: {name}\n        address:{addresses}\n"
 pathlib.Path(path).write_text(head + chains)
 EOF
 # RPC_URL_8453: the indexer's own reads of the chain (a proposal's quorum,
@@ -295,7 +305,8 @@ EOF
     exec ./node_modules/.bin/envio start -r) >"$WORK/indexer.log" 2>&1 &
 PIDS+=($!)
 indexed() { graphql '{ _meta { isReady } }' | grep -q '"isReady":true'; }
-wait_for "the indexer (see $WORK/indexer.log)" indexed
+# Its first start registers every table with Hasura, one call each: a minute or two, sometimes more.
+WAIT_TRIES=1200 wait_for "the indexer (see $WORK/indexer.log)" indexed
 await_indexer
 echo "ready, at block $(graphql '{ _meta { progressBlock } }' | sed -n 's/.*"progressBlock":\([0-9-]*\).*/\1/p')"
 

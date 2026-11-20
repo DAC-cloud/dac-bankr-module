@@ -176,6 +176,28 @@ export const dacAbi = parseAbi([
   "function getVotingConfig() view returns (VotingConfig config)",
 ]);
 
+/** The module's two index evaluators (src/evaluators): what they are set to and what they read now. */
+export const indexEvaluatorAbi = parseAbi([
+  "struct Holding { address token; uint256 amount; }",
+  "function vault() view returns (address)",
+  "function cell() view returns (address)",
+  "function hurdle() view returns (uint256)",
+  "function target() view returns (uint256)",
+  "function rewardShare() view returns (uint256)",
+  "function closeAfter() view returns (uint64)",
+  "function closesAt() view returns (uint256)",
+  "function curve() view returns (int256[])",
+  "function startedAt() view returns (uint64)",
+  "function unlocked() view returns (uint256)",
+  "function level() view returns (bool measured, uint256 value)",
+  "function unlockedAt(uint256 value) view returns (uint256)",
+  "function start()",
+  "function startPrice() view returns (uint256)",
+  "function basket() view returns (Holding[])",
+  "error CannotStartNow()",
+  "error InvalidConfig()",
+]);
+
 /** The kernel's DealManager and DealCell: what it takes to check that a deal is listed in a DAC. */
 export const dealManagerAbi = parseAbi(["function deals(uint256 id) view returns (address cell)"]);
 export const dealCellAbi = parseAbi(["function deal() view returns (address)"]);

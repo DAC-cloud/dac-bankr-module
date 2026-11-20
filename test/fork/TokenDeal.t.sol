@@ -699,6 +699,19 @@ contract TokenDealTest is TokenFixture {
         assertEq(rewards.budget(BBULL), budget);
     }
 
+    function test_create_refusesAnEvaluatorThatReadsAnIndexesPrice() public {
+        // A token deal manages no index: the two index evaluators have nothing to ask it.
+        bytes4[2] memory kinds = [BnkrEvaluatorType.INDEX_PRICE, BnkrEvaluatorType.INDEX_BASKET];
+        for (uint256 i = 0; i < kinds.length; i++) {
+            DealParams memory p = tokenDealParams(proxyLaunchConfig(tokenAddr, address(proxy)));
+            p.evaluatorModuleFactory = address(module);
+            p.evaluatorSelector = kinds[i];
+            vm.expectRevert(DACErrorsLib.EvaluatorNotCompatible.selector);
+            vm.prank(agent);
+            dealManager.createDealProposal(p);
+        }
+    }
+
     function test_create_needsTheDacsVeto_unlessTheProxyIsLocked() public {
         TokenDealConfig memory c = proxyLaunchConfig(tokenAddr, address(proxy));
         DealParams memory p = tokenDealParams(c);
