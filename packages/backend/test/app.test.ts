@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { decodeFunctionData } from "viem";
-import { rewardsAbi } from "@dac-cloud/bankr-index-core";
+import { DAC_CLOUD_BUILDER_CODE, readBuilderCodes, rewardsAbi } from "@dac-cloud/bankr-index-core";
 import { createApp } from "../src/app.ts";
 import { MemoryStore, type EpochStore } from "../src/store.ts";
 import { ALICE, BOB, CHAIN_ID, epochFile, FakeChain, MAIN, REWARDS, USDC } from "./fixtures.ts";
@@ -237,6 +237,9 @@ describe.each(databaseUrl ? ["memory", "postgres"] : ["memory"])("allocations AP
     expect(view.allocations.map((a) => a.status)).toEqual(["claimable", "claimable"]);
     expect(view.totals.find((t) => t.token === USDC)).toMatchObject({ claimable: "60", pending: "0" });
     expect(view.transaction).toMatchObject({ to: REWARDS, chainId: CHAIN_ID, value: "0" });
+
+    // A claim the API prepares says where it came from: DAC.cloud's Base Builder Code ends it.
+    expect(readBuilderCodes(view.transaction!.data)).toEqual([DAC_CLOUD_BUILDER_CODE]);
 
     const call = decodeFunctionData({ abi: rewardsAbi, data: view.transaction!.data });
     expect(call.functionName).toBe("claim");

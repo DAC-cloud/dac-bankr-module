@@ -9,6 +9,7 @@ import {
   type PublicClient,
 } from "viem";
 import { dopplerFeesAbi, dopplerTokenAbi, feeProxyAbi, moduleAbi } from "./abi.ts";
+import { withBuilderCodes, type BuilderCodesOption } from "./attribution.ts";
 import { BASE_MAINNET } from "./addresses.ts";
 
 /** A Uniswap v4 pool key, as Doppler stores it. */
@@ -145,7 +146,7 @@ export interface Transaction {
  */
 export async function commitTransactions(
   client: PublicClient,
-  input: { token: Address; proxy: Address; recipient: Address },
+  input: { token: Address; proxy: Address; recipient: Address; builderCodes?: BuilderCodesOption },
 ): Promise<{ transactions: Transaction[]; feeShare: bigint; locked: bigint }> {
   const token = getAddress(input.token);
   const proxy = getAddress(input.proxy);
@@ -157,7 +158,10 @@ export async function commitTransactions(
   if (feeShare > 0n) {
     transactions.push({
       to: BASE_MAINNET.dopplerFees,
-      data: encodeFunctionData({ abi: dopplerFeesAbi, functionName: "updateBeneficiary", args: [pool.poolId, proxy] }),
+      data: withBuilderCodes(
+        encodeFunctionData({ abi: dopplerFeesAbi, functionName: "updateBeneficiary", args: [pool.poolId, proxy] }),
+        input.builderCodes,
+      ),
       value: "0",
       chainId,
       description: `move the fee rights of ${token} to the proxy ${proxy} (cannot be undone)`,
@@ -166,7 +170,10 @@ export async function commitTransactions(
   if (vesting.locked > 0n) {
     transactions.push({
       to: token,
-      data: encodeFunctionData({ abi: erc20Abi, functionName: "approve", args: [proxy, vesting.locked] }),
+      data: withBuilderCodes(
+        encodeFunctionData({ abi: erc20Abi, functionName: "approve", args: [proxy, vesting.locked] }),
+        input.builderCodes,
+      ),
       value: "0",
       chainId,
       description: `let the proxy move the ${vesting.locked} vested tokens that are still locked, as they unlock`,

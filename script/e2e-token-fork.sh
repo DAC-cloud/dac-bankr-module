@@ -118,7 +118,25 @@ state[key] = value
 json.dump(state, open(path, 'w'), indent=2)" "$STATE" "$1" "$2"
 }
 balance() { "$BIN/cast" call "$1" "balanceOf(address)(uint256)" "$2" --rpc-url "$RPC" | cut -d' ' -f1; }
-cli() { pnpm -s bnkr-index --rpc "$RPC" "$@"; }
+# What the CLI prints is kept, to find the transactions it sent at the end.
+CLI_LOG="deployments/e2e-token-cli.log"
+rm -f "$CLI_LOG"
+cli() { pnpm -s bnkr-index --rpc "$RPC" "$@" | tee -a "$CLI_LOG"; }
+
+# Every transaction the CLI sends has to end in DAC.cloud's Base Builder Code:
+# an ERC-8021 suffix (the code, its length, schema 0, the marker). Read back
+# from the chain, for every transaction of the run.
+BUILDER_CODE_SUFFIX=62635f35676c35653877320b0080218021802180218021802180218021
+check_attribution() {
+    local sent hash
+    sent=$(grep -oE "0x[0-9a-f]{64} \(block" "$CLI_LOG" | cut -d' ' -f1 | sort -u)
+    [ -n "$sent" ] || { echo "the CLI sent no transaction?"; exit 1; }
+    for hash in $sent; do
+        "$BIN/cast" tx "$hash" input --rpc-url "$RPC" | grep -q "${BUILDER_CODE_SUFFIX}\$" ||
+            { echo "$hash does not carry the builder code"; exit 1; }
+    done
+    echo "  all $(echo "$sent" | wc -l) of them"
+}
 
 stage stage1 "deploy the DAC kernel and the Bankr index module"
 MODULE=$(read_state module)
@@ -251,6 +269,10 @@ echo "=== the deal ran with locked roles: nobody could hand the proxy on. It is 
 PRIVATE_KEY=$KEEPER_KEY cli reclaim "$DEAL"
 advance 2
 cli token proxy show "$PROXY" --token "$TOKEN"
+
+echo
+echo "=== the transactions the CLI sent carry DAC.cloud's Base Builder Code"
+check_attribution
 
 echo
 echo "=== final state"

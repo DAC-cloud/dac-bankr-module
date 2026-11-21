@@ -6,6 +6,7 @@ import {
   checkEpochFile,
   commitTransactions,
   computeWeights,
+  DAC_CLOUD_BUILDER_CODE,
   DAC_MESSAGE,
   dopplerFeesAbi,
   holderScope,
@@ -14,6 +15,7 @@ import {
   poolIdOf,
   PROPOSAL,
   proposals,
+  readBuilderCodes,
   recomputeEpoch,
   tokenExclusions,
   type Transfer,
@@ -252,6 +254,20 @@ describe("commitTransactions", () => {
     const approve = decodeFunctionData({ abi: erc20Abi, data: transactions[1]!.data });
     expect(approve.functionName).toBe("approve");
     expect(approve.args).toEqual([getAddress(PROXY), 11_000n]);
+
+    // Whoever sends them, both say where they were prepared.
+    for (const tx of transactions) expect(readBuilderCodes(tx.data)).toEqual([DAC_CLOUD_BUILDER_CODE]);
+  });
+
+  it("leaves the transactions bare when asked to", async () => {
+    const { transactions } = await commitTransactions(client(95n * 10n ** 16n, 15_000n, 4_000n), {
+      token: TOKEN,
+      proxy: PROXY,
+      recipient: RECIPIENT,
+      builderCodes: false,
+    });
+    expect(transactions).toHaveLength(2);
+    for (const tx of transactions) expect(readBuilderCodes(tx.data)).toEqual([]);
   });
 
   it("asks for nothing the account does not have", async () => {

@@ -10,3 +10,4 @@ export * from "./verify.ts";
 export * from "./token.ts";
 export * from "./deals.ts";
 export * from "./errors.ts";
+export * from "./attribution.ts";

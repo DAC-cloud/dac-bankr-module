@@ -190,7 +190,11 @@ await_indexer() {
 }
 
 # This module's CLI, against the fork.
-cli() { BASE_RPC_URL="$RPC" pnpm -s bnkr-index "$@"; }
+# What it prints is kept, to find the transactions it sent at the end.
+cli() { BASE_RPC_URL="$RPC" pnpm -s bnkr-index "$@" | tee -a "$WORK/cli.log"; }
+# The ERC-8021 suffix of DAC.cloud's Base Builder Code: the code, its length, schema 0, the marker.
+BUILDER_CODE_SUFFIX=62635f35676c35653877320b0080218021802180218021802180218021
+attributed() { "$BIN/cast" tx "$1" input --rpc-url "$RPC" | grep -q "${BUILDER_CODE_SUFFIX}\$"; }
 # The DAC core CLI as one of the actors, through the backend: dac <actor> <args...>
 # It looks DACs, deals and proposals up in the indexer, so the indexer has to
 # have seen what the step before did.
@@ -410,7 +414,7 @@ cli deal-file token --module "$MODULE" --dac "$DAC" --name "COMME income" \
     --description "The token's trading fees and vested allocation, governed by its holders" \
     --token "$TOKEN" --proxy "$PROXY" --vesting-locked 15000000000 --holder-fee-share 2000 --claim-delay 3600 \
     --execution-delay "$EXECUTION_DELAY" --rewards-limit 60000000 --reward-pool 25 --evaluate-after 60 \
-    --unlock-days 60 --out "$WORK/deal.json" | head -1
+    --unlock-days 60 --out "$WORK/deal.json" | sed -n '1p'
 dac agent auth login >/dev/null
 dac agent deal create "$WORK/deal.json" --dac "$DAC" >"$WORK/deal-created.json"
 DEAL=$(jget dealAddress <"$WORK/deal-created.json")
@@ -510,6 +514,20 @@ EARNED=$(minus "$(call "$WRAPPED" "balanceOf(address)(uint256)" "$AGENT")" "$BEF
 CONVERTED=$(call "$DEAL_CELL" "rewardsConvertedPct()(uint256)")
 
 # ─── What each part of the stack says happened ───────────────────────────────
+
+step "every transaction this module's CLI sent carries DAC.cloud's Base Builder Code"
+SENT=$(grep -oE "0x[0-9a-f]{64} \(block" "$WORK/cli.log" | cut -d' ' -f1 | sort -u)
+[ -n "$SENT" ] || fail "the CLI sent no transaction?"
+for hash in $SENT; do
+    attributed "$hash" || fail "$hash does not carry the builder code"
+done
+echo "all $(echo "$SENT" | wc -l) of them"
+# The DAC core CLI tags its own since SDK 0.3.0. Said here, not required: it is not this repository's to decide.
+if attributed "$(jget txHash <"$WORK/deal-created.json")"; then
+    echo "and so does the DAC core CLI's (the deal's creation)"
+else
+    echo "the DAC core CLI's deal creation does not: is the SDK checkout built from 0.3.0 or later?"
+fi
 
 step "the chain, the DAC.cloud indexer and the allocations API"
 await_indexer

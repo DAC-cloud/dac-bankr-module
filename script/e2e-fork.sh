@@ -122,7 +122,25 @@ API_PORT="${E2E_API_PORT:-8791}"
 API="http://127.0.0.1:$API_PORT"
 UPLOAD_TOKEN="e2e-upload-token-for-the-fork"
 EPOCH="deployments/e2e-epoch.json"
-cli() { pnpm -s bnkr-index --rpc "$RPC" "$@"; }
+# What the CLI prints is kept, to find the transactions it sent at the end.
+CLI_LOG="deployments/e2e-cli.log"
+rm -f "$CLI_LOG"
+cli() { pnpm -s bnkr-index --rpc "$RPC" "$@" | tee -a "$CLI_LOG"; }
+
+# Every transaction the CLI sends has to end in DAC.cloud's Base Builder Code:
+# an ERC-8021 suffix (the code, its length, schema 0, the marker). Read back
+# from the chain, for every transaction of the run.
+BUILDER_CODE_SUFFIX=62635f35676c35653877320b0080218021802180218021802180218021
+check_attribution() {
+    local sent hash
+    sent=$(grep -oE "0x[0-9a-f]{64} \(block" "$CLI_LOG" | cut -d' ' -f1 | sort -u)
+    [ -n "$sent" ] || { echo "the CLI sent no transaction?"; exit 1; }
+    for hash in $sent; do
+        "$BIN/cast" tx "$hash" input --rpc-url "$RPC" | grep -q "${BUILDER_CODE_SUFFIX}\$" ||
+            { echo "$hash does not carry the builder code"; exit 1; }
+    done
+    echo "  all $(echo "$sent" | wc -l) of them"
+}
 
 echo
 echo "=== allocations API"
@@ -170,6 +188,10 @@ advance 3600
 echo
 echo "=== a keeper claims for the holder, from the files the API serves"
 PRIVATE_KEY=$FOUNDER_KEY cli claim "$TRADER" --rewards "$REWARDS" --api "$API" --send
+
+echo
+echo "=== the transactions the CLI sent carry DAC.cloud's Base Builder Code"
+check_attribution
 
 echo
 echo "=== final state"

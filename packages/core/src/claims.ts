@@ -1,5 +1,6 @@
 import { getAddress, type Address, type Hex, type PublicClient } from "viem";
 import { rewardsAbi } from "./abi.ts";
+import { withBuilderCodes, type BuilderCodesOption } from "./attribution.ts";
 import { allocationsOf, type EpochFile } from "./epoch.ts";
 import { encodeClaim, type ClaimInput } from "./governance.ts";
 import { buildTree, proofFor, type RewardsTree } from "./merkle.ts";
@@ -215,7 +216,7 @@ export function claimTransaction(
   chainId: number,
   account: Address,
   entries: AccountEntry[],
-  options: { token?: Address; perTransaction?: number } = {},
+  options: { token?: Address; perTransaction?: number; builderCodes?: BuilderCodesOption } = {},
 ): { claims: ClaimInput[]; transaction: ClaimTransaction | null; transactions: ClaimTransaction[] } {
   const only = options.token ? getAddress(options.token) : undefined;
   // The contract pays an account once per epoch and token, and refuses a batch that asks twice.
@@ -234,7 +235,9 @@ export function claimTransaction(
   const transactions: ClaimTransaction[] = [];
   for (let i = 0; i < claims.length; i += size) {
     const batch = claims.slice(i, i + size);
-    transactions.push({ to: getAddress(rewards), data: encodeClaim(batch), value: "0", chainId, claims: batch.length });
+    // Whoever sends it, a claim prepared here says where it came from (see attribution.ts).
+    const data = withBuilderCodes(encodeClaim(batch), options.builderCodes);
+    transactions.push({ to: getAddress(rewards), data, value: "0", chainId, claims: batch.length });
   }
   return { claims, transaction: transactions[0] ?? null, transactions };
 }

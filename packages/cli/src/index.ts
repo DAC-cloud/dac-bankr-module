@@ -70,6 +70,7 @@ import {
   statusOf,
   tokenDealAbi,
   vaultAbi,
+  withBuilderCodes,
   type ClaimInput,
   type DealKind,
   type EpochFile,
@@ -115,12 +116,16 @@ function wallet() {
   return { account, client: createWalletClient({ account, chain: base, transport: transport() }) };
 }
 
-async function send(to: Address, data: Hex, what: string): Promise<Hex> {
+async function send(to: Address, call: Hex, what: string): Promise<Hex> {
   const { account, client } = wallet();
   const reader = publicClient();
   // A call to an address without code succeeds and does nothing: a mistyped
   // address would otherwise be reported as a success.
   if (!(await reader.getCode({ address: to }))) throw new Error(`${to} is not a contract`);
+  // Every transaction this CLI sends ends in DAC.cloud's Base Builder Code.
+  // It is put on here, in the one place they all pass, and the dry run and
+  // the gas estimate see the transaction as it will be sent.
+  const data = withBuilderCodes(call);
   // A dry run first: a revert shows its reason before any gas is spent.
   await reader.call({ account: account.address, to, data });
   const hash = await client.sendTransaction({ to, data });
@@ -1192,7 +1197,8 @@ async function propose(deal: Address, params: ProposalParams, dry?: boolean, raw
     return;
   }
   if (dry) {
-    console.log(JSON.stringify({ to: deal, data: encodeCreateProposal(params), params }, null, 2));
+    // A transaction for somebody else to send: with the builder code, as if sent from here.
+    console.log(JSON.stringify({ to: deal, data: withBuilderCodes(encodeCreateProposal(params)), params }, null, 2));
     return;
   }
   const hash = await send(deal, encodeCreateProposal(params), "proposal created");

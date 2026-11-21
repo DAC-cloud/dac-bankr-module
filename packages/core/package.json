@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@openzeppelin/merkle-tree": "^1.0.7",
-    "viem": "^2.21.0"
+    "ox": "^0.14.5",
+    "viem": "^2.45.0"
   }
 }

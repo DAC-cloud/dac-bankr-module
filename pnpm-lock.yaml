@@ -39,7 +39,7 @@ importers:
         specifier: ^4.19.0
         version: 4.23.15
       viem:
-        specifier: ^2.21.0
+        specifier: ^2.45.0
         version: 2.57.19(typescript@5.9.3)
     devDependencies:
       '@types/pg':
@@ -55,7 +55,7 @@ importers:
         specifier: ^12.1.0
         version: 12.1.0
       viem:
-        specifier: ^2.21.0
+        specifier: ^2.45.0
         version: 2.57.19(typescript@5.9.3)
 
   packages/core:
@@ -63,8 +63,11 @@ importers:
       '@openzeppelin/merkle-tree':
         specifier: ^1.0.7
         version: 1.0.8
+      ox:
+        specifier: ^0.14.5
+        version: 0.14.65(typescript@5.9.3)
       viem:
-        specifier: ^2.21.0
+        specifier: ^2.45.0
         version: 2.57.19(typescript@5.9.3)
 
 packages:

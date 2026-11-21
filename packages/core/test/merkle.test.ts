@@ -8,6 +8,7 @@ import {
   encodeClaim,
   proofFor,
   proposals,
+  withBuilderCodes,
   DAC_MESSAGE,
   PROPOSAL,
   type Allocation,
@@ -168,6 +169,8 @@ describe("the Solidity side reads what this side writes", () => {
       proposalTyp: proposal.typ,
       proposalData: proposal.data,
       claimCalldata: encodeClaim(claims),
+      // The same claims as a transaction prepared here carries them: with the builder code at the end.
+      claimCalldataAttributed: withBuilderCodes(encodeClaim(claims)),
       // Every type and message kind, in the order the Forge test lists them.
       proposalTypes: Object.values(PROPOSAL),
       dacMessages: Object.values(DAC_MESSAGE),

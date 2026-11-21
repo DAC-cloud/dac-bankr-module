@@ -71,6 +71,42 @@ contract EpochFixtureTest is Test {
         assertEq(rewards.epochClaimed(1, tokens[1]), totals[1]);
     }
 
+    function test_aClaimThatCarriesTheBuilderCodePaysTheSame() public {
+        (
+            bytes32 root,
+            uint64 fromBlock,
+            uint64 toBlock,
+            address[] memory tokens,
+            uint256[] memory totals,
+            string memory uri
+        ) = abi.decode(
+            vm.parseJsonBytes(json, ".proposalData"), (bytes32, uint64, uint64, address[], uint256[], string)
+        );
+        rewards.publishEpoch(root, fromBlock, toBlock, tokens, totals, uri);
+
+        // The tooling ends every transaction it prepares with a Base Builder
+        // Code (ERC-8021): bytes after the arguments, which the contract never reads.
+        bytes memory plain = vm.parseJsonBytes(json, ".claimCalldata");
+        bytes memory attributed = vm.parseJsonBytes(json, ".claimCalldataAttributed");
+        assertGt(attributed.length, plain.length);
+        bytes16 marker;
+        uint256 end = attributed.length;
+        assembly {
+            marker := mload(add(add(attributed, 0x20), sub(end, 16)))
+        }
+        assertEq(marker, bytes16(0x80218021802180218021802180218021), "ends in the ERC-8021 marker");
+
+        (bool ok,) = address(rewards).call(attributed);
+        assertTrue(ok, "the attributed claim is accepted");
+
+        address[] memory accounts = vm.parseJsonAddressArray(json, ".accounts");
+        address[] memory leafTokens = vm.parseJsonAddressArray(json, ".tokens");
+        uint256[] memory amounts = vm.parseJsonUintArray(json, ".amounts");
+        for (uint256 i = 0; i < accounts.length; i++) {
+            assertEq(IERC20(leafTokens[i]).balanceOf(accounts[i]), amounts[i], "paid exactly its leaf");
+        }
+    }
+
     function test_eachProofAlsoWorksOnItsOwn() public {
         rewards.publishEpoch(
             vm.parseJsonBytes32(json, ".root"),

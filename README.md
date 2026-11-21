@@ -258,6 +258,14 @@ Environment:
 
 Deploying on Railway: `railway.toml` builds `packages/backend/Dockerfile` from the repository root. Add a Postgres service, reference its `DATABASE_URL`, and set `RPC_URL` and `UPLOAD_TOKEN`.
 
+## Attribution
+
+Every transaction `bnkr-index` sends ends in DAC.cloud's [Base Builder Code](https://docs.base.org/specifications/builder-codes/overview), `bc_5gl5e8w2`, and so does every transaction this tooling prepares for somebody else to send: the claims the CLI prints and the allocations API returns, the two transactions of `token commit`, a proposal printed with `--dry`. The DAC core CLI does the same for the governance transactions it sends.
+
+The code is an ERC-8021 suffix: a few bytes after the calldata that tell Base which app a transaction came from. Contracts do not read them, so a call does exactly what it did without them, for a few hundred gas more.
+
+An app built on `packages/core` can name itself beside DAC.cloud, or send no code at all: the functions that prepare transactions take `builderCodes` (`[yourCode, DAC_CLOUD_BUILDER_CODE]`, or `false`), and `withBuilderCodes(data, codes)` ends any calldata the same way.
+
 ## Writing your own module
 
 This repository doubles as a worked example of a DAC.cloud module that governs an outside protocol. The patterns worth copying:
