@@ -47,8 +47,9 @@ interface IWrappedMainToken {
 ///         waits the deal's execution delay first. A deal created with
 ///         `lockRoles` cannot: it keeps the proxy for as long as it runs, and
 ///         once the kernel has closed it the proxy goes back to whoever held
-///         it before (`reclaim`). A deal that was given the proxy and never
-///         approved gives it back the same way.
+///         it before (`reclaim`): to its creator as good as new, or to the
+///         earlier deal the DAC took it from, still taken over. A deal that was
+///         given the proxy and never approved gives it back the same way.
 contract BnkrTokenDeal is BnkrRewardsDealBase {
     using SafeERC20 for IERC20;
 
@@ -84,6 +85,10 @@ contract BnkrTokenDeal is BnkrRewardsDealBase {
     /// Who held the proxy before this deal took it. A deal with locked roles
     /// gives it back there when it ends.
     address public handoverFrom;
+    /// True when this deal took the proxy over itself, from an owner who had
+    /// named the DAC. False when the DAC handed it a proxy that an earlier deal
+    /// had taken over already.
+    bool public tookOver;
 
     event TokenBound(address indexed token, address indexed proxy, address indexed rewards);
     event Activated(address indexed token, address indexed proxy);
@@ -183,7 +188,10 @@ contract BnkrTokenDeal is BnkrRewardsDealBase {
 
         // Reverts unless the proxy's owner named this DAC. A deal that follows
         // an earlier one is handed the proxy by the DAC and owns it already.
-        if (proxy.owner() != address(this)) proxy.attach(id);
+        if (proxy.owner() != address(this)) {
+            proxy.attach(id);
+            tookOver = true;
+        }
         // Attached, the proxy pays out only when this deal asks. One that was
         // handed over without attaching would let anybody push income here
         // outside `claim`, past the split.
@@ -306,8 +314,16 @@ contract BnkrTokenDeal is BnkrRewardsDealBase {
             // What the token earned while the deal ran is the DAC's and its holders'.
             _claim(p);
             status = Status.ENDED;
-            // Free of the takeover: its owner can name another DAC, as with a new proxy.
-            p.release(to);
+            if (tookOver) {
+                // Free of the takeover: its owner can name another DAC, as with a new proxy.
+                p.release(to);
+            } else {
+                // It came from an earlier deal and goes back as it came, taken
+                // over: that deal collects through its own `claim` again. Freed,
+                // the proxy would pay out to it at anybody's call, past the
+                // split, and no deal could ever take it over again.
+                p.transferOwnership(to);
+            }
         }
         emit Reclaimed(to);
     }
@@ -333,6 +349,7 @@ contract BnkrTokenDeal is BnkrRewardsDealBase {
     }
 
     function _beforeCreateProposal(ProposalParams calldata params) internal view override {
+        _requireNotClosed();
         if (!_isModuleProposal(params.typ)) return;
         _requireOpenFor(_isRewardsProposal(params.typ));
 

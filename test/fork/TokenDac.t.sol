@@ -22,6 +22,7 @@ import {BnkrFeeProxy} from "../../src/token/BnkrFeeProxy.sol";
 import {IndexHolderRewards} from "../../src/rewards/IndexHolderRewards.sol";
 import {IDopplerToken, BankrLaunch} from "../../script/common/BankrLaunch.sol";
 import {Merkle} from "../base/Merkle.sol";
+import {evenUnlock} from "../../script/common/TimeUnlock.sol";
 
 /// @notice The product, start to finish, against live contracts: a creator
 ///         launches a token paired with an index, the token's community forms a
@@ -165,9 +166,7 @@ contract TokenDacTest is TokenFixture {
         p.rewardsLimit = REWARDS;
         p.evaluatorModuleFactory = address(module);
         p.evaluatorSelector = BnkrEvaluatorType.TIME_UNLOCK;
-        p.evaluatorConfig = abi.encode(
-            TimeUnlockConfig({start: 0, cliff: 0, duration: 60 days, rewardShare: 1e18, closeWhenDone: false})
-        );
+        p.evaluatorConfig = abi.encode(evenUnlock(0, 60 days, 1e18, false));
 
         vm.recordLogs();
         vm.prank(agent);

@@ -13,6 +13,7 @@ import {
 } from "../src/BnkrIndexTypes.sol";
 import {BnkrIndexEvaluatorFactory} from "../src/evaluators/BnkrIndexEvaluatorFactory.sol";
 import {IndexPriceEvaluator} from "../src/evaluators/IndexPriceEvaluator.sol";
+import {TimeUnlockEvaluator} from "../src/evaluators/TimeUnlockEvaluator.sol";
 
 /// @dev The little an index evaluator reads when it is made for a deal not yet approved.
 contract KernelAndBankrStub {
@@ -141,14 +142,24 @@ contract DealFixtureTest is Test {
         assertEq(abi.encode(c), vm.parseJsonBytes(json, ".create.encoded"));
     }
 
-    function test_theEvaluatorsTermsDecode() public view {
+    function test_theEvaluatorsTermsDecode() public {
         TimeUnlockConfig memory c = abi.decode(vm.parseJsonBytes(json, ".unlock.encoded"), (TimeUnlockConfig));
 
         assertEq(c.start, _uint(".unlock.config.start"));
         assertEq(c.cliff, _uint(".unlock.config.cliff"));
-        assertEq(c.duration, _uint(".unlock.config.duration"));
-        assertEq(c.rewardShare, _uint(".unlock.config.rewardShare"));
-        assertEq(c.closeWhenDone, vm.parseJsonBool(json, ".unlock.config.closeWhenDone"));
+        assertEq(c.schedule.length, 3);
+        for (uint256 i = 0; i < c.schedule.length; i++) {
+            string memory point = string.concat(".unlock.config.schedule[", vm.toString(i), "]");
+            assertEq(c.schedule[i].elapsed, _uint(string.concat(point, ".elapsed")));
+            assertEq(c.schedule[i].share, _uint(string.concat(point, ".share")));
+        }
+        assertEq(c.linear, vm.parseJsonBool(json, ".unlock.config.linear"));
+        assertEq(c.closeAfter, _uint(".unlock.config.closeAfter"));
+
+        // And the evaluator takes them.
+        TimeUnlockEvaluator e = new TimeUnlockEvaluator(address(1), 1, address(2), c);
+        assertEq(e.duration(), c.schedule[2].elapsed);
+        assertEq(e.rewardShare(), c.schedule[2].share);
 
         assertEq(abi.encode(c), vm.parseJsonBytes(json, ".unlock.encoded"));
     }

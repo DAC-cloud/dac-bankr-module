@@ -33,6 +33,7 @@ import {
 import {BnkrTokenDeal} from "../src/deals/BnkrTokenDeal.sol";
 import {BnkrFeeProxy} from "../src/token/BnkrFeeProxy.sol";
 import {IndexHolderRewards} from "../src/rewards/IndexHolderRewards.sol";
+import {evenUnlock} from "./common/TimeUnlock.sol";
 
 /// @notice The token product as real transactions against a local anvil fork of
 ///         Base mainnet, in stages (run by script/e2e-token-fork.sh, which also
@@ -403,7 +404,8 @@ contract E2ETokenFork is Script, Deployers {
             dealConfig: abi.encode(config),
             evaluatorSelector: BnkrEvaluatorType.TIME_UNLOCK,
             evaluatorConfig: abi.encode(
-                TimeUnlockConfig({start: 0, cliff: 0, duration: 60 days, rewardShare: 1e18, closeWhenDone: false})
+                // The deal's roles are locked: its evaluator says when it ends.
+                evenUnlock(0, 60 days, 1e18, true)
             ),
             evaluatorModuleFactory: module,
             agentsLimit: 0,

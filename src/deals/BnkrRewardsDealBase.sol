@@ -30,6 +30,13 @@ import {BnkrProposalType, BnkrDealMessage, GovernanceTerms} from "../BnkrIndexTy
 ///         has to veto it; and a deal created with `lockRoles` has no such
 ///         proposal at all. Everything else the agents pass is executable at
 ///         once.
+///
+///         And it ends the agents' say when the deal ends. The kernel lets every
+///         staker leave a closed deal with its stake, so whoever stayed, with
+///         whatever stake, would be the whole quorum. A deal the kernel has
+///         closed takes no new proposal, until the DAC appoints a liquidator
+///         (the kernel's RECOVER_DEAL): the DAC's own messages are what runs it
+///         in between.
 abstract contract BnkrRewardsDealBase is Deal {
     using SafeERC20 for IERC20;
 
@@ -52,6 +59,8 @@ abstract contract BnkrRewardsDealBase is Deal {
     uint64 public executionDelay;
     /// True when neither the agents nor the DAC can move the deal's roles out.
     bool public rolesLocked;
+    /// True once the DAC has appointed a liquidator for the closed deal.
+    bool public recovering;
 
     event FeesClaimed(address indexed token, uint256 amount, uint256 toHolders, uint256 toTreasury);
     event RewardPoolAllocated(uint256 amount);
@@ -133,6 +142,24 @@ abstract contract BnkrRewardsDealBase is Deal {
         );
         executionDelay = terms.executionDelay;
         rolesLocked = terms.lockRoles;
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                        WHO PROPOSES, AND UNTIL WHEN
+    //////////////////////////////////////////////////////////////*/
+
+    /// @dev Call first in `_beforeCreateProposal`, which the kernel runs for
+    ///      every proposal, its own kinds included. Proposals made before the
+    ///      close keep their electorate, the stake as it stood when they were
+    ///      made, and stay executable; only new ones are refused.
+    function _requireNotClosed() internal view {
+        require(recovering || !IDealCell(dealCell).isClosed(), DACErrorsLib.DealIsClosed());
+    }
+
+    // The kernel's call when the DAC puts a liquidator in charge of a closed
+    // deal: from here on there is somebody to answer for its proposals again.
+    function _beforeRecovery(address, uint256) internal override {
+        recovering = true;
     }
 
     /*//////////////////////////////////////////////////////////////

@@ -51,8 +51,17 @@ If one of these is upgraded or misbehaves, the deals built on it are affected.
   with `vetoEnabled`, so the module refuses to create a deal without it unless
   the deal's roles are locked. The delay is never zero, but the module sets no
   minimum length: it is a term the DAC approves with the deal, and a short one
-  leaves little time to react. A veto has to be opened inside the wait; once
-  opened it holds the proposal for as long as the DAC votes on it.
+  leaves little time to react. It can be at most half of the time the DAC's
+  deals have to execute a passed proposal: twelve hours under the kernel's
+  default of a day.
+- **A proposal can be challenged once.** Any holder who could make a DAC
+  proposal, with a tenth of a percent of the votes at the least, can open the
+  challenge from the moment the proposal exists, before the agents have voted. That challenge is the DAC's vote
+  on the proposal: approved, it stops the proposal for good, whatever the
+  agents vote afterwards; let run out, it does not come again, and nothing but
+  the wait is left. So vote on a challenge when it is opened, whoever opened
+  it and however early. One opened after the agents' vote has to be opened
+  inside the wait, and then holds the proposal for as long as the DAC votes.
 - **Everything else the agents pass is executable at once**, as the kernel has
   it: rebalances, the mode, the holders' share, reward epochs and funding. On
   those the DAC's veto holds only if it is cast before the agents execute. Most
@@ -64,13 +73,35 @@ If one of these is upgraded or misbehaves, the deals built on it are affected.
 - **What "the agents" means.** A module proposal passes on the deal's quorum of
   yes-votes; votes against do not block it. With a low quorum that can be a
   minority of the stake, and a deal with a single staked agent is managed by
-  that agent. The same quorum can cancel every epoch others publish; the DAC
-  can then publish one itself, by message.
+  that agent.
+- **Either side can cancel the other's epoch.** The agents' quorum can cancel
+  every epoch inside its challenge window, the DAC's own included: an epoch
+  the DAC publishes by message is an epoch like any other. The DAC can cancel
+  the agents' the same way, by message. No veto holds a cancellation up, since
+  it has to be faster than the claim it stops; and a cancellation the agents
+  passed ahead of time works on whatever epoch gets that number while the
+  proposal can still be executed, whoever executes it. This is deliberate. The
+  agents are the ones whose stake is at risk, so the DAC has no lane here that
+  they cannot contest. Where the two clash nobody is paid until they agree,
+  and the budget stays in the rewards contract meanwhile.
+- **The agents' say ends when the deal ends.** The kernel lets every staker
+  leave a closed deal with its stake, so whoever stayed, with whatever stake,
+  would be the whole quorum of a deal that may still hold an index and the
+  holders' budget. A deal of this module that the kernel has closed takes no
+  new proposal of any kind. Proposals made before keep the electorate they
+  were made with and can still be executed. From there the DAC runs the deal
+  by message, or appoints a liquidator for it (the kernel's `RECOVER_DEAL`),
+  whose proposals the deal takes again. The kernel appoints one only once
+  every staker has left: while somebody stays staked, the DAC's messages are
+  the only lever.
 - **Whether roles can leave a deal at all is a term too.** Without `lockRoles`,
   the agents (after the wait) and the DAC can hand them on. With `lockRoles`
   nobody can: the deal keeps them until the kernel closes it, and then anyone
-  can send them back where they came from. The kernel closes a deal through its
-  evaluation; a deal that is never closed keeps its roles.
+  can send them back where they came from: the rebalancer role to whoever
+  handed the index over, the fee-recipient role to whoever held that one
+  (Bankr keeps the two apart), a fee proxy to its previous owner. The kernel
+  closes a deal through its evaluation; a deal that is never closed keeps its
+  roles, so one with locked roles needs an evaluator that closes it (below).
 - **Anyone** can trigger the fixed-destination functions (`claim`, `claimFees`,
   `invest`, `distributeRewardPool`, a holder's rewards claim). They decide
   nothing about where money goes.
@@ -104,7 +135,22 @@ If one of these is upgraded or misbehaves, the deals built on it are affected.
   through an early withdrawal is counted like income.
 - **The agents' rewards unlock from the DAC's approval.** `TimeUnlockEvaluator`
   starts its clock when the kernel records the approval (or at the configured
-  start, if that is later), never when the deal is proposed.
+  start, if that is later), never when the deal is proposed. Its schedule is a
+  list of points, read evenly or as steps. Rewards a later tranche adds unlock
+  for the part of the schedule still ahead: of rewards added halfway, the half
+  that the time already passed would stand for stays locked, unless another
+  evaluator unlocks it.
+- **A deal ends when an evaluator says so.** The kernel closes a deal on an
+  evaluator's word, or once every reward has in fact been converted. The second
+  cannot be counted on: a share below all of the rewards never gets there, and
+  neither does a deal that was granted a tranche with more rewards on the way.
+  All three of the module's evaluators close the deal from a time their terms
+  name (`closeAfter`), and never if they name none; a time unlock with no
+  schedule does nothing else, and can be added to a running deal to end it.
+  Until a deal's evaluation deadline only its own stakers can ask for an
+  evaluation, so an end an evaluator names waits for one of them until then.
+  `deal-file` puts that deadline at the evaluator's close by default, and
+  refuses to write a deal with locked roles whose evaluator never closes it.
 - **The index evaluators read at a moment somebody picks.** `IndexPriceEvaluator`
   and `IndexBasketEvaluator` measure the index when an evaluation is asked for,
   and keep what a good moment unlocked. The deal's stakers choose that moment
@@ -113,23 +159,64 @@ If one of these is upgraded or misbehaves, the deals built on it are affected.
   the rewards limit, are what the DAC sets against that when it approves the
   deal. Their prices are Bankr's (Chainlink feeds, and prices pushed by Bankr's
   signer for assets without one): whoever can move those, or the thin market a
-  pushed price is taken from, can move a reading. Tokens sent straight to an
-  index do not: Bankr counts only what its own operations brought in.
+  pushed price is taken from, can move a reading. The start they measure from
+  is taken inside the DAC's approval, by the deal itself: the kernel's own call
+  to an evaluator has too little gas for an index of a dozen assets. Only if
+  the index has no complete price in that block is the start the first
+  complete reading afterwards, which anyone can take.
+- **A gift to an index counts as its value.** Bankr values an index by what its
+  vault holds of its components, however that got there. Whoever sends an index
+  its own components, or buys shares and gives them up (`redeem` with every
+  asset forfeited), has raised the price of every share for real: the gift is
+  the holders' from that moment, each share's part of it, to redeem when they
+  like. The module takes this for what it is, a donation to the holders, and
+  lets it count for the index evaluators. Agents can make up a loss that way,
+  or reach a level their rewards unlock at, by paying the holders the
+  difference. What follows from it:
+  - *What unlocking costs is what the other holders get.* A giver gets back
+    its own shares' part of the gift. For an index its agents hold nearly
+    alone, unlocking everything costs little more than a trading fee. Pay for
+    an index's price where the DAC and outside holders own most of it, and set
+    the rewards limit with that in mind.
+  - *The gift that unlocks every reward also ends the deal:* the kernel closes
+    a deal the moment all its rewards are converted. A deal with locked roles
+    then gives its index back, before the end its terms name.
+  - *Only what a holder could take out counts.* A token the index does not
+    hold as a component is no part of its value and is not paid out when a
+    share is redeemed. That goes for USDC too: sent straight to an index that
+    does not hold USDC, it counts for nothing. To give an index USDC, buy the
+    index with it and give the shares up; or make USDC a component first,
+    which a rebalance can (Bankr lists it), and from then on what the vault
+    holds of it counts dollar for dollar and can be rebalanced into anything
+    else.
+  - *A made-up price counts for nothing.* A coin Bankr has not listed has no
+    price at Bankr, counts for nothing in a vault, and can never become a
+    component: listing is Bankr's own timelocked governance, and Bankr refuses
+    a rebalance into anything else. What it lists it prices itself, from a
+    Chainlink feed or its signer's quotes, never from a pool's spot price; and
+    while any component lacks a fresh price, the evaluators unlock nothing.
+  - *Bankr applies no discount for liquidity.* A thinly traded component
+    counts at Bankr's price for all the vault holds of it. Which assets an
+    index may hold is part of what the DAC judges: the terms fix them at the
+    handover, and the agents can rebalance into anything Bankr lists after.
 - **A starting basket has to stay priced.** `IndexBasketEvaluator` unlocks
   nothing while any asset of the basket it started from has no fresh price,
   and for good if one loses its price for good. The DAC's way out is another
   evaluator for the deal.
-- **A deal with an index evaluator ends when it says so.** Without
-  `closeAfter`, and short of every reward being converted, nothing closes such
-  a deal, and a deal that is never closed keeps its roles, locked ones included.
 - **Gas for the kernel's hooks.** Where a deal is approved, closed or has its
   capital returned, the kernel guarantees each module hook a million of gas and
   reverts with `InsufficientGas` if it is not in hand. A wallet's gas estimate
-  accounts for it; a limit set from the gas a simulation used does not.
+  accounts for it; a limit set from the gas a simulation used does not. The
+  start a deal has its index evaluators take inside the approval follows the
+  same rule without a fixed amount: an approval sent with too little gas for
+  it fails with `InsufficientGas`, so nobody can leave the start open by
+  sending less.
 - **The return of the DAC's index shares is kept apart from its funding.** When
   capital is withdrawn the shares go back in kind. If they cannot move at that
   moment, the funding tokens still return, the shares stay counted, and the
-  next withdrawal sends them after.
+  next withdrawal sends them after. An index deal refuses a tranche in the
+  index's own token: as a funding token of the deal it would be swept by a
+  capital return, and a sponsor's unclaimed seed shares with it.
 - **A deal is only as good as its DAC.** The kernel keeps no list of DACs, so
   the module cannot tell a real one from a contract that calls itself one, and
   anybody can have a deal contract of this module made for the latter. Before
@@ -139,11 +226,26 @@ If one of these is upgraded or misbehaves, the deals built on it are affected.
 - **Activation checks an index's fee terms and components, not its weights or a
   rebalance plan in flight.** The previous owner can change either before
   handing over; the DAC and the agents can cancel a plan and rebalance at once
-  afterwards.
+  afterwards. A deal that is given its index back later (`takeBack`) checks
+  nothing again.
 - **Handing an index back is an offer.** A deal with locked roles that has ended
   offers the rebalancer role to whoever handed the index over, as Bankr
   requires. If that party never accepts, the ended deal stays the index's
   rebalancer and nobody manages it; the lock means it cannot go to anybody else.
+  Where that party is an earlier deal of this module, one the DAC moved the
+  index on from, anyone can have it accept (`takeBack`): an active deal takes
+  back the index it was approved for when its rebalancer offers it, and the
+  DAC directs the index through that deal again. A fee proxy that came from an
+  earlier deal goes back to it still taken over, so that deal collects and
+  splits its income as before.
+- **The fee role goes back to whoever the deal saw holding it.** Bankr moves an
+  index's fee-recipient role in one step, so a deal cannot tell who gave it the
+  role once it holds it. It notes the holder when the deal is made, when it
+  activates, and whenever anybody calls `noteFeeRecipient` while the deal is
+  not the recipient. A holder that takes the role over in between has to have
+  it noted before passing it to the deal, or the role goes back to the holder
+  before. Should Bankr refuse the noted party as a recipient by then, the role
+  goes with the index instead.
 - **What stays set aside for good.** Rounding dust, allocations nobody claims,
   any part of an epoch's total that no leaf accounts for, and what a token
   refuses to pay a holder (a blacklist) stay in the rewards contract: nothing

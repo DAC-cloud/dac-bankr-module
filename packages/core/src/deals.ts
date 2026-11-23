@@ -82,14 +82,36 @@ export interface CreateConfig {
   governance: GovernanceTerms;
 }
 
+/** One point of a time unlock's schedule. */
+export interface UnlockPoint {
+  /** Seconds since the clock started. */
+  elapsed: bigint;
+  /** Share of the deal's rewards unlocked by then, in total (1e18 = all). */
+  share: bigint;
+}
+
 export interface TimeUnlockConfig {
   /** Unix time the clock starts; 0 = at once. Never before the DAC approves the deal. */
   start: bigint;
+  /** Seconds after the start before anything unlocks, whatever the schedule says. */
   cliff: bigint;
-  duration: bigint;
-  /** Share of the deal's rewards unlocked in total (1e18 = all). */
-  rewardShare: bigint;
-  closeWhenDone: boolean;
+  /**
+   * When how much is unlocked: times grow from point to point, shares never fall.
+   * One point with `linear` is the plain schedule: its share, evenly, over that
+   * long. Several without it are milestones. None at all makes an evaluator that
+   * unlocks nothing and only closes the deal.
+   */
+  schedule: UnlockPoint[];
+  /** true: the share grows evenly from point to point, from nothing. false: it steps up at each point. */
+  linear: boolean;
+  /**
+   * Seconds after the start from which an evaluation closes the deal: at the end
+   * of the schedule, or later. 0 = this evaluator never closes it. The kernel
+   * closes a deal by itself only when every reward has in fact been converted,
+   * which a later tranche with rewards rules out: a deal that has to end, one
+   * with locked roles above all, needs an evaluator that says so.
+   */
+  closeAfter: bigint;
 }
 
 /**
@@ -146,7 +168,8 @@ const createParameters = parseAbiParameters([
 ]);
 const timeUnlockParameters = parseAbiParameters([
   "TimeUnlockConfig config",
-  "struct TimeUnlockConfig { uint64 start; uint64 cliff; uint64 duration; uint256 rewardShare; bool closeWhenDone; }",
+  "struct TimeUnlockConfig { uint64 start; uint64 cliff; UnlockPoint[] schedule; bool linear; uint64 closeAfter; }",
+  "struct UnlockPoint { uint64 elapsed; uint256 share; }",
 ]);
 
 const performanceParameters = parseAbiParameters([
@@ -178,8 +201,35 @@ export function encodeCreateConfig(config: CreateConfig): Hex {
   return encodeAbiParameters(createParameters, [config]);
 }
 
-/** `DealParams.evaluatorConfig` of the module's TIME_UNLOCK evaluator. */
+/** Most points a time unlock's schedule can have. */
+export const MAX_UNLOCK_POINTS = 24;
+
+/** When a time unlock's schedule has run, in seconds after its start; zero without a schedule. */
+export function unlockScheduleEnd(config: TimeUnlockConfig): bigint {
+  return config.schedule.at(-1)?.elapsed ?? 0n;
+}
+
+/**
+ * `DealParams.evaluatorConfig` of the module's TIME_UNLOCK evaluator. Refuses
+ * what the evaluator itself would refuse, when the deal is made: by then the
+ * terms have been written and shown around.
+ */
 export function encodeTimeUnlockConfig(config: TimeUnlockConfig): Hex {
+  const points = config.schedule;
+  if (points.length > MAX_UNLOCK_POINTS) throw new Error(`a schedule has at most ${MAX_UNLOCK_POINTS} points`);
+  if (points.length === 0 && config.closeAfter === 0n) throw new Error("a time unlock with no schedule has to close the deal: it does nothing else");
+  let before: UnlockPoint | undefined;
+  for (const point of points) {
+    if (point.elapsed < 0n || point.share < 0n) throw new Error("a schedule has no negative time or share");
+    if (before && point.elapsed <= before.elapsed) throw new Error("a schedule's points come one after another: each later than the one before");
+    if (before && point.share < before.share) throw new Error("what is unlocked never falls: each point's share is at least the one before");
+    before = point;
+  }
+  const end = unlockScheduleEnd(config);
+  if (before && end === 0n) throw new Error("a schedule that ends the moment it starts is no schedule");
+  if (before && before.share > ONE) throw new Error("a schedule unlocks at most all of the rewards");
+  if (config.cliff < 0n || config.cliff > end) throw new Error("the cliff has to end before the schedule does");
+  if (config.closeAfter !== 0n && config.closeAfter < end) throw new Error("the deal cannot be closed before the schedule has run");
   return encodeAbiParameters(timeUnlockParameters, [config]);
 }
 

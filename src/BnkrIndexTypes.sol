@@ -179,17 +179,34 @@ struct RewardsConfig {
     uint64 claimDelay; // challenge window of a holder-rewards epoch, in seconds (0..30 days)
 }
 
+/// One point of a TIME_UNLOCK schedule.
+struct UnlockPoint {
+    uint64 elapsed; // seconds since the clock started
+    uint256 share; // share of the deal's rewards unlocked by then, in total (1e18 = all)
+}
+
 /// `evaluatorConfig` of a TIME_UNLOCK evaluator.
 struct TimeUnlockConfig {
     // Unix time the clock starts; 0 = at once. Never before the DAC approves the
     // deal, whatever is set here: the time a deal is voted on earns nothing.
     uint64 start;
-    uint64 cliff; // seconds after start before anything unlocks
-    uint64 duration; // seconds after start by which everything is unlocked; cliff == duration unlocks all at once
-    uint256 rewardShare; // share of the deal's rewards this evaluator unlocks in total (1e18 = all)
-    // Close the deal once everything is unlocked. The kernel closes a deal by itself
-    // when all of its rewards are converted, so this matters for a share below 1e18.
-    bool closeWhenDone;
+    uint64 cliff; // seconds after the start before anything unlocks, whatever the schedule says
+    // When how much is unlocked. Times grow from point to point and shares never
+    // fall. One point, (duration, 1e18) with `linear`, is the plain schedule:
+    // everything, evenly, over that long. Several points without `linear` are
+    // milestones: a quarter after 90 days, half after 180, and so on. No point at
+    // all makes an evaluator that unlocks nothing and only closes the deal.
+    UnlockPoint[] schedule;
+    // true: the share grows evenly from one point to the next, and from nothing up
+    // to the first. false: it waits for each point and steps up there.
+    bool linear;
+    // Seconds after the start from which an evaluation closes the deal: at the end
+    // of the schedule, or later. 0 = this evaluator never closes it, and leaves
+    // that to another one. The kernel closes a deal by itself only once every
+    // reward has in fact been converted, which a later tranche with rewards, or
+    // a share below 1e18, keeps from happening: a deal that has to end, one with
+    // locked roles above all, needs an evaluator that says so.
+    uint64 closeAfter;
 }
 
 /// `evaluatorConfig` of the INDEX_PRICE and INDEX_BASKET evaluators. What is

@@ -169,6 +169,9 @@ const HINTS: Record<string, string> = {
   ProposalNotExecutable: "the proposal has not passed, has expired, or is held by the DAC's veto",
   CannotStartNow:
     "the evaluator's start is already taken, the DAC has not approved the deal yet, or the index has no complete price at this moment",
+  DealIsClosed:
+    "the deal is closed. A deal of this module takes no new proposal after that, until the DAC appoints a liquidator for it; the DAC runs it by message meanwhile",
+  InvalidToken: "the token cannot be used here. A deal that manages an index never takes a tranche in the index's own token",
 };
 
 /** The revert data somewhere inside an error a client library threw. */

@@ -103,9 +103,12 @@ abstract contract IndexPerformanceEvaluator is IEvaluator, IEvaluatorActivation 
         _tryStart();
     }
 
-    /// @notice Takes the start, if the activation hook could not. Anyone can
-    ///         call it once the deal is approved: the first complete reading
-    ///         counts, whoever asks for it.
+    /// @notice Takes the start. The deal calls this itself while the DAC
+    ///         approves it (the kernel's hook above has too little gas for an
+    ///         index of a dozen assets), so the start is the approval's. Should
+    ///         the index have had no complete price in that block, anyone can
+    ///         call this afterwards: the first complete reading counts,
+    ///         whoever asks for it.
     function start() external {
         require(_tryStart(), CannotStartNow());
     }

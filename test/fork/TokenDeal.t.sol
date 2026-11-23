@@ -20,6 +20,7 @@ import {BnkrFeeProxy} from "../../src/token/BnkrFeeProxy.sol";
 import {IndexHolderRewards} from "../../src/rewards/IndexHolderRewards.sol";
 import {IDopplerToken, BankrLaunch} from "../../script/common/BankrLaunch.sol";
 import {Merkle} from "../base/Merkle.sol";
+import {evenUnlock} from "../../script/common/TimeUnlock.sol";
 
 /// @notice The token deal against live Doppler and Bankr contracts, in a DAC
 ///         whose main token is its own. A creator launches a token to a fee
@@ -795,9 +796,7 @@ contract TokenDealTest is TokenFixture {
         DealParams memory p = tokenDealParams(c);
         p.evaluatorModuleFactory = address(module);
         p.evaluatorSelector = BnkrEvaluatorType.TIME_UNLOCK;
-        p.evaluatorConfig = abi.encode(
-            TimeUnlockConfig({start: 0, cliff: 0, duration: 30 days, rewardShare: 1e18, closeWhenDone: true})
-        );
+        p.evaluatorConfig = abi.encode(evenUnlock(0, 30 days, 1e18, true));
         h = createDeal(p);
         deal_ = BnkrTokenDeal(h.dealAddr);
         rewards = deal_.rewards();
@@ -897,8 +896,16 @@ contract TokenDealTest is TokenFixture {
         sendDacMessage(h.dealId, BnkrDealMessage.CANCEL_EPOCH, abi.encode(uint256(1)));
         assertEq(rewards.budget(BBULL), budget);
 
+        // The agents' say ended with the deal: whoever of them stayed, with
+        // whatever stake, proposes nothing any more.
         skipBlocks(10);
-        passAgentProposal(h.dealAddr, publishEpochParams(rewards, Merkle.root(leaves), BBULL, budget));
+        ProposalParams memory byAgents = publishEpochParams(rewards, Merkle.root(leaves), BBULL, budget);
+        vm.expectRevert(DACErrorsLib.DealIsClosed.selector);
+        vm.prank(agent);
+        Deal(h.dealAddr).createStakedAgentProposal(byAgents);
+
+        // The DAC publishes again, and the holder is paid.
+        sendDacMessage(h.dealId, BnkrDealMessage.PUBLISH_EPOCH, byAgents.data);
         skip(1 days);
         IndexHolderRewards.Claim[] memory claims = new IndexHolderRewards.Claim[](1);
         claims[0] = IndexHolderRewards.Claim(2, holder, BBULL, budget, new bytes32[](0));

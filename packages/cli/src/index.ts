@@ -75,6 +75,7 @@ import {
   type DealKind,
   type EpochFile,
   type GovernanceTerms,
+  type UnlockPoint,
   type ProposalParams,
 } from "@dac-cloud/bankr-index-core";
 
@@ -479,8 +480,10 @@ interface DealTermOptions {
   dealLength: string;
   evaluateAfter?: string;
   unlockDays?: string;
+  unlockSchedule?: string;
+  unlockEvenly?: boolean;
   unlockCliffDays: string;
-  rewardShare: string;
+  rewardShare?: string;
   closeWhenDone?: boolean;
   unlockOn?: string;
   hurdle?: string;
@@ -512,17 +515,19 @@ const withDealTerms = (c: Command) =>
     .option("--reward-pool <percent>", "share of the unlocked rewards that goes to the holders' budget", "0")
     .option("--approve-within <days>", "how long the DAC has to approve the deal", "7")
     .option("--deal-length <days>", "after which the DAC's capital can be withdrawn", "365")
-    .option("--evaluate-after <days>", "after which anybody in the DAC may have the deal evaluated (default: the deal's length)")
+    .option("--evaluate-after <days>", "after which anybody in the DAC may have the deal evaluated (default: when the evaluator closes the deal, or else the deal's length)")
     .option("--unlock-days <days>", "the agents' rewards unlock with time alone, evenly over this long from the DAC's approval")
-    .option("--unlock-cliff-days <days>", "with --unlock-days: nothing unlocks before this", "0")
-    .option("--close-when-done", "with --unlock-days: close the deal once everything has unlocked")
+    .option("--unlock-schedule <days:percent,...>", "or by the calendar: how much of the deal's rewards is unlocked in total from which day on (90:25,180:50,360:100)")
+    .option("--unlock-evenly", "with --unlock-schedule: the share grows evenly from each point to the next, instead of stepping up at each")
+    .option("--unlock-cliff-days <days>", "with --unlock-days or --unlock-schedule: nothing unlocks before this", "0")
+    .option("--close-when-done", "with --unlock-days or --unlock-schedule: an evaluation closes the deal once the schedule has run")
     .option("--unlock-on <price|basket>", "index deals: the rewards unlock with the index's price since the DAC's approval, or with how much the index beats the basket it held then")
     .option("--hurdle <percent>", "with --unlock-on: the gain at which unlocking begins (10 = from 10% up)")
     .option("--target <percent>", "with --unlock-on: the gain at which everything is unlocked")
     .option("--curve <linear|square|cube>", "with --unlock-on: the shape in between; a steeper one keeps the rewards for a gain near the target", "linear")
     .option("--curve-coefficients <a,b,...>", "with --unlock-on: a curve of your own, as polynomial coefficients, lowest power first (1 = 100%)")
-    .option("--close-after-days <days>", "with --unlock-on: an evaluation this long after the DAC's approval closes the deal, whatever has unlocked")
-    .option("--reward-share <percent>", "share of the deal's rewards the evaluator unlocks in total", "100")
+    .option("--close-after-days <days>", "an evaluation this long after the DAC's approval closes the deal, whatever has unlocked; with a schedule: not before it has run")
+    .option("--reward-share <percent>", "share of the deal's rewards the evaluator unlocks in total (default: 100; --unlock-schedule names its own)")
     .option("--evaluator <selector>", "another evaluator instead of the time unlock: its kind...")
     .option("--evaluator-config <hex>", "...its encoded config...")
     .option("--evaluator-module <address>", "...and the module that makes it")
@@ -531,6 +536,31 @@ const withDealTerms = (c: Command) =>
     .requiredOption("--out <file>", "where to write the deal file");
 
 const days = (text: string) => BigInt(Math.round(Number(text) * 86_400));
+/** A length of time that has to be there: more than nothing, and a number. */
+function daysAhead(text: string, flag: string): bigint {
+  const value = Number(text);
+  if (text.trim() === "" || !Number.isFinite(value) || value <= 0) throw new Error(`${flag} wants a number of days above zero, not "${text}"`);
+  return BigInt(Math.round(value * 86_400));
+}
+/** A share of the rewards as written: 0 to 100, in percent. */
+function shareOf(text: string, flag: string): bigint {
+  const value = Number(text);
+  if (text.trim() === "" || !Number.isFinite(value) || value < 0 || value > 100) throw new Error(`${flag} wants a percentage from 0 to 100, not "${text}"`);
+  return scaled(text.trim());
+}
+
+/** `--unlock-schedule 90:25,180:50,360:100`: from day 90 a quarter of the deal's rewards is unlocked, and so on. */
+function unlockSchedule(text: string): UnlockPoint[] {
+  return text.split(",").map((entry) => {
+    const [day, share, ...rest] = entry.split(":");
+    if (day === undefined || share === undefined || rest.length > 0) {
+      throw new Error(`--unlock-schedule wants days:percent pairs, like 90:25,180:50,360:100, not "${entry}"`);
+    }
+    const at = Number(day);
+    if (day.trim() === "" || !Number.isFinite(at) || at < 0) throw new Error(`--unlock-schedule: "${day}" is not a number of days`);
+    return { elapsed: BigInt(Math.round(at * 86_400)), share: shareOf(share, "--unlock-schedule") };
+  });
+}
 /** A percentage as the kernel scales it: 1e18 is all. */
 const scaled = (percent: string) => parseUnits(percent, 16);
 
@@ -573,21 +603,20 @@ function writeDealFile(
   context: Awaited<ReturnType<typeof dealContext>>,
 ): void {
   let evaluator: { selector: Hex; config: Hex; module: Address };
+  // Seconds after the DAC's approval from which the evaluator closes the deal. Zero: it never does.
+  let closeAfter = 0n;
   if (opts.evaluator) {
     if (!opts.evaluatorConfig || !opts.evaluatorModule) throw new Error("--evaluator needs --evaluator-config and --evaluator-module");
     evaluator = { selector: opts.evaluator as Hex, config: opts.evaluatorConfig as Hex, module: getAddress(opts.evaluatorModule) };
   } else if (opts.unlockOn) {
-    if (opts.unlockDays) throw new Error("--unlock-days and --unlock-on are two ways to unlock the rewards: choose one");
+    if (opts.unlockDays || opts.unlockSchedule) throw new Error("--unlock-days, --unlock-schedule and --unlock-on are three ways to unlock the rewards: choose one");
     if (kind === "token") throw new Error("--unlock-on reads an index's price: it is for the two index deal kinds, not for a token deal");
     if (opts.unlockOn !== "price" && opts.unlockOn !== "basket") throw new Error("--unlock-on wants price or basket");
     if (!opts.hurdle || !opts.target) throw new Error("say between which gains the rewards unlock: --hurdle <percent> --target <percent>");
+    if (opts.closeWhenDone) throw new Error("--close-when-done is for a schedule; a deal that unlocks on the index ends with --close-after-days <days>");
     const named = CURVES[opts.curve as keyof typeof CURVES];
     if (!opts.curveCoefficients && !named) throw new Error(`no curve called ${opts.curve}: linear, square or cube, or --curve-coefficients`);
-    // Nothing but this evaluator, or every reward being converted, ends such a
-    // deal. With locked roles that end is also the only way the roles go back.
-    if (context.governance.lockRoles && !opts.closeAfterDays) {
-      throw new Error("with --lock-roles the index goes back only once the deal is closed: say when with --close-after-days <days>");
-    }
+    if (opts.closeAfterDays) closeAfter = daysAhead(opts.closeAfterDays, "--close-after-days");
     const one = 10n ** 18n;
     evaluator = {
       selector: opts.unlockOn === "price" ? EVALUATOR_KIND.indexPrice : EVALUATOR_KIND.indexBasket,
@@ -595,30 +624,75 @@ function writeDealFile(
         hurdle: one + scaled(opts.hurdle),
         target: one + scaled(opts.target),
         curve: opts.curveCoefficients ? opts.curveCoefficients.split(",").map((c) => parseUnits(c.trim(), 18)) : [...named],
-        rewardShare: scaled(opts.rewardShare),
-        closeAfter: opts.closeAfterDays ? days(opts.closeAfterDays) : 0n,
+        rewardShare: shareOf(opts.rewardShare ?? "100", "--reward-share"),
+        closeAfter,
       }),
       module: context.module,
     };
   } else {
-    if (!opts.unlockDays) {
-      throw new Error("say how the agents' rewards unlock: --unlock-days <days>, --unlock-on price|basket for an index deal, or another evaluator with --evaluator");
+    if (!opts.unlockDays && !opts.unlockSchedule) {
+      throw new Error(
+        "say how the agents' rewards unlock: --unlock-days <days>, --unlock-schedule <days:percent,...>, --unlock-on price|basket for an index deal, or another evaluator with --evaluator",
+      );
     }
+    if (opts.unlockDays && opts.unlockSchedule) throw new Error("--unlock-days and --unlock-schedule are two ways to say when the rewards unlock: choose one");
+    if (opts.unlockSchedule && opts.rewardShare) throw new Error("--unlock-schedule says itself how much unlocks: leave --reward-share out");
+    if (opts.unlockEvenly && !opts.unlockSchedule) throw new Error("--unlock-evenly is for --unlock-schedule; --unlock-days unlocks evenly as it is");
+    if (opts.closeWhenDone && opts.closeAfterDays) throw new Error("--close-when-done and --close-after-days both say when the deal is closed: choose one");
+    const schedule = opts.unlockSchedule
+      ? unlockSchedule(opts.unlockSchedule)
+      : [{ elapsed: daysAhead(opts.unlockDays!, "--unlock-days"), share: shareOf(opts.rewardShare ?? "100", "--reward-share") }];
+    const end = schedule.at(-1)!.elapsed;
+    // The evaluator closes the deal when it is told to, and only then. It is
+    // not left to the kernel, which closes a deal once every reward has been
+    // converted: a later tranche with rewards keeps that from ever happening.
+    closeAfter = opts.closeWhenDone ? end : opts.closeAfterDays ? daysAhead(opts.closeAfterDays, "--close-after-days") : 0n;
     evaluator = {
       selector: EVALUATOR_KIND.timeUnlock,
       config: encodeTimeUnlockConfig({
         start: 0n,
         cliff: days(opts.unlockCliffDays),
-        duration: days(opts.unlockDays),
-        rewardShare: scaled(opts.rewardShare),
-        closeWhenDone: Boolean(opts.closeWhenDone),
+        schedule,
+        linear: opts.unlockSchedule ? Boolean(opts.unlockEvenly) : true,
+        closeAfter,
       }),
       module: context.module,
     };
   }
 
+  // A deal with locked roles gives the index or the proxy back only once it is
+  // closed, and nothing but an evaluator's word, or every reward being
+  // converted, closes a deal.
+  if (context.governance.lockRoles && closeAfter === 0n) {
+    if (!opts.evaluator) {
+      throw new Error(
+        `with --lock-roles the ${kind === "token" ? "proxy" : "index"} goes back only once the deal is closed: say when, with --close-after-days <days>` +
+          (opts.unlockOn ? "" : " or --close-when-done"),
+      );
+    }
+    console.error(
+      `note: with --lock-roles the ${kind === "token" ? "proxy" : "index"} goes back only once the deal is closed. Make sure this evaluator closes it: nothing here can check that.`,
+    );
+  }
+
   // Deadlines count from the chain's clock, not from this machine's.
   const dealDeadline = context.now + days(opts.dealLength);
+  // Until the evaluation deadline only the deal's own stakers can have it
+  // evaluated, so an end the evaluator names would wait for one of them. By
+  // default the deadline is therefore no later than that end, counted from now:
+  // the approval comes after, so whenever the deal can be closed, anybody in the
+  // DAC can have it closed. An evaluation before that unlocks what is due.
+  const closing = closeAfter > 0n ? context.now + closeAfter : dealDeadline;
+  const evaluationDeadline = opts.evaluateAfter
+    ? context.now + daysAhead(opts.evaluateAfter, "--evaluate-after")
+    : closing < dealDeadline
+      ? closing
+      : dealDeadline;
+  if (closeAfter > 0n && evaluationDeadline > closing) {
+    console.error(
+      `note: until ${new Date(Number(evaluationDeadline) * 1000).toISOString().slice(0, 10)} only the deal's stakers can have it evaluated: before that the deal is closed when one of them asks, not ${Number(closeAfter) / 86_400} days after the approval.`,
+    );
+  }
   const file = dealFile(kind, dealConfig, {
     name: opts.name,
     description: opts.description,
@@ -629,7 +703,7 @@ function writeDealFile(
     rewardsLimit: parseUnits(opts.rewardsLimit, context.decimals),
     dealRewardPoolPercent: scaled(opts.rewardPool),
     approveDeadline: context.now + days(opts.approveWithin),
-    evaluationDeadline: opts.evaluateAfter ? context.now + days(opts.evaluateAfter) : dealDeadline,
+    evaluationDeadline,
     dealDeadline,
     evaluator,
     agentsLimit: BigInt(opts.agentsLimit),

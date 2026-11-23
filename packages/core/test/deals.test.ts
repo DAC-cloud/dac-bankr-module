@@ -62,12 +62,18 @@ const create: CreateConfig = {
   governance: { executionDelay: 43_200n, lockRoles: false },
 };
 
+// Milestones: 30% after 90 days, 60% after 180, 90% after a year; nothing before the first month is out;
+// the deal closed after 400 days.
 const unlock: TimeUnlockConfig = {
   start: 1_800_000_000n,
   cliff: 2_592_000n,
-  duration: 31_536_000n,
-  rewardShare: 900_000_000_000_000_000n,
-  closeWhenDone: true,
+  schedule: [
+    { elapsed: 7_776_000n, share: 300_000_000_000_000_000n },
+    { elapsed: 15_552_000n, share: 600_000_000_000_000_000n },
+    { elapsed: 31_536_000n, share: 900_000_000_000_000_000n },
+  ],
+  linear: false,
+  closeAfter: 34_560_000n,
 };
 
 // Rewards from 10% up to 60% up, mostly near the target, with a little at the hurdle and a dip a curve may have.
@@ -119,6 +125,26 @@ describe("deal terms for the DAC core CLI", () => {
     expect(() => encodeIndexPerformanceConfig({ ...performance, curve: [] })).toThrow(/coefficients/);
     expect(() => encodeIndexPerformanceConfig({ ...performance, curve: Array(9).fill(1n) })).toThrow(/coefficients/);
     expect(() => encodeIndexPerformanceConfig({ ...performance, rewardShare: 10n ** 18n + 1n })).toThrow(/at most all/);
+  });
+
+  it("refuses a time unlock the contract would refuse", () => {
+    const point = (elapsed: bigint, share: bigint) => ({ elapsed, share });
+    const one = 10n ** 18n;
+    expect(() => encodeTimeUnlockConfig({ ...unlock, schedule: [], closeAfter: 0n })).toThrow(/has to close the deal/);
+    expect(() => encodeTimeUnlockConfig({ ...unlock, schedule: [point(10n, 1n), point(10n, 2n)], cliff: 0n })).toThrow(/later than the one before/);
+    expect(() => encodeTimeUnlockConfig({ ...unlock, schedule: [point(10n, 2n), point(20n, 1n)], cliff: 0n })).toThrow(/never falls/);
+    expect(() => encodeTimeUnlockConfig({ ...unlock, schedule: [point(0n, one)], cliff: 0n, closeAfter: 0n })).toThrow(/no schedule/);
+    expect(() => encodeTimeUnlockConfig({ ...unlock, schedule: [point(10n, one + 1n)], cliff: 0n })).toThrow(/at most all/);
+    expect(() => encodeTimeUnlockConfig({ ...unlock, cliff: 31_536_001n })).toThrow(/cliff/);
+    expect(() => encodeTimeUnlockConfig({ ...unlock, closeAfter: 31_535_999n })).toThrow(/before the schedule has run/);
+    expect(() =>
+      encodeTimeUnlockConfig({ ...unlock, schedule: Array.from({ length: 25 }, (_, i) => point(BigInt(i + 1), BigInt(i))), cliff: 0n }),
+    ).toThrow(/at most 24/);
+
+    // What it takes: the plain schedule, a share at the start, and an evaluator that only closes the deal.
+    encodeTimeUnlockConfig({ start: 0n, cliff: 0n, schedule: [point(86_400n, one)], linear: true, closeAfter: 0n });
+    encodeTimeUnlockConfig({ start: 0n, cliff: 0n, schedule: [point(0n, one / 5n), point(86_400n, one)], linear: true, closeAfter: 86_400n });
+    encodeTimeUnlockConfig({ start: 0n, cliff: 0n, schedule: [], linear: false, closeAfter: 86_400n });
   });
 
   it("refuses an index whose components and weights do not pair up", () => {

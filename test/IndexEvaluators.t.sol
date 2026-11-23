@@ -13,6 +13,7 @@ import {IndexPerformanceEvaluator} from "../src/evaluators/IndexPerformanceEvalu
 import {IndexPriceEvaluator} from "../src/evaluators/IndexPriceEvaluator.sol";
 import {IndexBasketEvaluator} from "../src/evaluators/IndexBasketEvaluator.sol";
 import {TimeUnlockEvaluator} from "../src/evaluators/TimeUnlockEvaluator.sol";
+import {evenUnlock} from "../script/common/TimeUnlock.sol";
 
 /// @dev Stands in for the DAC cell (it names the deal manager), the deal cell
 ///      (approval time, rewards converted, the deal) and the deal (its index).
@@ -637,9 +638,7 @@ contract IndexEvaluatorsTest is Test {
                 address(kernel),
                 7,
                 address(kernel),
-                abi.encode(
-                    TimeUnlockConfig({start: 0, cliff: 0, duration: 30 days, rewardShare: 1e18, closeWhenDone: true})
-                )
+                abi.encode(evenUnlock(0, 30 days, 1e18, true))
             )
         );
         assertEq(time.duration(), 30 days);

@@ -31,6 +31,7 @@ import {BnkrIndexManagerDeal} from "../../src/deals/BnkrIndexManagerDeal.sol";
 import {IndexHolderRewards} from "../../src/rewards/IndexHolderRewards.sol";
 import {TimeUnlockEvaluator} from "../../src/evaluators/TimeUnlockEvaluator.sol";
 import {Merkle} from "../base/Merkle.sol";
+import {evenUnlock} from "../../script/common/TimeUnlock.sol";
 
 /// @notice The existing-index deal against live Bankr contracts: a founder creates
 ///         a stock index the normal way, hands it over, and the DAC governs it.
@@ -414,9 +415,10 @@ contract ManagerDealTest is BnkrFixture {
         module.deployDeal(7, p, address(dac), attacker, votingConfig);
     }
 
-    function test_reclaim_goesToWhoeverHoldsTheIndex() public {
+    function test_reclaim_theIndexToWhoeverHoldsIt_theFeeRoleToWhoeverGaveIt() public {
         _createDeal(_attachConfig(), 0);
         _handOver();
+        assertEq(deal_.feeFrom(), indexOwner, "noted when the deal was made");
 
         // The index changes hands at Bankr while the deal is still waiting.
         address newOwner = makeAddr("new-owner");
@@ -425,14 +427,25 @@ contract ManagerDealTest is BnkrFixture {
         vm.prank(newOwner);
         REBALANCER.acceptRebalancer(vault);
 
-        // The party named in the terms no longer holds it and cannot reclaim.
+        // Nobody else calls the deal off before the DAC's time to approve it is up.
         vm.expectRevert(DACErrorsLib.NotAuthorized.selector);
-        vm.prank(indexOwner);
+        vm.prank(makeAddr("anyone"));
         deal_.reclaim();
 
+        // Whoever holds the index now can. The fee role is not theirs: it goes
+        // back to the party that made the deal its recipient.
+        uint256 snapshot = vm.snapshotState();
         vm.prank(newOwner);
         deal_.reclaim();
-        assertEq(FEE_SPLITTER.creatorRecipientOf(vault), newOwner);
+        assertEq(FEE_SPLITTER.creatorRecipientOf(vault), indexOwner);
+        assertEq(uint8(deal_.status()), uint8(BnkrIndexDealBase.Status.RECLAIMED));
+
+        // And so can that party: what it handed over is still its own to take back.
+        vm.revertToState(snapshot);
+        vm.prank(indexOwner);
+        deal_.reclaim();
+        assertEq(FEE_SPLITTER.creatorRecipientOf(vault), indexOwner);
+        assertEq(uint8(deal_.status()), uint8(BnkrIndexDealBase.Status.RECLAIMED));
     }
 
     function test_reclaim_byAnyoneOnceTheApprovalDeadlineHasPassed() public {
@@ -800,9 +813,7 @@ contract ManagerDealTest is BnkrFixture {
         DealParams memory params = dealParams(BnkrDealType.BNKR_INDEX_MANAGER, abi.encode(c), 0);
         params.evaluatorModuleFactory = address(module);
         params.evaluatorSelector = BnkrEvaluatorType.TIME_UNLOCK;
-        params.evaluatorConfig = abi.encode(
-            TimeUnlockConfig({start: 0, cliff: 0, duration: 30 days, rewardShare: 1e18, closeWhenDone: true})
-        );
+        params.evaluatorConfig = abi.encode(evenUnlock(0, 30 days, 1e18, true));
         h = createDeal(params);
         deal_ = BnkrIndexManagerDeal(h.dealAddr);
         rewards = deal_.rewards();
@@ -816,9 +827,7 @@ contract ManagerDealTest is BnkrFixture {
         DealParams memory params = dealParams(BnkrDealType.BNKR_INDEX_MANAGER, abi.encode(c), 0);
         params.evaluatorModuleFactory = address(module);
         params.evaluatorSelector = BnkrEvaluatorType.TIME_UNLOCK;
-        params.evaluatorConfig = abi.encode(
-            TimeUnlockConfig({start: 0, cliff: 0, duration: 30 days, rewardShare: 1e18, closeWhenDone: false})
-        );
+        params.evaluatorConfig = abi.encode(evenUnlock(0, 30 days, 1e18, false));
         h = createDeal(params);
         deal_ = BnkrIndexManagerDeal(h.dealAddr);
         stakeToDeal(agent, h.dealCell, 10_000);
@@ -921,7 +930,7 @@ contract ManagerDealTest is BnkrFixture {
         // The deal has ended: it claims no more fees and manages the index no more.
         vm.expectRevert(DACErrorsLib.NotAllowed.selector);
         deal_.claimFees();
-        vm.expectRevert(DACErrorsLib.NotAllowed.selector);
+        vm.expectRevert(DACErrorsLib.DealIsClosed.selector);
         vm.prank(agent);
         Deal(h.dealAddr)
             .createStakedAgentProposal(
@@ -968,9 +977,16 @@ contract ManagerDealTest is BnkrFixture {
         sendDacMessage(h.dealId, BnkrDealMessage.CANCEL_EPOCH, abi.encode(uint256(1)));
         assertEq(rewards.budget(address(USDC)), budget);
 
-        // The agents who stayed can run the rewards too, and are paid by nobody for it.
+        // The agents' say ended with the deal: whoever of them stayed, with
+        // whatever stake, proposes nothing any more.
         skipBlocks(10);
-        passAgentProposal(h.dealAddr, publishEpochParams(rewards, root, address(USDC), budget));
+        ProposalParams memory byAgents = publishEpochParams(rewards, root, address(USDC), budget);
+        vm.expectRevert(DACErrorsLib.DealIsClosed.selector);
+        vm.prank(agent);
+        Deal(h.dealAddr).createStakedAgentProposal(byAgents);
+
+        // The DAC publishes again, and the holder is paid.
+        sendDacMessage(h.dealId, BnkrDealMessage.PUBLISH_EPOCH, byAgents.data);
         vm.warp(block.timestamp + 1 days);
         IndexHolderRewards.Claim[] memory claims = new IndexHolderRewards.Claim[](1);
         claims[0] = IndexHolderRewards.Claim(2, holder, address(USDC), budget, Merkle.proof(leaves, 0));
@@ -1010,9 +1026,7 @@ contract ManagerDealTest is BnkrFixture {
         DealParams memory params = dealParams(BnkrDealType.BNKR_INDEX_MANAGER, abi.encode(c), 0);
         params.evaluatorModuleFactory = address(module);
         params.evaluatorSelector = BnkrEvaluatorType.TIME_UNLOCK;
-        params.evaluatorConfig = abi.encode(
-            TimeUnlockConfig({start: 0, cliff: 0, duration: 30 days, rewardShare: 1e18, closeWhenDone: true})
-        );
+        params.evaluatorConfig = abi.encode(evenUnlock(0, 30 days, 1e18, true));
         h = createDeal(params);
         deal_ = BnkrIndexManagerDeal(h.dealAddr);
         rewards = deal_.rewards();
@@ -1032,10 +1046,13 @@ contract ManagerDealTest is BnkrFixture {
         _activate();
         assertEq(deal_.handoverFrom(), bob, "whoever held the index when the deal took it");
 
+        // The fee role was Alice's, and it was Alice who made the deal its recipient.
+        assertEq(deal_.feeFrom(), indexOwner);
+
         _close();
         deal_.reclaim();
-        assertEq(REBALANCER.pendingRebalancerOf(vault), bob);
-        assertEq(FEE_SPLITTER.creatorRecipientOf(vault), bob);
+        assertEq(REBALANCER.pendingRebalancerOf(vault), bob, "the index goes back to who handed it over");
+        assertEq(FEE_SPLITTER.creatorRecipientOf(vault), indexOwner, "and its fees to who gave those");
     }
 
     function test_unlocked_aClosedDealKeepsTheRolesUntilGovernanceMovesThem() public {
@@ -1449,9 +1466,7 @@ contract ManagerDealTest is BnkrFixture {
         DealParams memory params = dealParams(BnkrDealType.BNKR_INDEX_MANAGER, abi.encode(_attachConfig()), 0);
         params.evaluatorModuleFactory = address(module);
         params.evaluatorSelector = BnkrEvaluatorType.TIME_UNLOCK;
-        params.evaluatorConfig = abi.encode(
-            TimeUnlockConfig({start: 0, cliff: 30 days, duration: 90 days, rewardShare: 0.9e18, closeWhenDone: false})
-        );
+        params.evaluatorConfig = abi.encode(evenUnlock(30 days, 90 days, 0.9e18, false));
         h = createDeal(params);
         deal_ = BnkrIndexManagerDeal(h.dealAddr);
         rewards = deal_.rewards();

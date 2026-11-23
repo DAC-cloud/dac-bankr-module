@@ -3,7 +3,6 @@ pragma solidity ^0.8.20;
 
 import {DealParams} from "dac-cloud/interfaces/Structs.sol";
 import {DACErrorsLib} from "dac-cloud/interfaces/DACErrorsLib.sol";
-import {IIndexVault} from "../bankr/IBankr.sol";
 import {BankrAddresses, RewardsConfig, GovernanceTerms, AttachConfig} from "../BnkrIndexTypes.sol";
 import {BnkrIndexLib} from "../libraries/BnkrIndexLib.sol";
 import {BnkrIndexDealBase} from "./BnkrIndexDealBase.sol";
@@ -18,7 +17,7 @@ import {BnkrIndexDealBase} from "./BnkrIndexDealBase.sol";
 ///         the DAC voted on. Until then the owner keeps the role and can withdraw
 ///         the offer at Bankr. What the deal may hold before it is active, the
 ///         fee-recipient role and the fees paid to it meanwhile, `reclaim` gives
-///         back to whoever holds the index.
+///         back to whoever held that role when the deal was made.
 contract BnkrIndexManagerDeal is BnkrIndexDealBase {
     bool public requireFeeRecipient;
     uint16 public expectedFeeBps;
@@ -27,6 +26,8 @@ contract BnkrIndexManagerDeal is BnkrIndexDealBase {
 
     error NotAnIndex();
     error FeeRecipientMissing();
+    // Raised for the deal by BnkrIndexLib.checkTerms, and declared here too so
+    // that the deal's own ABI names them.
     error IndexTermsMismatch();
     error ComponentsMismatch();
     error NotTheRebalancer();
@@ -53,6 +54,7 @@ contract BnkrIndexManagerDeal is BnkrIndexDealBase {
 
         vault = c.vault;
         handoverFrom = c.currentRebalancer;
+        noteFeeRecipient();
         requireFeeRecipient = c.requireFeeRecipient;
         expectedFeeBps = c.expectedFeeBps;
         expectedCreatorShareBps = c.expectedCreatorShareBps;
@@ -70,6 +72,21 @@ contract BnkrIndexManagerDeal is BnkrIndexDealBase {
         return live == address(0) || live == address(this) ? handoverFrom : live;
     }
 
+    /// @notice Notes who holds the index's fee-recipient role, while that is not
+    ///         this deal: the party the role goes back to, with the fees paid
+    ///         here before the deal is active, should the deal be given it.
+    /// @dev Bankr keeps the fee recipient apart from the rebalancer and moves
+    ///      it in one step, so the deal cannot see who handed it over once it
+    ///      holds it. It reads the holder when the deal is made and when it
+    ///      activates, and here for anybody who asks: a holder that took the
+    ///      role over in between has this called before passing it on. Nothing
+    ///      but Bankr's own record is ever noted. Zero for an index that does
+    ///      not exist yet: the role then goes with the index.
+    function noteFeeRecipient() public returns (address recipient) {
+        recipient = FEE_SPLITTER.creatorRecipientOf(vault);
+        if (recipient != address(this)) feeFrom = recipient;
+    }
+
     function _takeRoles() internal override {
         require(FACTORY.isVault(vault), NotAnIndex());
 
@@ -83,16 +100,11 @@ contract BnkrIndexManagerDeal is BnkrIndexDealBase {
             REBALANCER.acceptRebalancer(vault);
         }
 
-        require(!requireFeeRecipient || FEE_SPLITTER.creatorRecipientOf(vault) == address(this), FeeRecipientMissing());
-        require(
-            HOOK.feeBpsOf(vault) == expectedFeeBps && FEE_SPLITTER.creatorShareBpsOf(vault) == expectedCreatorShareBps,
-            IndexTermsMismatch()
-        );
-
-        require(
-            _expectedComponents.length == 0
-                || BnkrIndexLib.sameSet(IIndexVault(vault).components(), _expectedComponents),
-            ComponentsMismatch()
-        );
+        // The same for the fee role, which may have changed hands too: noted
+        // whether or not the terms ask for it, since the deal may be given it later.
+        address recipient = noteFeeRecipient();
+        require(!requireFeeRecipient || recipient == address(this), FeeRecipientMissing());
+        // Reverts with IndexTermsMismatch or ComponentsMismatch.
+        BnkrIndexLib.checkTerms(HOOK, FEE_SPLITTER, vault, expectedFeeBps, expectedCreatorShareBps, _expectedComponents);
     }
 }

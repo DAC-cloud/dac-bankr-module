@@ -8,6 +8,9 @@ import {Trader, BankrErrors} from "./BaseFork.sol";
 import {DealParams, ProposalParams, VotingConfig} from "dac-cloud/interfaces/Structs.sol";
 import {IDealCell} from "dac-cloud/interfaces/IDealCell.sol";
 import {DACErrorsLib} from "dac-cloud/interfaces/DACErrorsLib.sol";
+import {Deal} from "dac-cloud/kernel/Deal.sol";
+import {IDealCellAdapter} from "dac-cloud/kernel/interfaces/IDealCellAdapter.sol";
+import {AbstractDealManagementType} from "dac-cloud/kernel/governance/AbstractDealManagementProposals.sol";
 import {CreateParams, ModeConfig, PlanView, IIndexVault} from "../../src/bankr/IBankr.sol";
 import {CreateConfig, RewardsConfig, BnkrDealType, BnkrProposalType} from "../../src/BnkrIndexTypes.sol";
 import {BnkrIndexModuleFactory} from "../../src/BnkrIndexModuleFactory.sol";
@@ -351,5 +354,65 @@ contract IndexDealTest is BnkrFixture {
         vm.prank(sponsor);
         vm.expectRevert(DACErrorsLib.NotAllowed.selector);
         deal_.reclaim();
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                    THE SEED IS NOT THE DAC'S CAPITAL
+    //////////////////////////////////////////////////////////////*/
+
+    /// The deal holds the sponsor's seed shares until they are claimed. Were the
+    /// index's own token a funding token of the deal, the kernel's capital
+    /// return would sweep everything the deal holds of it into the treasury,
+    /// the seed included. So no tranche is ever asked for in that token, and
+    /// the seed stays the sponsor's whatever the agents and the DAC agree on.
+    function test_noTrancheInTheIndexsOwnToken_soTheSeedIsNeverSweptAsCapital() public {
+        _createDeal(0);
+        voteAndExecuteDacProposal(h.approvalProposalId);
+        assertEq(IERC20(vault).balanceOf(address(deal_)), SEED_SHARES, "the sponsor's seed, held by the deal");
+
+        // One wei of the index in the DAC's treasury would have been enough to fund such a tranche.
+        Trader t = newTrader(10e6);
+        buy(t, vault, 10e6);
+        t.exec(vault, abi.encodeCall(IERC20.transfer, (address(dac), 1)));
+        dac.recoverERC20(vault);
+
+        vm.expectRevert(DACErrorsLib.InvalidToken.selector);
+        vm.prank(agent);
+        Deal(h.dealAddr)
+            .createStakedAgentProposal(
+                ProposalParams({
+                    typ: AbstractDealManagementType.REQUEST_TRANCHE,
+                    target: vault,
+                    i: bytes32(uint256(1)),
+                    data: abi.encode(uint256(0))
+                })
+            );
+
+        // A tranche in the DAC's own funding token is asked for as before.
+        vm.prank(agent);
+        Deal(h.dealAddr)
+            .createStakedAgentProposal(
+                ProposalParams({
+                    typ: AbstractDealManagementType.REQUEST_TRANCHE,
+                    target: address(USDC),
+                    i: bytes32(uint256(1_000e6)),
+                    data: abi.encode(uint256(0))
+                })
+            );
+        assertEq(IDealCell(h.dealCell).fundingTokens().length, 0, "and the index token is no funding token");
+
+        // With early returns allowed and a capital return made, the seed is still there for the sponsor.
+        passAgentProposal(
+            h.dealAddr,
+            ProposalParams({
+                typ: AbstractDealManagementType.TOGGLE_EARLY_RETURNS, target: address(0), i: 0, data: abi.encode(true)
+            })
+        );
+        vm.warp(uint256(deal_.seedUnlockAt()) + 1);
+        vm.prank(agent);
+        IDealCellAdapter(h.dealCell).withdrawCapital();
+        assertEq(IERC20(vault).balanceOf(address(deal_)), SEED_SHARES);
+        deal_.claimSeed();
+        assertEq(IERC20(vault).balanceOf(sponsor), SEED_SHARES);
     }
 }

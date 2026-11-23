@@ -4,6 +4,7 @@ pragma solidity ^0.8.20;
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {DealManagementProposal} from "dac-cloud/kernel/governance/DealManagementProposal.sol";
+import {AbstractDealManagementType} from "dac-cloud/kernel/governance/AbstractDealManagementProposals.sol";
 import {IDealCell} from "dac-cloud/interfaces/IDealCell.sol";
 import {IDealCellAdapter} from "dac-cloud/kernel/interfaces/IDealCellAdapter.sol";
 import {DealParams, ProposalParams, VotingConfig} from "dac-cloud/interfaces/Structs.sol";
@@ -44,6 +45,10 @@ import {BankrAddresses, RewardsConfig, GovernanceTerms, BnkrProposalType, BnkrDe
 ///                      paid out, and an epoch must stay cancellable through
 ///                      its challenge window.
 ///
+///         A deal without `lockRoles` stays ACTIVE when the kernel closes it:
+///         it holds the index until the DAC moves it on. Its agents' proposals
+///         stop there (see BnkrRewardsDealBase); the DAC's messages do not.
+///
 ///         What the two kinds differ in is only how the index gets here:
 ///         `_setUpIndex` (at deal creation) and `_takeRoles` (at activation).
 abstract contract BnkrIndexDealBase is BnkrRewardsDealBase {
@@ -58,23 +63,29 @@ abstract contract BnkrIndexDealBase is BnkrRewardsDealBase {
 
     uint8 internal constant MODE_MANUAL = 1;
 
-    uint16 public constant MAX_INVEST_TOLERANCE_BPS = 1_000;
+    uint16 internal constant MAX_INVEST_TOLERANCE_BPS = 1_000;
 
+    // Bankr's and Uniswap's contracts, the same for every deal of the module.
+    // The three a deal answers to are readable here; the rest, which only its
+    // trades pass through, are in the implementation's constructor arguments.
     IIndexFactory public immutable FACTORY;
     IRebalancer public immutable REBALANCER;
     IFeeSplitter public immutable FEE_SPLITTER;
-    IIndexHook public immutable HOOK;
-    IIndexLens public immutable LENS;
-    IUniversalRouter public immutable ROUTER;
-    address public immutable PERMIT2;
-    IERC20 public immutable USDC;
-    address public immutable WETH;
+    IIndexHook internal immutable HOOK;
+    IIndexLens internal immutable LENS;
+    IUniversalRouter internal immutable ROUTER;
+    address internal immutable PERMIT2;
+    IERC20 internal immutable USDC;
+    address internal immutable WETH;
 
     /// The index this deal governs. Its holders are the ones `rewards` pays.
     address public vault;
     /// Who handed the index over: the previous owner, or the sponsor that paid
     /// for its creation. Roles go back here if the deal never activates.
     address public handoverFrom;
+    /// Who the fee-recipient role goes back to, where that is somebody else:
+    /// Bankr keeps the two roles apart. Zero: the party above.
+    address public feeFrom;
     Status public status;
 
     uint16 public investToleranceBps;
@@ -92,6 +103,7 @@ abstract contract BnkrIndexDealBase is BnkrRewardsDealBase {
     event IndexBound(address indexed vault, address indexed rewards, address indexed handoverFrom);
     event Activated(address indexed vault);
     event Reclaimed(address indexed to);
+    event TakenBack(address indexed vault);
     event SeedClaimed(address indexed to, uint256 shares);
     event Invested(uint256 usdcIn, uint256 sharesOut);
     event InvestmentDeferred(uint256 usdcPending);
@@ -194,27 +206,39 @@ abstract contract BnkrIndexDealBase is BnkrRewardsDealBase {
             pendingInvestment = amount;
             _tryInvest();
         }
+
+        // An evaluator that pays for the index measures it from here: from the
+        // index as the DAC took it over, its own investment made.
+        BnkrIndexLib.startEvaluators(dealCell);
     }
 
     /*//////////////////////////////////////////////////////////////
                               THE WAY BACK
     //////////////////////////////////////////////////////////////*/
 
-    /// @notice Gives the index back to where it came from. The destination is
+    /// @notice Gives the index back to where it came from. The destinations are
     ///         fixed, so anyone may trigger it when the time has come.
     ///
-    ///         While the deal is not active: the party that handed the index
-    ///         over, at any time; anyone, once the approval deadline has passed.
+    ///         While the deal is not active: whoever holds the index, or whoever
+    ///         made the deal its fee recipient, at any time; anyone, once the
+    ///         approval deadline has passed.
     ///
     ///         A deal created with `lockRoles`: anyone, once the kernel has
     ///         closed it. Such a deal cannot hand its roles to anybody else, so
     ///         this is where they go when it ends. Bankr's rebalancer handover
     ///         is an offer the other side accepts; calling this again repeats it.
+    ///
+    ///         The rebalancer role goes to whoever handed the index over, the
+    ///         fee-recipient role to whoever held that one (`feeFrom`).
     function reclaim() external nonReentrant {
         address to = _reclaimTo();
+        address feeTo = feeFrom == address(0) ? to : feeFrom;
         if (status == Status.PENDING) {
+            // The fee side only once it has handed its role over: before that
+            // it has nothing here to take back, and no say in the deal.
             require(
-                msg.sender == to || block.timestamp > IDealCell(dealCell).approveDeadline(),
+                msg.sender == to || (msg.sender == feeTo && FEE_SPLITTER.creatorRecipientOf(vault) == address(this))
+                    || block.timestamp > IDealCell(dealCell).approveDeadline(),
                 DACErrorsLib.NotAuthorized()
             );
             status = Status.RECLAIMED;
@@ -231,9 +255,23 @@ abstract contract BnkrIndexDealBase is BnkrRewardsDealBase {
 
         // The roles, and for a deal that never ran the fees that accrued to it
         // in the meantime: those were never the DAC's.
-        BnkrIndexLib.releaseRoles(REBALANCER, FEE_SPLITTER, vault, to, address(USDC), WETH);
+        BnkrIndexLib.releaseRoles(REBALANCER, FEE_SPLITTER, vault, to, feeTo, address(USDC), WETH);
 
         emit Reclaimed(to);
+    }
+
+    /// @notice Takes the rebalancer role again when whoever holds the index now
+    ///         offers it to this deal: a deal that handed its index on can be
+    ///         handed it back, by the next holder's choice or by a deal with
+    ///         locked roles that has ended and returns it. Anyone may trigger it.
+    /// @dev Bankr lets only the index's rebalancer make the offer, and this only
+    ///      accepts it for an active deal: one the DAC approved, for this very
+    ///      index. A deal that is waiting for the DAC's approval still takes the
+    ///      role inside that approval alone, against the terms voted on.
+    function takeBack() external nonReentrant {
+        require(status == Status.ACTIVE, DACErrorsLib.NotAllowed());
+        REBALANCER.acceptRebalancer(vault);
+        emit TakenBack(vault);
     }
 
     /// @dev Who gets the index back.
@@ -366,7 +404,14 @@ abstract contract BnkrIndexDealBase is BnkrRewardsDealBase {
 
     // Reject what cannot work before anybody votes on it.
     function _beforeCreateProposal(ProposalParams calldata params) internal override {
+        _requireNotClosed();
         bytes4 typ = params.typ;
+        // The index's own shares are never DAC funding. As a funding token of
+        // the deal they would be swept by the kernel's capital return, and the
+        // sponsor's seed, which the deal holds until it is claimed, with them.
+        require(
+            typ != AbstractDealManagementType.REQUEST_TRANCHE || params.target != vault, DACErrorsLib.InvalidToken()
+        );
         if (!_isModuleProposal(typ)) return;
         _requireOpenFor(_isRewardsProposal(typ));
 
