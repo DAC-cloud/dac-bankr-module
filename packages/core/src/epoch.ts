@@ -10,11 +10,11 @@ import {
   type Hex,
   type PublicClient,
 } from "viem";
-import { dacAbi, dealAbi, rewardsAbi, tokenDealAbi } from "./abi.ts";
+import { assetControllerAbi, dacAbi, dealAbi, poolAbi, rewardsAbi, tokenDealAbi } from "./abi.ts";
 import { BASE_MAINNET, DEAD_ADDRESS, ZERO_ADDRESS } from "./addresses.ts";
-import { buildTree } from "./merkle.ts";
-import { mergeTransfers, type Transfer } from "./transfers.ts";
-import { allocate, computeWeights, type Allocation } from "./twab.ts";
+import { buildTree, packTree, packedRoot } from "./merkle.ts";
+import { mergeTransfers, transferEvent, type Transfer } from "./transfers.ts";
+import { allocateWithFloors, computeWeights, NoTimeError, type Allocation, type Floor, type Weights } from "./twab.ts";
 
 /**
  * Everything needed to check or claim one rewards epoch. Amounts are decimal
@@ -40,8 +40,15 @@ export interface EpochFile {
   windowEnd: number;
   /** Addresses that hold the token without being holders. */
   excluded: Address[];
-  /** How much of each token the epoch distributes. */
+  /** How much of each token the epoch sets aside for its holders. */
   totals: { token: Address; total: string }[];
+  /**
+   * Smallest payouts, where the epoch has any. A holder's share of `of` that
+   * comes to less than `least` is not paid, and not set aside either: the
+   * token's entry in `totals` is `of` less every such share. Absent when
+   * every share of at least one unit is paid.
+   */
+  floors?: { token: Address; least: string; of: string }[];
   holders: number;
   totalWeight: string;
   root: Hex;
@@ -56,10 +63,14 @@ export interface BuildEpochInput {
   /** Returns a token's whole transfer history up to `toBlock`. */
   loadTransfers: (token: Address, toBlock: bigint) => Promise<Transfer[]>;
   totals: { token: Address; total: bigint }[];
-  /** Last block of the epoch. Default: a few blocks behind the head. */
+  /** Smallest payouts: a share below a token's `least` stays in the budget instead of being set aside. */
+  floors?: Floor[];
+  /** Last block of the epoch. Default: the newest final block, about twenty minutes behind the head on Base. */
   toBlock?: bigint;
-  /** Extra addresses to leave out, on top of the defaults. */
+  /** Extra addresses to leave out, on top of the deal's own rules. */
   exclude?: Address[];
+  /** Told what the build had to settle for, in words: an RPC that names no final block, for one. */
+  note?: (message: string) => void;
   /** Where the file will be published. `{root}` stands for the epoch's root. */
   uri?: string;
 }
@@ -143,7 +154,7 @@ export async function holderScope(
   deal: Address,
   rewards: Address,
   blockNumber?: bigint,
-): Promise<{ heldAs: Address[]; excluded: Address[] }> {
+): Promise<{ heldAs: Address[]; excluded: Address[]; controller: Address }> {
   const at = blockNumber === undefined ? {} : { blockNumber };
   const subject = async (abi: typeof tokenDealAbi | typeof dealAbi, functionName: "token" | "vault") => {
     try {
@@ -157,19 +168,94 @@ export async function holderScope(
   };
   const [token, vault] = await Promise.all([subject(tokenDealAbi, "token"), subject(dealAbi, "vault")]);
 
-  if (vault === getAddress(held)) return { heldAs: [], excluded: defaultExclusions(held, deal, rewards) };
-  if (token !== getAddress(held)) {
+  if (vault !== getAddress(held) && token !== getAddress(held)) {
     throw new Error(`cannot tell what kind of deal ${deal} is: it is about neither a token nor an index called ${held}`);
   }
+  // Both kinds name their DAC the same way.
+  const dac = await client.readContract({ address: deal, abi: tokenDealAbi, functionName: "dac", ...at });
+  const controller = getAddress(await client.readContract({ address: dac, abi: dacAbi, functionName: "getAssetController", ...at }));
+  if (vault === getAddress(held)) return { heldAs: [], excluded: defaultExclusions(held, deal, rewards), controller };
 
-  const [wrapped, proxy, dac] = await Promise.all([
+  const [wrapped, proxy] = await Promise.all([
     client.readContract({ address: deal, abi: tokenDealAbi, functionName: "wrappedToken", ...at }),
     client.readContract({ address: deal, abi: tokenDealAbi, functionName: "proxy", ...at }),
-    client.readContract({ address: deal, abi: tokenDealAbi, functionName: "dac", ...at }),
   ]);
-  const treasury = await client.readContract({ address: dac, abi: dacAbi, functionName: "getAssetController", ...at });
   const heldAs = wrapped === ZERO_ADDRESS ? [] : [getAddress(wrapped)];
-  return { heldAs, excluded: tokenExclusions({ token: held, deal, rewards, proxy, treasury, wrapped: heldAs[0] }) };
+  return {
+    heldAs,
+    excluded: tokenExclusions({ token: held, deal, rewards, proxy, treasury: controller, wrapped: heldAs[0] }),
+    controller,
+  };
+}
+
+/**
+ * From this share of an epoch's weight up, an account is looked at for what it
+ * is: one part in ten thousand. Below it a contract that holds for others
+ * takes next to nothing, and an epoch can have a hundred thousand holders.
+ */
+export const LOOKED_AT_FROM = 10_000n;
+
+const PROBE_CHUNK = 300;
+
+/**
+ * Accounts that hold the token for others, found on the chain itself:
+ *
+ * - a liquidity pool of the token, of the kind that names its two tokens
+ *   (`token0`, `token1`: Uniswap V2 and V3, Aerodrome and their many forks).
+ *   What such a pool holds belongs to its liquidity providers, and a payout
+ *   sent to it is lost to everybody or taken by whoever comes first;
+ * - a contract of the deal's own DAC, by its asset controller's word: its
+ *   deals, their rewards contracts, its treasury.
+ *
+ * Read at the epoch's last block, for every account with at least one part in
+ * ten thousand of the epoch's weight under the deal's fixed rules, so that
+ * whoever works the epoch out again finds the same accounts. A pooling
+ * contract of another kind (a lending market, a vault) is not found this way:
+ * it has to be left out by name, and whoever verifies accepts it by name.
+ */
+export async function contractExclusions(
+  client: PublicClient,
+  held: Address[],
+  controller: Address,
+  weights: Weights,
+  blockNumber: bigint,
+): Promise<Address[]> {
+  const tokens = new Set(held.map((a) => getAddress(a)));
+  const candidates = [...weights.byAccount].filter(([, weight]) => weight * LOOKED_AT_FROM >= weights.total).map(([account]) => account);
+  const found: Address[] = [];
+
+  for (let i = 0; i < candidates.length; i += PROBE_CHUNK) {
+    const chunk = candidates.slice(i, i + PROBE_CHUNK);
+    const calls = chunk.flatMap(
+      (account) =>
+        [
+          { address: account, abi: poolAbi, functionName: "token0" },
+          { address: account, abi: poolAbi, functionName: "token1" },
+          { address: controller, abi: assetControllerAbi, functionName: "isControlledAddress", args: [account] },
+        ] as const,
+    );
+    let answers: unknown[];
+    if (typeof client.multicall === "function") {
+      const results = await client.multicall({ contracts: calls, blockNumber, allowFailure: true, batchSize: 1 << 20 });
+      answers = results.map((r) => (r.status === "success" ? r.result : undefined));
+    } else {
+      answers = await Promise.all(
+        calls.map((call) =>
+          client.readContract({ ...call, blockNumber } as Parameters<PublicClient["readContract"]>[0]).catch((error: unknown) => {
+            // An account that is no such contract has no answer; an RPC that fails is another matter.
+            if (isMissingFunction(error)) return undefined;
+            throw error;
+          }),
+        ),
+      );
+    }
+    chunk.forEach((account, n) => {
+      const [token0, token1, controlled] = answers.slice(n * 3, n * 3 + 3);
+      const names = (value: unknown) => typeof value === "string" && isAddress(value) && tokens.has(getAddress(value));
+      if (names(token0) || names(token1) || controlled === true) found.push(account);
+    });
+  }
+  return found;
 }
 
 const BALANCE_CHUNK = 400;
@@ -262,25 +348,109 @@ export async function loadHoldings(
   fromBlock?: bigint,
 ): Promise<Transfer[]> {
   const histories: Transfer[][] = [];
+  const spelled = new Map<string, Address>();
+  const spell = (address: Address): Address => {
+    let checked = spelled.get(address);
+    if (!checked) spelled.set(address, (checked = getAddress(address)));
+    return checked;
+  };
   // One after another: transfer history is the heaviest thing asked of the RPC.
   for (const token of tokens) {
-    const history = await loadTransfers(token, toBlock);
+    // Addresses are compared as they are written, so they are written one way,
+    // whatever the source of the history does.
+    const history = (await loadTransfers(token, toBlock)).map((t) => ({ ...t, from: spell(t.from), to: spell(t.to) }));
     await checkHistory(client, token, history, toBlock);
-    // Before its first transfer a token has nothing to compare, and may not exist yet.
-    if (fromBlock !== undefined && fromBlock > 0n && history.some((t) => t.blockNumber < fromBlock)) {
-      await checkHistory(client, token, history, fromBlock - 1n);
+    if (fromBlock !== undefined && fromBlock > 0n) {
+      if (history.some((t) => t.blockNumber < fromBlock)) {
+        await checkHistory(client, token, history, fromBlock - 1n);
+      } else {
+        // A history with nothing from before the epoch says the token had no
+        // holder then. That has to be true of the token, or the history
+        // simply starts too late.
+        const supply = await client
+          .readContract({ address: token, abi: erc20Abi, functionName: "totalSupply", blockNumber: fromBlock - 1n })
+          .catch((error: unknown) => {
+            // Not there yet at that block.
+            if (isMissingFunction(error)) return 0n;
+            throw error;
+          });
+        if (supply !== 0n) {
+          throw new Error(
+            `transfer history of ${token} is incomplete: it has nothing before block ${fromBlock}, where the supply was already ${supply}`,
+          );
+        }
+      }
     }
+    if (fromBlock !== undefined) await checkSample(client, token, history, fromBlock, toBlock);
     histories.push(history);
   }
   return mergeTransfers(histories);
 }
 
-/** The newest block that cannot be reorganised any more, or failing that the newest safe one. */
-async function settledBlock(client: PublicClient): Promise<bigint> {
-  for (const blockTag of ["finalized", "safe"] as const) {
+const SAMPLED_BLOCKS = 16;
+
+/**
+ * Holds what a history says of a spread of the epoch's blocks to the chain's
+ * own record of them: the block's time, by which holding time is measured,
+ * and the transfers in it. A record placed in the wrong second or the wrong
+ * block moves weight without touching any balance at either end of the epoch.
+ * Every block would be the whole answer and thousands of requests; the first,
+ * the last and a spread between them catch a source that is wrong as a rule,
+ * and all of them are looked at when there are few.
+ */
+async function checkSample(client: PublicClient, token: Address, history: Transfer[], fromBlock: bigint, toBlock: bigint): Promise<void> {
+  const byBlock = new Map<bigint, Transfer[]>();
+  for (const t of history) {
+    if (t.blockNumber < fromBlock || t.blockNumber > toBlock) continue;
+    const records = byBlock.get(t.blockNumber) ?? [];
+    if (records.length && records[0]!.timestamp !== t.timestamp) {
+      throw new Error(`transfer history of ${token} gives block ${t.blockNumber} two times, ${records[0]!.timestamp} and ${t.timestamp}`);
+    }
+    records.push(t);
+    byBlock.set(t.blockNumber, records);
+  }
+  const blocks = [...byBlock.keys()];
+  const step = Math.max(1, Math.ceil(blocks.length / SAMPLED_BLOCKS));
+  const sample = blocks.filter((_, n) => n % step === 0 || n === blocks.length - 1);
+  const line = (t: { logIndex: number; from: Address; to: Address; value: bigint }) =>
+    `${t.logIndex}:${getAddress(t.from)}:${getAddress(t.to)}:${t.value}`;
+
+  await Promise.all(
+    sample.map(async (blockNumber) => {
+      const records = byBlock.get(blockNumber)!;
+      const [header, logs] = await Promise.all([
+        client.getBlock({ blockNumber }),
+        client.getLogs({ address: token, event: transferEvent, fromBlock: blockNumber, toBlock: blockNumber }),
+      ]);
+      if (Number(header.timestamp) !== records[0]!.timestamp) {
+        throw new Error(
+          `transfer history of ${token} gives block ${blockNumber} the time ${records[0]!.timestamp}, the chain says ${header.timestamp}`,
+        );
+      }
+      const onChain = logs
+        .filter((log) => log.args.from && log.args.to && log.args.value !== undefined && log.args.value !== 0n)
+        .map((log) => line({ logIndex: log.logIndex, from: log.args.from!, to: log.args.to!, value: log.args.value! }))
+        .sort();
+      const stated = records.map(line).sort();
+      if (onChain.length !== stated.length || onChain.some((entry, n) => entry !== stated[n])) {
+        throw new Error(
+          `transfer history of ${token} gives block ${blockNumber} ${stated.length} transfer(s), and they are not the ${onChain.length} the chain has there`,
+        );
+      }
+    }),
+  );
+}
+
+/**
+ * The newest block that cannot be reorganised any more, or failing that the
+ * newest safe one, and which of the two it is: on Base the first trails the
+ * head by about twenty minutes, the second by under a minute.
+ */
+export async function settledBlock(client: PublicClient): Promise<{ number: bigint; tag: "finalized" | "safe" }> {
+  for (const tag of ["finalized", "safe"] as const) {
     try {
-      const block = await client.getBlock({ blockTag });
-      if (block?.number !== null && block?.number !== undefined) return block.number;
+      const block = await client.getBlock({ blockTag: tag });
+      if (block?.number !== null && block?.number !== undefined) return { number: block.number, tag };
     } catch {
       // Not every RPC knows these tags.
     }
@@ -297,45 +467,132 @@ interface EpochTerms {
   chainId: number;
   fromBlock: bigint;
   toBlock: bigint;
+  /** What the split is worked out from: the totals, before any share falls under a floor. */
   totals: { token: Address; total: bigint }[];
+  floors?: Floor[];
   exclude?: Address[];
   uri?: string;
   loadTransfers: BuildEpochInput["loadTransfers"];
 }
 
-/** Who held the token over a block range, weighted by time, and what each gets of the totals. */
-async function computeEpoch(terms: EpochTerms): Promise<EpochFile> {
-  const { client, rewards, index, deal, fromBlock, toBlock } = terms;
+/**
+ * Who holds, and how much time each held, over a block range: the one place
+ * where building an epoch and working it out again meet. `extra` are the
+ * addresses somebody chose to leave out beyond the rules.
+ */
+export async function holderWeights(
+  client: PublicClient,
+  loadTransfers: BuildEpochInput["loadTransfers"],
+  scope: { index: Address; deal: Address; rewards: Address; fromBlock: bigint; toBlock: bigint; extra?: Address[] },
+): Promise<{
+  window: { fromBlock: bigint; toBlock: bigint; start: number; end: number };
+  heldAs: Address[];
+  /** Left out by the deal's rules: its fixed list, and the contracts found on the chain. */
+  ruled: Address[];
+  excluded: Address[];
+  weights: Weights;
+}> {
+  const { index, deal, rewards, fromBlock, toBlock } = scope;
   const [startBlock, endBlock] = await Promise.all([
     client.getBlock({ blockNumber: fromBlock }),
     client.getBlock({ blockNumber: toBlock + 1n }),
   ]);
   const window = { fromBlock, toBlock, start: Number(startBlock.timestamp), end: Number(endBlock.timestamp) };
+  if (window.end <= window.start) throw new NoTimeError();
 
-  const scope = await holderScope(client, index, deal, rewards, toBlock);
-  const excluded = [...new Set([...scope.excluded, ...(terms.exclude ?? []).map((a) => getAddress(a))])];
-  const transfers = await loadHoldings(client, terms.loadTransfers, [index, ...scope.heldAs], toBlock, fromBlock);
-  const weights = computeWeights(transfers, window, excluded);
-  const allocations = allocate(weights, terms.totals);
+  const rules = await holderScope(client, index, deal, rewards, toBlock);
+  const transfers = await loadHoldings(client, loadTransfers, [index, ...rules.heldAs], toBlock, fromBlock);
+  // Found under the fixed rules alone, so that what somebody adds by name
+  // cannot change which contracts the chain is asked about.
+  const found = await contractExclusions(
+    client,
+    [index, ...rules.heldAs],
+    rules.controller,
+    computeWeights(transfers, window, rules.excluded),
+    toBlock,
+  );
+  const ruled = [...new Set([...rules.excluded, ...found])];
+  const excluded = [...new Set([...ruled, ...(scope.extra ?? []).map((a) => getAddress(a))])];
+  return { window, heldAs: rules.heldAs, ruled, excluded, weights: computeWeights(transfers, window, excluded) };
+}
+
+/** Who held the token over a block range, weighted by time, and what each gets of the totals. */
+async function computeEpoch(terms: EpochTerms): Promise<EpochFile> {
+  const { client, rewards, index, deal, fromBlock, toBlock } = terms;
+  checkTotals(terms.totals, terms.floors ?? []);
+  const { window, heldAs, excluded, weights } = await holderWeights(client, terms.loadTransfers, {
+    index,
+    deal,
+    rewards,
+    fromBlock,
+    toBlock,
+    extra: terms.exclude,
+  });
+  const floors = (terms.floors ?? []).filter((f) => f.least > 1n);
+  const { allocations, setAside } = allocateWithFloors(weights, terms.totals, floors);
+  if (allocations.length > EPOCH_LIMITS.allocations) {
+    throw new Error(
+      `the epoch would pay ${allocations.length} allocations (${weights.byAccount.size} holders, ${terms.totals.length} tokens), and a file holds ${EPOCH_LIMITS.allocations}: ` +
+        "name a smallest payout for each token, so that shares too small to be worth a claim stay in the budget",
+    );
+  }
+  if (allocations.length === 0) throw new Error("no holder's share reaches the smallest payout: nothing to distribute");
   const root = buildTree(allocations).root as Hex;
+  const base = new Map(terms.totals.map((t) => [getAddress(t.token), t.total]));
 
-  return {
+  const file: EpochFile = {
     version: 1,
     chainId: terms.chainId,
     rewards: getAddress(rewards),
     index: getAddress(index),
-    ...(scope.heldAs.length ? { heldAs: scope.heldAs } : {}),
+    ...(heldAs.length ? { heldAs } : {}),
     fromBlock: fromBlock.toString(),
     toBlock: toBlock.toString(),
     windowStart: window.start,
     windowEnd: window.end,
     excluded,
-    totals: terms.totals.map((t) => ({ token: getAddress(t.token), total: t.total.toString() })),
+    totals: setAside.map((t) => ({ token: t.token, total: t.total.toString() })),
+    ...(floors.length
+      ? {
+          floors: floors.map((f) => ({
+            token: getAddress(f.token),
+            least: f.least.toString(),
+            of: base.get(getAddress(f.token))!.toString(),
+          })),
+        }
+      : {}),
     holders: weights.byAccount.size,
     totalWeight: weights.total.toString(),
     root,
     allocations: allocations.map((a) => ({ account: a.account, token: a.token, amount: a.amount.toString() })),
     uri: (terms.uri ?? "").replaceAll("{root}", root),
+  };
+  // What is built is held to the limits of what is read: a file nobody after
+  // this could use is refused here, with the reason.
+  return checkEpochFile(file);
+}
+
+/** Totals and floors as an epoch can carry them. */
+function checkTotals(totals: { token: Address; total: bigint }[], floors: Floor[]): void {
+  if (totals.length === 0 || totals.length > EPOCH_LIMITS.tokens) {
+    throw new Error(`an epoch distributes one to ${EPOCH_LIMITS.tokens} tokens`);
+  }
+  const tokens = totals.map((t) => getAddress(t.token));
+  if (new Set(tokens).size !== tokens.length) throw new Error("a token appears twice in the totals");
+  if (totals.some((t) => t.total <= 0n)) throw new Error("a total has to be above zero");
+  for (const f of floors) {
+    if (!tokens.includes(getAddress(f.token))) throw new Error(`a smallest payout is named for ${f.token}, which the epoch does not distribute`);
+    if (f.least < 0n) throw new Error("a smallest payout is not negative");
+  }
+  if (new Set(floors.map((f) => getAddress(f.token))).size !== floors.length) throw new Error("a token has two smallest payouts");
+}
+
+/** The totals a file's split was worked out from, and its floors. */
+export function splitOf(file: EpochFile): { totals: { token: Address; total: bigint }[]; floors: Floor[] } {
+  const of = new Map((file.floors ?? []).map((f) => [getAddress(f.token), BigInt(f.of)]));
+  return {
+    totals: file.totals.map((t) => ({ token: getAddress(t.token), total: of.get(getAddress(t.token)) ?? BigInt(t.total) })),
+    floors: (file.floors ?? []).map((f) => ({ token: getAddress(f.token), least: BigInt(f.least) })),
   };
 }
 
@@ -359,7 +616,14 @@ export async function buildEpoch(input: BuildEpochInput): Promise<EpochFile> {
     client.getChainId(),
   ]);
 
-  const toBlock = input.toBlock ?? (await settledBlock(client));
+  let toBlock = input.toBlock;
+  if (toBlock === undefined) {
+    const settled = await settledBlock(client);
+    toBlock = settled.number;
+    if (settled.tag === "safe") {
+      input.note?.(`this RPC names no final block: the epoch ends at its newest safe block, ${toBlock}, which is under a minute old on Base`);
+    }
+  }
   if (toBlock < fromBlock) throw new Error(`nothing to cover yet: the next epoch starts at block ${fromBlock}, and block ${toBlock} is the newest it could end at`);
   if (toBlock >= head) throw new Error(`block ${toBlock} is not finished yet (head is ${head})`);
 
@@ -384,6 +648,8 @@ export async function rebuildEpoch(input: {
   epochId: bigint;
   loadTransfers: BuildEpochInput["loadTransfers"];
   exclude?: Address[];
+  /** The epoch's smallest payouts, if it had any, with the totals the split was worked out from. */
+  floors?: { token: Address; least: bigint; of: bigint }[];
   uri?: string;
 }): Promise<{ file: EpochFile; published: Hex; matches: boolean }> {
   const { client, rewards, epochId } = input;
@@ -402,6 +668,7 @@ export async function rebuildEpoch(input: {
       total: await client.readContract({ ...read, functionName: "epochTotal", args: [epochId, token] }),
     })),
   );
+  const of = new Map((input.floors ?? []).map((f) => [getAddress(f.token), f.of]));
   const file = await computeEpoch({
     ...input,
     index,
@@ -409,9 +676,14 @@ export async function rebuildEpoch(input: {
     chainId,
     fromBlock: epoch.fromBlock,
     toBlock: epoch.toBlock,
-    totals,
+    totals: totals.map((t) => ({ token: t.token, total: of.get(getAddress(t.token)) ?? t.total })),
+    floors: (input.floors ?? []).map((f) => ({ token: f.token, least: f.least })),
   });
-  return { file, published: epoch.root, matches: file.root.toLowerCase() === epoch.root.toLowerCase() };
+  // The same root, and the same amounts set aside: with a floor the second does not follow from the first.
+  const setAside = new Map(file.totals.map((t) => [getAddress(t.token), BigInt(t.total)]));
+  const matches =
+    file.root.toLowerCase() === epoch.root.toLowerCase() && totals.every((t) => setAside.get(getAddress(t.token)) === t.total);
+  return { file, published: epoch.root, matches };
 }
 
 export function allocationsOf(file: EpochFile): Allocation[] {
@@ -455,7 +727,11 @@ export function parseEpochFile(raw: unknown): EpochFile {
 
   if (f.version !== 1) fail(`unsupported epoch file version ${String(f.version)}`);
   const root = typeof f.root === "string" && isHex(f.root) && f.root.length === 66 ? (f.root as Hex) : fail("root is not a 32-byte hex value");
-  const uri = typeof f.uri === "string" && f.uri.length <= EPOCH_LIMITS.uri ? f.uri : fail("uri is not a short string");
+  // Printable text only: it is shown to people, and stored.
+  const uri =
+    typeof f.uri === "string" && f.uri.length <= EPOCH_LIMITS.uri && !/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/.test(f.uri)
+      ? f.uri
+      : fail("uri is not a short line of text");
 
   const totals = list(f.totals, "totals", EPOCH_LIMITS.tokens).map((t, n) => {
     const e = entry(t, `totals[${n}]`);
@@ -472,6 +748,19 @@ export function parseEpochFile(raw: unknown): EpochFile {
     };
   });
 
+  const floors =
+    f.floors === undefined
+      ? []
+      : list(f.floors, "floors", EPOCH_LIMITS.tokens).map((x, n) => {
+          const e = entry(x, `floors[${n}]`);
+          return { token: address(e.token, `floors[${n}].token`), least: amount(e.least, `floors[${n}].least`), of: amount(e.of, `floors[${n}].of`) };
+        });
+  for (const floor of floors) {
+    const total = totals.find((t) => t.token === floor.token) ?? fail(`a smallest payout is named for ${floor.token}, which the epoch does not distribute`);
+    if (BigInt(floor.of) < BigInt(total.total)) fail(`more of ${floor.token} is set aside than the split was worked out from`);
+  }
+  if (new Set(floors.map((x) => x.token)).size !== floors.length) fail("a token appears twice in floors");
+
   const heldAs =
     f.heldAs === undefined ? [] : list(f.heldAs, "heldAs", EPOCH_LIMITS.heldAs).map((a, n) => address(a, `heldAs[${n}]`));
   const file: EpochFile = {
@@ -486,6 +775,7 @@ export function parseEpochFile(raw: unknown): EpochFile {
     windowEnd: count(f.windowEnd, "windowEnd"),
     excluded: list(f.excluded, "excluded", EPOCH_LIMITS.excluded).map((a, n) => address(a, `excluded[${n}]`)),
     totals,
+    ...(floors.length ? { floors } : {}),
     holders: count(f.holders, "holders"),
     totalWeight: amount(f.totalWeight, "totalWeight"),
     root,
@@ -493,6 +783,7 @@ export function parseEpochFile(raw: unknown): EpochFile {
     uri,
   };
   if (BigInt(file.fromBlock) > BigInt(file.toBlock)) fail("the block range ends before it starts");
+  if (file.windowEnd <= file.windowStart) fail("the window ends before it starts");
   return file;
 }
 
@@ -507,8 +798,23 @@ export function parseEpochFile(raw: unknown): EpochFile {
 export function checkEpochFile(raw: unknown): EpochFile {
   const file = parseEpochFile(raw);
   const allocations = allocationsOf(file);
+  return checkAllocations(file, allocations, buildTree(allocations).root);
+}
 
-  const root = buildTree(allocations).root;
+/**
+ * The same check for a service: the hashing, which takes seconds for a large
+ * file, gives way to other work at every `pause`. Returns the tree it made as
+ * well (see `packTree`), so the file is hashed once and not again when its
+ * proofs are asked for.
+ */
+export async function checkEpochFileGently(raw: unknown, pause: () => Promise<void>): Promise<{ file: EpochFile; tree: Uint8Array }> {
+  const file = parseEpochFile(raw);
+  const allocations = allocationsOf(file);
+  const tree = await packTree(allocations, pause);
+  return { file: checkAllocations(file, allocations, packedRoot(tree)), tree };
+}
+
+function checkAllocations(file: EpochFile, allocations: Allocation[], root: string): EpochFile {
   if (root.toLowerCase() !== file.root.toLowerCase()) {
     throw new Error(`allocations hash to ${root}, the file states ${file.root}`);
   }

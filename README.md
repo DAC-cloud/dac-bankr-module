@@ -122,10 +122,10 @@ In a DAC created on the token, the treasury's part of the token arrives wrapped 
 A token that was launched to somebody's own account can be committed too, with two ordinary transactions from that account:
 
 ```bash
-pnpm bnkr-index token commit <token> --proxy <proxy> --recipient <account>   # prints them; --send sends them
+pnpm bnkr-index token commit <token> --proxy <proxy> --recipient <account> --module <module factory>   # prints them; --send sends them
 ```
 
-The first moves the fee rights to the proxy, for good. The second lets the proxy move the vested tokens as they unlock, and stays in that account's hands: it can withdraw the allowance, and `bnkr-index deal` then shows what is no longer covered. A deal on such terms activates only while the allowance covers everything still locked. Whatever that account does afterwards can hold back the vested tokens only; the fees keep reaching the deal.
+The module factory the proxy must come from has to be named, and the proxy has to be owned by the account committing (or by whoever `--owner` names, if that is meant): a contract can call itself a fee proxy of any factory, and the income goes to whoever owns the proxy. The first transaction moves the fee rights to the proxy, for good. The second lets the proxy move the vested tokens as they unlock, and stays in that account's hands: it can withdraw the allowance, and `bnkr-index deal` then shows what is no longer covered. A deal on such terms activates only while the allowance covers everything still locked. Whatever that account does afterwards can hold back the vested tokens only; the fees keep reaching the deal.
 
 Things to know before using a proxy:
 
@@ -159,7 +159,7 @@ dac propose challenge-deal <deal number> <deal proposal id> --dac <dac>
 
 Two things to know about transactions that pass through the kernel:
 
-- **Let the wallet estimate gas.** Where a deal is approved or closed the kernel wants a million of gas in hand for each module hook, however little the hook uses. `eth_estimateGas` finds that; a limit set from the gas a simulation used does not, and the transaction fails with `InsufficientGas`. `forge script --broadcast` does the latter: give such a call `--gas-estimate-multiplier`.
+- **Let the wallet estimate gas.** Where a deal is closed the kernel wants five million of gas in hand for the module's close hook, and a million for each funding token where capital is returned, however little is used; an approval needs whatever its evaluators' start takes (about 90,000 gas for each asset of an index). `eth_estimateGas` finds that; a limit set from the gas a simulation used does not, and the transaction fails with `InsufficientGas`. `forge script --broadcast` does the latter: give such a call `--gas-estimate-multiplier`.
 - **Voting opens the second after a proposal is created.** A vote sent in the same second fails with `VotingNotStarted`; send it again.
 
 `bnkr-index` names the module's and the kernel's contract errors when a call is refused. The DAC CLI shows a module's as four bytes: `0x311615c9` is `ExecutionDelayNotPassed`, and `bnkr-index proposal execute <deal> <id>` says when the wait ends.
@@ -197,7 +197,7 @@ pnpm bnkr-index evaluator <evaluator>
 - **A gift to the index counts.** Bankr values an index by what its vault holds of its components. Whoever sends an index its own components, or buys shares and gives them up, has raised every share's price for real, and the holders can redeem it: the module takes that for a donation to them and lets it count. Agents can make up a loss or reach a level that way, by paying the other holders the difference; for an index they hold nearly alone that is little, so pay for an index's price where the DAC and outsiders own most of it. Anything else sent to a vault counts for nothing: a token the index does not hold (USDC included, unless it is a component), or a coin Bankr has not listed, which can never become one. More in [SECURITY.md](SECURITY.md).
 - **`price` pays for the market as much as for the agents.** `basket` does not: it writes down what one share stood for at the start, and compares the index with what that basket is worth at the same moment. A market that rises or falls moves both alike.
 - **`basket` needs a price for every asset it started with**, including one the index has long sold. A missing price is never taken for zero, or an asset without a price for an hour would look like a gain. An asset that loses its price for good therefore stops this evaluator from unlocking more. It suits indexes of assets that keep their price feeds.
-- **No fresh price, no reading.** When Bankr has no complete NAV (a stock outside its session, a signer that stopped pushing), an evaluation unlocks nothing and can be asked for again later. The start is taken inside the DAC's approval, by the deal itself; if the index had no complete price in that block, the first complete reading afterwards is the start, and anyone can take it (`bnkr-index evaluator <evaluator> --start`).
+- **No fresh price, no reading.** When Bankr has no complete NAV (a stock outside its session, a signer that stopped pushing), an evaluation unlocks nothing and can be asked for again later. The start is taken inside the DAC's approval, when the kernel activates the evaluator; if the index had no complete price in that block, the first complete reading afterwards is the start, and anyone can take it (`bnkr-index evaluator <evaluator> --start`).
 - **Give the deal an end.** Only the kernel closes a deal, on an evaluator's word or when every reward is converted, and the second cannot be counted on: a tranche that adds rewards on the way keeps it from ever happening. `--close-after-days` makes an evaluation after that time close the deal; one with locked roles gives the index or the proxy back only then, so `deal-file` asks for it, whichever way the rewards unlock.
 
 ## Holder rewards, step by step
@@ -206,8 +206,8 @@ pnpm bnkr-index evaluator <evaluator>
 # 1. Work out who held the index since the last epoch and what each is owed.
 pnpm bnkr-index epoch build --rewards <rewards> --token <token>=all --uri <api>/v1/8453/<rewards>/epochs/{root} --out epoch.json
 
-# 2. Let holders see it before the vote.
-UPLOAD_TOKEN=... pnpm bnkr-index epoch upload epoch.json --api <api>
+# 2. Let holders see it before the vote. An agent with stake in the deal signs for the file.
+PRIVATE_KEY=... pnpm bnkr-index epoch upload epoch.json --api <api>
 
 # 3. Publish it by staked-agent proposal.
 PRIVATE_KEY=... pnpm bnkr-index epoch propose epoch.json --deal <deal>
@@ -227,20 +227,31 @@ PRIVATE_KEY=... pnpm bnkr-index claim <holder> --rewards <rewards> --api <api> -
 pnpm bnkr-index epoch rebuild --rewards <rewards> --epoch <n> --out epoch.json
 ```
 
+`proposal vote` shows what is voted on (the proposal's address, its type, target and data) before it signs, and signs only at a proposal that belongs to the deal named, in a DAC that lists that deal; `--dac <address>` holds it to the DAC you mean.
+
 `epoch build` ends the epoch at the newest block that is final (about twenty minutes behind the head on Base), unless `--to-block` says otherwise: a root published for blocks that are later reorganised would describe a history that did not happen.
 
 `claim --send` sends at most a hundred claims per transaction, as many transactions as it takes. A transaction is all or nothing, so if one would fail (a token that refuses to pay this holder, say) its claims are tried one by one: what can be paid is sent, the rest is named. `--token <address>` claims in one token only.
 
-How an allocation is computed: for the epoch's block range, every account's balance of the index token is weighted by the seconds it was held (from the token's `Transfer` history); each token's total is split in proportion, rounding down. The zero and dead addresses, the index itself, the deal, the rewards contract, Uniswap's PoolManager, Bankr's hook and Doppler's contracts are never holders.
+How an allocation is computed: for the epoch's block range, every account's balance of the index token is weighted by the seconds it was held (from the token's `Transfer` history); each token's total is split in proportion, rounding down. Time is the chain's, in whole seconds, and Base makes five blocks a second: a second counts for whoever holds the balance after its last block, so holding for less than a second weighs nothing.
+
+Who is not a holder:
+
+- **By name.** The zero and dead addresses, the index itself, the deal, the rewards contract, Uniswap's PoolManager, Bankr's hook and Doppler's contracts.
+- **Found on the chain, at the epoch's last block.** A liquidity pool of the token, of the kind that names its two tokens (`token0`, `token1`: Uniswap V2 and V3, Aerodrome and their forks): what it holds belongs to its liquidity providers, and a payout sent to it is lost to everybody. And any contract the DAC's own treasury calls the DAC's: its deals, their rewards contracts. Every account with at least a ten-thousandth of the epoch's weight is asked, by the build and by whoever verifies alike, so both find the same accounts.
+- **Named by whoever builds the epoch** (`--exclude <address>`): a contract that pools the token some other way, such as a lending market or a vault, which no rule finds. `epoch build` will not write a file in which a contract takes a hundredth of the epoch or more until it is told what that contract is: `--exclude` for one that holds for others, `--pay` for a holder in its own right (a multisig, a smart wallet). Whoever verifies accepts each such exclusion by name.
+
+A smallest payout keeps dust out of a file: `--min-payout <token>=<amount>`. A share below it is not paid and not set aside either, so it stays in the budget for a later epoch. A file holds at most 200,000 allocations (holders times reward tokens); past that the build refuses and asks for one. `epoch verify` works the same split out from the file's own floors and says how much of the epoch's weight they leave unpaid; above one percent it has to be accepted (`--accept-unpaid <percent>`).
 
 The same steps pay the holders of a token under a token deal. There a balance of the DAC's wrapped main token counts as a balance of the token, so wrapping to vote costs a holder nothing. Beyond the addresses above, the token contract (it holds the unvested allocation), the fee proxy, the DAC treasury and the wrapper are never holders.
 
 What keeps this honest:
 
-- **The history is checked against the token.** Before anything is computed, every balance the transfer history gives must be the one the token reports, and together they must add up to its supply, both at the block before the epoch starts and at its last block. A history that starts too late or was cut short fails; it does not quietly pay the wrong holders. What this cannot see is two lost records inside the epoch that cancel each other out.
-- **`epoch verify` takes nothing that decides who is paid from the file.** The rewards contract is the one behind the deal the verifier names. The token, what counts as holding it and who is left out are read from that contract and its deal, as they stood at the epoch's last block; the block range and totals are compared with what the contract recorded, and with the proposal if one is named. A file that leaves out more addresses than the deal's rules do fails until each is accepted by name (`--accept-exclusion <address>`).
+- **The history is checked against the token.** Before anything is computed, every balance the transfer history gives must be the one the token reports, and together they must add up to its supply, both at the block before the epoch starts and at its last block; a history with nothing from before the epoch is held to a token that had no holder then. Inside the epoch, a record whose block or time cannot be the chain's is refused, and a spread of the epoch's blocks (the first, the last and up to sixteen in all) is held to the chain's own time and transfers for that block. A history that starts too late, was cut short or places a record wrongly fails; it does not quietly pay the wrong holders. What this cannot see is records lost or moved in blocks the spread does not reach, with the same balances at both ends.
+- **`epoch verify` takes nothing that decides who is paid from the file.** The rewards contract is the one behind the deal the verifier names. The token, what counts as holding it and who is left out are read from that contract, its deal and the chain, as they stood at the epoch's last block; the block range and totals are compared with what the contract recorded, and with the proposal if one is named, its link included. A file that leaves out more addresses than the rules do fails until each is accepted by name (`--accept-exclusion <address>`).
+- **`epoch verify` says what it does not judge.** How long the epoch is, how much of the budget it sets aside, and whom it pays most (and whether that is a contract) are printed beside the verdict: an epoch of one second that carries the whole budget pays whoever held through that second. An epoch shorter than an hour does not verify unless a shorter one is accepted (`--min-length <seconds>`), and neither does one that ends in blocks that are not final yet.
 - **A wrong root is contained.** It can misdirect only what its own epoch set aside, and the deal's agents or the DAC can cancel it during the challenge window.
-- **A lost file is not a lost epoch.** The allocations behind a published root can be built again from the chain by anyone (`epoch rebuild`), and the API accepts them from anyone.
+- **A lost file is not a lost epoch.** The allocations behind a published root can be built again from the chain by anyone (`epoch rebuild`; an epoch with a smallest payout needs it named again, as `epoch build` printed it). One of the deal's agents, or the service's operator, gives the file to the API.
 
 Rounding leaves at most one unit per holder and token unallocated. That dust, like any allocation nobody ever claims, stays set aside in the rewards contract for good.
 
@@ -256,11 +267,16 @@ Rounding leaves at most one unit per holder and token unallocated. That dust, li
 | `GET /v1/:chainId/:rewards/accounts/:account` | What the account is owed, with proofs, and the transactions that claim it: `transactions` (each `to`, `data`, `value`, `chainId`, at most a hundred claims), of which `transaction` is the first. `?token=<address>` narrows them to one token. Totals tell `claimable`, `pending` (in a challenge window), `claimed`, and `proposed` (in a file whose epoch is not published, and may never be) |
 | `POST /v1/:chainId/:rewards/epochs` | Stores a file; see below |
 
-A claim transaction is all or nothing: if it would fail, because a token refuses to pay the account, ask again with `?token=` for the others.
+A claim transaction is all or nothing: if it would fail, because a token refuses to pay the account, ask again with `?token=` for the others. A claim the epoch on record cannot pay (a token it did not set aside, or more than it set aside) is not handed out, and a listing states the totals on record once an epoch is published.
 
-Uploads. With `Authorization: Bearer $UPLOAD_TOKEN` a file can be stored before the vote, so holders can inspect a proposed epoch, and can replace an earlier file for the same root. Without the token, anybody can supply the allocations behind a root that is live on a rewards contract the service already serves, and nothing else. Either way the file has to hash to its own root, and once the root is on-chain its block range and totals have to be the ones the contract recorded. What is stored is a clean copy: known fields only.
+Uploads. A file's allocations are held to its root; the rest of what it says (its link, whom it leaves out, its counts) is the word of whoever supplied it, and the listing says whose (`suppliedBy`). So a file is taken from the people who answer for the epoch, and from nobody else:
 
-The service serves a rewards contract once it has been given a file for it with the token. For any other address it answers from its store and makes no call to the chain, so nobody can spend its RPC quota or its storage on a contract of their own. It has no rate limit of its own; put one in front of it.
+- **An agent with stake in the deal** behind the rewards contract, who signs for that very file (EIP-712: the contract, the file's root, the hash of the body, a deadline at most an hour away; `bnkr-index epoch upload` does it with `PRIVATE_KEY`). Before the vote or after. The first file for a root is kept.
+- **The operator**, with `Authorization: Bearer $UPLOAD_TOKEN`: any file, and over an earlier one for the same root, to correct it.
+
+Whoever is neither gets a 401 before a byte of the body is read; so does a browser made to send one (only reading is allowed across origins, and a body has to be `application/json`). One file is checked at a time. A file has to hash to its own root, count the holders of the contract's own token, state the times of its own blocks, and, once the root is on-chain for its block range, the totals on record. What is stored is a clean copy: known fields only.
+
+The service serves a rewards contract once its operator named it (`REWARDS`) or gave it a first file. For any other address it answers from its store and makes no call to the chain, so nobody can spend its RPC quota or its storage on a contract of their own. Each file's tree is stored beside it, so a proof is read, not worked out again. It has no rate limit of its own; put one in front of it.
 
 Environment:
 
@@ -268,11 +284,13 @@ Environment:
 | --- | --- |
 | `RPC_URL` | Base RPC (required; `BASE_RPC_URL` works too) |
 | `DATABASE_URL` | PostgreSQL. Required when `NODE_ENV=production`, as in the container; elsewhere files stay in memory without it |
-| `UPLOAD_TOKEN` | The upload secret, at least 16 characters. Without it nothing can be uploaded for a contract the service does not serve yet |
+| `UPLOAD_TOKEN` | The operator's secret, at least 16 characters: it starts the service for a rewards contract and corrects a file |
+| `REWARDS` | Rewards contracts, comma-separated, whose first file may come from one of the deal's staked agents instead of the operator |
 | `PORT` | Port to listen on (default 8080) |
+| `HOST` | Interface to listen on (default: all of them, which a container needs; `127.0.0.1` keeps it to the machine) |
 | `ALLOW_MEMORY_STORE` | `1` lets the service run without a database when `NODE_ENV=production`; files are then lost on every restart |
 
-Deploying on Railway: `railway.toml` builds `packages/backend/Dockerfile` from the repository root. Add a Postgres service, reference its `DATABASE_URL`, and set `RPC_URL` and `UPLOAD_TOKEN`.
+Deploying on Railway: `railway.toml` builds `packages/backend/Dockerfile` from the repository root. Add a Postgres service, reference its `DATABASE_URL`, and set `RPC_URL`, `UPLOAD_TOKEN` and `REWARDS`.
 
 ## Attribution
 
@@ -293,7 +311,8 @@ This repository doubles as a worked example of a DAC.cloud module that governs a
 - **Controlled contracts.** Anything that holds main token on the way to somebody else is registered with `_registerRelatedContract`, so it neither votes nor counts as votable supply.
 - **A factory that implements `IModuleFactory` itself** when it has to know who is asking for a deal (`BnkrIndexModuleFactory`), and a linked library when a deal outgrows the contract size limit (`BnkrIndexLib`).
 - **A wait before execution, for what cannot be undone.** The kernel lets a passed proposal be executed at once, which is right for day-to-day management. `BnkrRewardsDealBase` makes the few irreversible types wait without getting in the kernel's way: the check sits in `_executeModuleManagementProposal`, so an early call reverts as a whole and the proposal stays executable; the wait runs from the proposal's `resolutionTime`, which the kernel sets in the vote that passes it; and the wait is kept to half of `executionValidityDuration`, checked when the deal is created and again in `_afterCreateProposal`, so nothing can expire while it waits.
-- **Hooks that cannot hold the kernel up.** The kernel returns each funding token in a call of its own and closes a deal whatever its close hook does. A module should do the same with what it moves in a hook: `_beforeWithdrawCapital` sends the DAC's index shares home inside `try`/`catch`, keeps them counted if they cannot move, and sends them after on the next call. Giving the roles back when a deal ends is a call of its own (`reclaim`), not a close hook. The one thing the module does inside the approval for somebody else is to have the deal's evaluators take their start (`BnkrIndexLib.startEvaluators`), each in `try`/`catch`: the kernel's own activation hook gives an evaluator a million of gas, which reading a twelve-asset index exceeds. A failure that is passed over must not be one the sender can cause, so a start that failed with the gas all but gone (a call out of gas leaves its caller a 64th) fails the approval with `InsufficientGas` instead: no amount is fixed, and too little cannot skip it.
+- **Hooks that cannot hold the kernel up.** The kernel returns each funding token in a call of its own and closes a deal whatever its close hook does. A module should do the same with what it moves in a hook: `_beforeWithdrawCapital` sends the DAC's index shares home inside `try`/`catch`, keeps them counted if they cannot move, and sends them after on the next call. Giving the roles back when a deal ends is a call of its own (`reclaim`), not a close hook.
+- **A caught failure that is not the sender's to cause.** The kernel activates an evaluator with all the gas the approval carries and passes over a hook that fails for a reason of its own; one that ran out of gas reverts the approval. An evaluator that catches the failures of its own calls has to do the same, or a transaction sent with too little gas makes a price look missing. `IndexPerformanceEvaluator._enoughGas` is the rule in one line: a reading that failed and left less than an eighth of the gas in hand (a call out of gas leaves its caller a 64th) reverts with `InsufficientGas`. The activation hook itself reverts when it could not take the start, so that the kernel sees it and reports it.
 - **An evaluator that measures from the approval.** `TimeUnlockEvaluator` reads `IDealCell.approvedAt()` at every evaluation, so the days a deal is voted on earn nothing and an evaluator added to a live deal starts when it is created.
 - **An evaluator that ends the deal itself.** The kernel closes a deal once all its rewards are converted, but it rescales what was converted when a tranche adds rewards, and an evaluator that keeps its own count never gets it back to all. Each of the module's evaluators closes the deal from a time its terms name, and a deal overrides `_beforeCreateProposal` to refuse new proposals once it is closed: the kernel lets the stakers leave then, and whoever stayed would be the quorum.
 - **Terms the DAC.cloud tooling can carry.** The DAC core CLI creates a third-party deal from a selector and pre-encoded terms. `packages/core/src/deals.ts` encodes them, and a test on each side of a shared fixture (`deals.test.ts`, `DealFixture.t.sol`) fails when a struct changes on one side only.

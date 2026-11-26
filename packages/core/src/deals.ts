@@ -181,6 +181,8 @@ const performanceParameters = parseAbiParameters([
 export function encodeIndexPerformanceConfig(config: IndexPerformanceConfig): Hex {
   if (config.hurdle <= 0n || config.target <= config.hurdle) throw new Error("the target has to be above the hurdle, and the hurdle above zero");
   if (config.curve.length === 0 || config.curve.length > 8) throw new Error("a curve has one to eight coefficients");
+  const most = 10n ** 24n;
+  if (config.curve.some((c) => c > most || c < -most)) throw new Error("a curve coefficient is at most a million (1e24), either way");
   if (config.rewardShare > ONE) throw new Error("a reward share is at most all of the rewards");
   return encodeAbiParameters(performanceParameters, [config]);
 }

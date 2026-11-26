@@ -28,6 +28,10 @@ export const dealAbi = parseAbi([
   "function vault() view returns (address)",
   "function rewards() view returns (address)",
   "function handoverFrom() view returns (address)",
+  "function feeFrom() view returns (address)",
+  "function noteFeeRecipient() returns (address recipient)",
+  "function takeBack()",
+  "function recovering() view returns (bool)",
   "function holderFeeShareBps() view returns (uint16)",
   "function investToleranceBps() view returns (uint16)",
   "function investedShares() view returns (uint256)",
@@ -201,3 +205,38 @@ export const indexEvaluatorAbi = parseAbi([
 /** The kernel's DealManager and DealCell: what it takes to check that a deal is listed in a DAC. */
 export const dealManagerAbi = parseAbi(["function deals(uint256 id) view returns (address cell)"]);
 export const dealCellAbi = parseAbi(["function deal() view returns (address)"]);
+
+/** What a liquidity pool of the Uniswap V2 and V3 kind, and their forks, says of itself. */
+export const poolAbi = parseAbi(["function token0() view returns (address)", "function token1() view returns (address)"]);
+
+/** The kernel's asset controller (a DAC's treasury): which addresses are the DAC's own. */
+export const assetControllerAbi = parseAbi(["function isControlledAddress(address addr) view returns (bool)"]);
+
+/** The kernel's Deal and DealCell: who has stake in a deal. */
+export const dealCellOfAbi = parseAbi(["function getCell() view returns (address)"]);
+export const dealStakeAbi = parseAbi(["function stakeToken() view returns (address)"]);
+
+/** The kernel's deal-level proposal: which deal it belongs to, and what it would do. */
+export const dealProposalAbi = parseAbi([
+  "function deal() view returns (address)",
+  "function typ() view returns (bytes4)",
+  "function target() view returns (address)",
+  "function i() view returns (bytes32)",
+  "function data() view returns (bytes)",
+  "function vote(bool support)",
+]);
+
+/** The module's time unlock (src/evaluators/TimeUnlockEvaluator.sol): its schedule, and where it stands. */
+export const timeUnlockAbi = parseAbi([
+  "struct UnlockPoint { uint64 elapsed; uint256 share; }",
+  "function schedule() view returns (UnlockPoint[])",
+  "function linear() view returns (bool)",
+  "function cliff() view returns (uint64)",
+  "function duration() view returns (uint64)",
+  "function closeAfter() view returns (uint64)",
+  "function rewardShare() view returns (uint256)",
+  "function start() view returns (uint64)",
+  "function closesAt() view returns (uint256)",
+  "function vested() view returns (uint256)",
+  "function unlocked() view returns (uint256)",
+]);

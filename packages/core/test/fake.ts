@@ -40,6 +40,14 @@ export class FakeChain {
   budget = 1_000_000n;
   /** Tokens that keep what is sent to the zero address instead of burning it. */
   keepsAtZero = new Set<Address>();
+  /** Accounts that are liquidity pools, and the two tokens each names. */
+  pools = new Map<Address, [Address, Address]>();
+  /** Accounts the DAC's asset controller calls its own. */
+  controlled = new Set<Address>();
+  /** Accounts that are contracts of some other kind (a wallet, a vault). */
+  contracts = new Set<Address>();
+  /** Accounts with a key that have delegated to some code (EIP-7702). */
+  delegated = new Set<Address>();
   private logIndex = 0;
 
   constructor(
@@ -146,6 +154,15 @@ export class FakeChain {
           return DAC;
         case "getAssetController":
           return TREASURY;
+        // What an account says of itself, if it is a pool; what the DAC says of an account.
+        case "token0":
+        case "token1": {
+          const pool = this.pools.get(token);
+          if (!pool) throw missing(functionName);
+          return pool[functionName === "token0" ? 0 : 1];
+        }
+        case "isControlledAddress":
+          return this.controlled.has(getAddress(args[0] as Address));
         default:
           throw new Error(`unexpected read ${functionName}`);
       }
@@ -153,6 +170,16 @@ export class FakeChain {
 
     return {
       readContract,
+      getCode: async ({ address }: { address: Address }) =>
+        this.delegated.has(getAddress(address))
+          ? (`0xef0100${"ab".repeat(20)}` as Hex)
+          : this.pools.has(getAddress(address)) || this.contracts.has(getAddress(address)) || this.controlled.has(getAddress(address))
+            ? ("0x60" as Hex)
+            : undefined,
+      getLogs: async ({ address, fromBlock, toBlock }: { address: Address; fromBlock: bigint; toBlock: bigint }) =>
+        (this.histories.get(getAddress(address)) ?? [])
+          .filter((t) => t.blockNumber >= fromBlock && t.blockNumber <= toBlock)
+          .map((t) => ({ blockNumber: t.blockNumber, logIndex: t.logIndex, args: { from: t.from, to: t.to, value: t.value } })),
       getBlockNumber: async () => this.head,
       getChainId: async () => 8453,
       getBlock: async ({ blockNumber, blockTag }: { blockNumber?: bigint; blockTag?: string } = {}) => {

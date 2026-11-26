@@ -206,10 +206,8 @@ abstract contract BnkrIndexDealBase is BnkrRewardsDealBase {
             pendingInvestment = amount;
             _tryInvest();
         }
-
-        // An evaluator that pays for the index measures it from here: from the
-        // index as the DAC took it over, its own investment made.
-        BnkrIndexLib.startEvaluators(dealCell);
+        // The kernel tells the deal's evaluators next: one that pays for the
+        // index measures it from here, the DAC's own investment made.
     }
 
     /*//////////////////////////////////////////////////////////////

@@ -282,9 +282,12 @@ contract E2ETokenFork is Script, Deployers {
     }
 
     /// Two months in, every reward is unlocked and the kernel closes the deal.
+    /// The kernel wants five million of gas in hand for the deal's close hook,
+    /// whatever the hook then uses. A wallet's estimate finds that; forge sets a
+    /// limit from the gas its simulation used, so this call names its own.
     function stage11() external {
         vm.startBroadcast(AGENT_KEY);
-        DealManager(DACCell(dac).getDealManager()).evaluateDeal(dealId, 0);
+        DealManager(DACCell(dac).getDealManager()).evaluateDeal{gas: 7_000_000}(dealId, 0);
         vm.stopBroadcast();
         require(IDealCell(dealCell).isClosed(), "the deal should be closed");
     }

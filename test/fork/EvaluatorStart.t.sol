@@ -6,6 +6,7 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {BnkrFixture} from "./BnkrFixture.sol";
 import {DealParams} from "dac-cloud/interfaces/Structs.sol";
 import {IDealCell} from "dac-cloud/interfaces/IDealCell.sol";
+import {DACEventsLib} from "dac-cloud/interfaces/DACEventsLib.sol";
 import {IIndexLens, IIndexVault} from "../../src/bankr/IBankr.sol";
 import {AttachConfig, BnkrDealType, BnkrEvaluatorType, IndexPerformanceConfig} from "../../src/BnkrIndexTypes.sol";
 import {BnkrIndexManagerDeal} from "../../src/deals/BnkrIndexManagerDeal.sol";
@@ -13,16 +14,19 @@ import {IndexPerformanceEvaluator} from "../../src/evaluators/IndexPerformanceEv
 import {IndexPriceEvaluator} from "../../src/evaluators/IndexPriceEvaluator.sol";
 import {IndexBasketEvaluator} from "../../src/evaluators/IndexBasketEvaluator.sol";
 
-/// @notice The index evaluators measure the index from the DAC's approval, and
-///         it is the deal that has them take that start.
+/// @notice The index evaluators measure the index from the DAC's approval: the
+///         kernel calls each evaluator's activation hook inside it, with all
+///         the gas the approval carries.
 ///
-///         The kernel calls an evaluator's activation hook itself, with a fixed
-///         1,000,000 gas and no word about a failure. Bankr's lens spends about
-///         90,000 gas an asset on an index's value, so for a live index of
-///         twelve assets the price evaluator's hook runs out, although every
-///         asset has a fresh price in that very block. Left to the hook, the
-///         start would then be whatever moment somebody picked afterwards.
-///         The deal's own call from inside the approval has the gas it needs.
+///         Bankr's lens spends about 90,000 gas an asset on an index's value,
+///         so the start of a twelve-asset index costs more than a million of
+///         gas, which an earlier kernel gave the hook as a fixed allowance: the
+///         start was then silently left for somebody to pick afterwards. Now
+///         there is no fixed amount, and what must not happen instead is that
+///         whoever executes the approval leaves the start out by sending too
+///         little gas. The evaluator catches the failure of its price read, as
+///         Bankr's lens catches some of its own; both it and the kernel take a
+///         failure that left almost no gas for what it is.
 contract EvaluatorStartTest is BnkrFixture {
     /// "AI12": a live Manual index of twelve assets, every one priced at the pinned block.
     address internal constant AI12 = 0x081e791D7D81C1e109f6Df7B868eC11006764Cd8;
@@ -113,9 +117,8 @@ contract EvaluatorStartTest is BnkrFixture {
         assertEq(e.basket().length, 12);
     }
 
-    /// Why the deal does it: the kernel's hook for the same evaluator, called
-    /// the way the kernel calls it but with gas to spare, against its allowance.
-    function test_theKernelsOwnHookDoesNotFitATwelveAssetIndex() public {
+    /// What the start costs, for each kind, called the way the kernel calls it.
+    function test_whatTheStartCosts_forATwelveAssetIndex() public {
         _deal(BnkrEvaluatorType.INDEX_PRICE);
         _approve();
 
@@ -131,11 +134,35 @@ contract EvaluatorStartTest is BnkrFixture {
         uint256 basketGas = gasBefore - gasleft();
         assertGt(basketProbe.startedAt(), 0);
 
-        emit log_named_uint("the kernel's allowance for an activation hook", 1_000_000);
-        emit log_named_uint("price evaluator's hook, twelve assets", priceGas);
-        emit log_named_uint("basket evaluator's hook, twelve assets", basketGas);
-        assertGt(priceGas, 1_000_000, "the price evaluator's hook cannot fit");
+        emit log_named_uint("price evaluator's start, twelve assets", priceGas);
+        emit log_named_uint("basket evaluator's start, twelve assets", basketGas);
+        assertGt(priceGas, 1_000_000, "more than the fixed allowance there used to be");
+        assertLt(priceGas, 1_500_000);
         assertLt(basketGas, 1_000_000);
+    }
+
+    /// Whatever gas the approval is sent with, it either takes the start or
+    /// fails as a whole: the deal is never approved with the start left open.
+    function test_anApprovalSentWithTooLittleGas_fails_itDoesNotLeaveTheStartOpen() public {
+        _deal(BnkrEvaluatorType.INDEX_PRICE);
+        voteDacProposal(h.approvalProposalId, true);
+        IndexPriceEvaluator e = IndexPriceEvaluator(h.evaluatorAddr);
+
+        uint256 failed;
+        uint256 approved;
+        for (uint256 gas = 600_000; gas <= 6_000_000; gas += 150_000) {
+            uint256 snapshot = vm.snapshotState();
+            try dac.executeDACProposal{gas: gas}(h.approvalProposalId) {
+                approved++;
+                assertTrue(IDealCell(h.dealCell).isApproved());
+                assertEq(e.startedAt(), IDealCell(h.dealCell).approvedAt(), "approved without its start");
+            } catch {
+                failed++;
+            }
+            vm.revertToState(snapshot);
+        }
+        assertGt(failed, 0, "some of these were too little");
+        assertGt(approved, 0, "and some enough");
     }
 
     /// The approval does not depend on the evaluator. With no complete price in
@@ -147,9 +174,21 @@ contract EvaluatorStartTest is BnkrFixture {
         vm.mockCall(
             address(LENS), abi.encodeCall(IIndexLens.navUsdE18, (AI12)), abi.encode(nav, circulating, price, false)
         );
+        vm.recordLogs();
         _approve();
         IndexPriceEvaluator e = IndexPriceEvaluator(h.evaluatorAddr);
         assertEq(e.startedAt(), 0, "nothing to start from");
+
+        // The kernel says so, for anybody watching the deal.
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        bool reported;
+        for (uint256 i = 0; i < logs.length; i++) {
+            if (logs[i].topics[0] == DACEventsLib.EvaluatorActivationSkipped.selector) {
+                assertEq(address(uint160(uint256(logs[i].topics[3]))), h.evaluatorAddr);
+                reported = true;
+            }
+        }
+        assertTrue(reported, "EvaluatorActivationSkipped");
 
         vm.expectRevert(IndexPerformanceEvaluator.CannotStartNow.selector);
         e.start();

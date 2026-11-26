@@ -86,9 +86,34 @@ contract BankrStub {
         stale[token] = yes;
     }
 
+    /// Rounds of hashing one price read costs: a stand-in for an index of many assets.
+    uint256 public work;
+
+    function setWork(uint256 rounds) external {
+        work = rounds;
+    }
+
+    function _read() internal view {
+        bytes32 h;
+        for (uint256 i = 0; i < work; i++) {
+            h = keccak256(abi.encode(h, i));
+        }
+    }
+
+    function assetPrice() external view returns (uint256) {
+        _read();
+        return indexPrice;
+    }
+
+    /// Like Bankr's lens, it reads a price in a call of its own and takes a
+    /// failed read for a missing price: the answer is then "not complete".
     function navUsdE18(address) external view returns (uint256, uint256, uint256, bool) {
         require(!lensBroken, "lens");
-        return (indexPrice * 1_000, 1_000e18, indexPrice, complete);
+        try this.assetPrice() returns (uint256 price) {
+            return (price * 1_000, 1_000e18, price, complete);
+        } catch {
+            return (0, 1_000e18, 0, false);
+        }
     }
 
     function previewRedeem(address, uint256) external view returns (address[] memory, uint256[] memory) {
@@ -98,6 +123,7 @@ contract BankrStub {
 
     function valueUsd(address token, uint256 amount, bool) external view returns (uint256, uint8) {
         require(!stale[token], "stale");
+        _read();
         return (amount * priceOf[token] / 1e18, 0);
     }
 }
@@ -152,11 +178,17 @@ contract IndexEvaluatorsTest is Test {
         );
     }
 
-    /// The DAC approves, and the kernel tells the evaluator as it does on approval.
-    function _approve(IndexPerformanceEvaluator e) internal {
+    /// The DAC approves, and the kernel tells the evaluator as it does on approval:
+    /// a hook that fails for a reason of its own is passed over.
+    function _approve(IndexPerformanceEvaluator e) internal returns (bool started) {
         kernel.approve();
         vm.prank(manager);
-        e.onDealActivated();
+        try e.onDealActivated() {
+            return true;
+        } catch (bytes memory reason) {
+            assertEq(bytes4(reason), IndexPerformanceEvaluator.CannotStartNow.selector, "its own reason");
+            return false;
+        }
     }
 
     /// Evaluates as the kernel would, and feeds the unlock back like the kernel does.
@@ -685,5 +717,87 @@ contract IndexEvaluatorsTest is Test {
         assertFalse(module.dealAcceptsEvaluator(BnkrDealType.BNKR_INDEX, CoreEvaluatorType.REVENUE_EVALUATOR, self));
         assertFalse(module.dealAcceptsEvaluator(bytes4(0xdeadbeef), BnkrEvaluatorType.TIME_UNLOCK, self));
         assertEq(module.supportedEvaluatorKinds().length, 3);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                    TOO LITTLE GAS IS NOT A MISSING PRICE
+    //////////////////////////////////////////////////////////////*/
+
+    // Whoever sends a transaction chooses its gas. The evaluators catch the
+    // failures of the calls they make, and Bankr's lens catches some of its
+    // own, so a reading that ran out of gas could pass for a price that is
+    // missing: a start left open, or a deal closed without its last reading.
+
+    function _isForWantOfGas(bytes memory reason) internal pure returns (bool) {
+        // The evaluator's own refusal, or the whole call out of gas.
+        return reason.length == 0 || bytes4(reason) == DACErrorsLib.InsufficientGas.selector;
+    }
+
+    function testFuzz_gas_theStartIsTakenOrTheCallFails_neverLeftOpen(uint256 gas, bool byTheKernel) public {
+        IndexPriceEvaluator e = _price(_terms());
+        kernel.approve();
+        bankr.setWork(4_000); // a reading of some 400,000 gas
+        gas = bound(gas, 20_000, 1_500_000);
+
+        try this.callStart{gas: gas}(e, byTheKernel) {
+            assertEq(e.startedAt(), block.timestamp);
+            assertEq(e.startPrice(), 2e18);
+        } catch (bytes memory reason) {
+            assertTrue(_isForWantOfGas(reason), "refused as if the index had no price");
+            assertEq(e.startedAt(), 0);
+        }
+    }
+
+    function callStart(IndexPerformanceEvaluator e, bool byTheKernel) external {
+        if (byTheKernel) {
+            vm.prank(manager);
+            e.onDealActivated();
+        } else {
+            e.start();
+        }
+    }
+
+    function testFuzz_gas_aClosingEvaluationNeverSkipsItsLastReading(uint256 gas, bool basket) public {
+        IndexPerformanceConfig memory c = _terms();
+        c.closeAfter = 180 days;
+        IndexPerformanceEvaluator e =
+            basket ? IndexPerformanceEvaluator(_basket(c)) : IndexPerformanceEvaluator(_price(c));
+        assertTrue(_approve(e));
+
+        // The deal's last day: the index stands above the target, and nothing was unlocked before.
+        vm.warp(t0 + 180 days);
+        _market(30_000);
+        bankr.setIndexPrice(bankr.indexPrice() * 2);
+        bankr.setWork(4_000);
+        gas = bound(gas, 20_000, 3_000_000);
+
+        try this.callEvaluate{gas: gas}(e) returns (EvaluationResult[] memory results) {
+            assertEq(results.length, 2, "closed without the reading");
+            assertEq(results[0].action, 1, "convert");
+            assertEq(results[0].percent, 1e18);
+            assertEq(results[1].action, 3, "close");
+        } catch (bytes memory reason) {
+            assertTrue(_isForWantOfGas(reason));
+        }
+    }
+
+    function callEvaluate(IndexPerformanceEvaluator e) external returns (EvaluationResult[] memory) {
+        vm.prank(manager);
+        return e.evaluateDeal(1, address(kernel), address(0), manager);
+    }
+
+    function test_gas_aPriceThatIsMissing_isStillOnlyMissing() public {
+        IndexPerformanceConfig memory c = _terms();
+        c.closeAfter = 180 days;
+        IndexPriceEvaluator e = _price(c);
+        assertTrue(_approve(e));
+        bankr.setWork(4_000);
+
+        // With gas to spare, a price that is not there closes the deal at its end as before.
+        vm.warp(t0 + 180 days);
+        bankr.setComplete(false);
+        EvaluationResult[] memory results = this.callEvaluate{gas: 3_000_000}(e);
+        assertEq(results.length, 1);
+        assertEq(results[0].action, 3, "close");
     }
 }

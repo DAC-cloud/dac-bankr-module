@@ -22,6 +22,12 @@ import {
 } from "../src/index.ts";
 import { FakeChain } from "./fake.ts";
 
+// The fake chain makes a block a second, so its epochs are minutes long: the
+// rule that an epoch covers at least an hour has a test of its own.
+const recompute: typeof recomputeEpoch = (file, client, loadTransfers, options = {}) =>
+  recomputeEpoch(file, client, loadTransfers, { minSeconds: 0, ...options });
+
+
 const ZERO = "0x0000000000000000000000000000000000000000" as Address;
 const TOKEN = "0xF77Ed8624B9b07aC71Bdc5FF92832539f9707Ba3" as Address; // Index Maxi
 const INDEX = "0x4dA646F0D27bEc4731e92429e5073E89C94585B4" as Address; // BBULL
@@ -203,7 +209,7 @@ describe("an epoch for a token whose DAC wraps it", () => {
     checkEpochFile(file);
 
     // Anyone recomputing it loads the same two histories and gets the same root.
-    const again = await recomputeEpoch(file, chain.client(), chain.loadTransfers);
+    const again = await recompute(file, chain.client(), chain.loadTransfers);
     expect(again.problems).toEqual([]);
     expect(again.matches).toBe(true);
   });

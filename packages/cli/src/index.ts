@@ -43,17 +43,24 @@ import {
   encodeTimeUnlockConfig,
   encodeTokenDealConfig,
   EVALUATOR_KIND,
+  agentStake,
+  dealProposalAbi,
   explainRevert,
   feeProxyAbi,
   feeSplitterAbi,
   fetchTransfersAlchemy,
   fetchTransfersLogs,
   findBlockByTimestamp,
+  hideUrl,
   hookAbi,
   indexEvaluatorAbi,
+  largestPayees,
   lensAbi,
   moduleAbi,
+  MAX_UNPAID_SHARE,
+  MIN_EPOCH_SECONDS,
   payableBatches,
+  plainText,
   PROPOSAL,
   proposalAbi,
   proposals,
@@ -67,7 +74,9 @@ import {
   rebuildEpoch,
   recomputeEpoch,
   rewardsAbi,
+  signUpload,
   statusOf,
+  timeUnlockAbi,
   tokenDealAbi,
   vaultAbi,
   withBuilderCodes,
@@ -91,14 +100,33 @@ const program = new Command()
 //////////////////////////////////////////////////////////////*/
 
 // `bnkr-index ... | head` closes the pipe before everything is written. That is
-// the reader having seen enough, not an error to print a stack trace for.
+// the reader having seen enough, not an error to print a stack trace for. It
+// is no verdict either: a command that decides or sends something is a
+// failure until it has finished (see `deciding`), whoever is still reading.
+let flagged = false;
 process.stdout.on("error", (error: NodeJS.ErrnoException) => {
-  if (error.code === "EPIPE") process.exit(0);
+  if (error.code === "EPIPE") process.exit(typeof process.exitCode === "number" ? process.exitCode : 0);
   throw error;
 });
 
+/**
+ * Called by a command whose exit code is its answer (a verdict, a transaction
+ * sent): from here it has failed unless it runs to its end without a word of
+ * failure. Without this, `epoch verify ... | head -1` reported success for a
+ * file that did not verify, because the reader had gone.
+ */
+function deciding(): void {
+  process.exitCode = 1;
+}
+/** The command ran to its end, and the answer is no. */
+function failed(): void {
+  flagged = true;
+  process.exitCode = 1;
+}
+
 function rpcUrl(): string {
-  const url = program.opts().rpc ?? process.env.BASE_RPC_URL ?? process.env.RPC_URL;
+  // Trimmed: a variable from a file with Windows line ends carries a carriage return.
+  const url = (program.opts().rpc ?? process.env.BASE_RPC_URL ?? process.env.RPC_URL)?.trim();
   if (!url) throw new Error("no RPC: pass --rpc or set BASE_RPC_URL");
   return url;
 }
@@ -118,6 +146,7 @@ function wallet() {
 }
 
 async function send(to: Address, call: Hex, what: string): Promise<Hex> {
+  deciding();
   const { account, client } = wallet();
   const reader = publicClient();
   // A call to an address without code succeeds and does nothing: a mistyped
@@ -159,7 +188,7 @@ function transferLoader(client: PublicClient) {
 
   return async (token: Address, toBlock: bigint) => {
     if (kind === "alchemy") return fetchTransfersAlchemy(rpcUrl(), token, toBlock);
-    let fromBlock: bigint | undefined = opts.fromBlock ? BigInt(opts.fromBlock) : undefined;
+    let fromBlock: bigint | undefined = opts.fromBlock ? wholeNumber(opts.fromBlock, "--from-block") : undefined;
     if (fromBlock === undefined) {
       const created = await createdAt(client, token);
       fromBlock = created !== undefined ? await findBlockByTimestamp(client, created) : lastStart;
@@ -173,8 +202,8 @@ function transferLoader(client: PublicClient) {
 /** Reads an epoch file and checks it against itself; throws with the reason if it is malformed or inconsistent. */
 const readEpochFile = (path: string): EpochFile => checkEpochFile(JSON.parse(readFileSync(path, "utf8")));
 
-/** Text a contract chose, made safe to print: control characters could rewrite what the terminal shows. */
-const printable = (text: string) => text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, "?").slice(0, 64);
+/** Text a contract chose, made safe to print: control characters could rewrite what the terminal shows, and marks of direction what it seems to say. */
+const printable = (text: string) => plainText(text).replace(/[\n\t\u2028\u2029]/g, " ").slice(0, 64);
 
 async function tokenLabel(client: PublicClient, token: Address): Promise<{ symbol: string; decimals: number }> {
   const [symbol, decimals] = await Promise.all([
@@ -216,7 +245,7 @@ async function printListing(client: PublicClient, deal: Address, expectedDac?: s
   if (expectedDac && getAddress(expectedDac) !== getAddress(dac)) {
     throw new Error(`this deal belongs to DAC ${dac}, not to ${getAddress(expectedDac)}`);
   }
-  if (!listed) process.exitCode = 1;
+  if (!listed) failed();
 }
 
 /** How the deal holds its agents in check: the wait before execution, and whether its roles can move. */
@@ -381,6 +410,9 @@ program
     await printListing(client, deal, opts.dac);
     console.log(`  index             ${vault}`);
     console.log(`  handed over by    ${handoverFrom}`);
+    // Bankr keeps the fee role apart from the index: it goes back to whoever held it, if that is somebody else.
+    const feeFrom = await client.readContract({ ...read, functionName: "feeFrom" }).catch(() => ZERO as Address);
+    if (feeFrom !== ZERO && getAddress(feeFrom) !== getAddress(handoverFrom)) console.log(`  fee role from     ${feeFrom}`);
     console.log(`  holder fee share  ${feeShare} bps`);
     console.log(`  DAC shares held   ${formatUnits(invested, 18)}  (USDC still to invest: ${formatUnits(pendingInvestment, 6)})`);
     console.log(`  reward pool       ${formatUnits(pendingPool, 18)} MAIN unlocked, not yet moved to the budget`);
@@ -397,14 +429,52 @@ program
                   DEAL FILES FOR THE DAC CORE CLI
 //////////////////////////////////////////////////////////////*/
 
+/** A time unlock: when how much unlocks, when it closes the deal, and where it stands now. */
+async function printTimeUnlock(client: PublicClient, address: Address, schedule: readonly { elapsed: bigint; share: bigint }[]): Promise<void> {
+  const read = { address, abi: timeUnlockAbi } as const;
+  const [linear, cliff, closeAfter, start, closesAt, vested, unlocked] = await Promise.all([
+    client.readContract({ ...read, functionName: "linear" }),
+    client.readContract({ ...read, functionName: "cliff" }),
+    client.readContract({ ...read, functionName: "closeAfter" }),
+    client.readContract({ ...read, functionName: "start" }),
+    client.readContract({ ...read, functionName: "closesAt" }),
+    client.readContract({ ...read, functionName: "vested" }),
+    client.readContract({ ...read, functionName: "unlocked" }),
+  ]);
+  const days = (seconds: bigint) => `${Number(seconds) / 86_400} days`;
+  const when = (elapsed: bigint) => (start === 0n ? `${days(elapsed)} after the DAC's approval` : date(Number(start + elapsed)));
+  console.log(`time unlock ${address}`);
+  if (schedule.length === 0) console.log("  unlocks           nothing: it only closes the deal");
+  else {
+    console.log(`  unlocks           ${linear ? "evenly, from point to point" : "in steps, at each point"}${cliff > 0n ? `; nothing before ${when(cliff)}` : ""}`);
+    for (const point of schedule) console.log(`                    ${percent(point.share).padStart(8)} of the deal's rewards by ${when(point.elapsed)}`);
+  }
+  console.log(
+    `  closes the deal   ${closeAfter === 0n ? "never by itself: another evaluator has to, or every reward be converted" : closesAt !== 0n ? `from ${date(Number(closesAt))}` : when(closeAfter)}`,
+  );
+  if (start === 0n) {
+    console.log("  clock             not started: the DAC has not approved the deal");
+    return;
+  }
+  console.log(`  clock             started ${date(Number(start))}`);
+  console.log(`  due by now        ${percent(vested)}, of which ${percent(unlocked)} has been handed to the kernel`);
+  console.log(`  an evaluation now would unlock ${percent(vested - unlocked)} more`);
+}
+
 program
   .command("evaluator <evaluator>")
-  .description("show one of the module's index evaluators: its start, the level now, and what an evaluation would unlock at this moment")
+  .description("show one of the module's evaluators: its terms, where it stands, and what an evaluation would unlock at this moment")
   .option("--start", "take the start, where the DAC's approval could not (anyone can, once the deal is approved)")
   .action(async (arg: string, opts: { start?: boolean }) => {
     const client = publicClient();
     const address = getAddress(arg);
     const read = { address, abi: indexEvaluatorAbi } as const;
+    // A time unlock states a schedule; the index evaluators do not.
+    const schedule = await client.readContract({ address, abi: timeUnlockAbi, functionName: "schedule" }).catch(() => undefined);
+    if (schedule) {
+      if (opts.start) throw new Error("a time unlock takes no start: its clock is the DAC's approval of the deal");
+      return printTimeUnlock(client, address, schedule);
+    }
     if (opts.start) {
       await send(address, encodeFunctionData({ abi: indexEvaluatorAbi, functionName: "start" }), "start taken");
     }
@@ -535,17 +605,42 @@ const withDealTerms = (c: Command) =>
     .option("--minimal-stake <units>", "least stake of an agent, in the agent token's smallest units", "0")
     .requiredOption("--out <file>", "where to write the deal file");
 
-const days = (text: string) => BigInt(Math.round(Number(text) * 86_400));
+const days = (text: string) => BigInt(Math.round(nonNegative(text, "a number of days") * 86_400));
+/** A count, a block, a raw amount: digits and nothing else. */
+function wholeNumber(text: string, what: string): bigint {
+  if (!/^[0-9]+$/.test(text.trim())) throw new Error(`${what} wants a whole number, zero or more, in plain digits, not "${text}"`);
+  return BigInt(text.trim());
+}
+/** An amount in whole tokens, as people write one. */
+function amountOf(text: string, decimals: number, what: string): bigint {
+  nonNegative(text, what);
+  return parseUnits(text.trim(), decimals);
+}
+/** Parts in ten thousand, up to `most`. */
+function bpsOf(text: string, what: string, most = 10_000): number {
+  const value = wholeNumber(text, what);
+  if (value > BigInt(most)) throw new Error(`${what} is in parts of ten thousand, at most ${most}, not "${text}"`);
+  return Number(value);
+}
+/** A number as people write one: digits, with a decimal point if it has one. No sign, no exponent, no hex. */
+function nonNegative(text: string, what: string): number {
+  if (!/^[0-9]+(\.[0-9]+)?$/.test(text.trim())) throw new Error(`${what} wants a plain number, zero or more, not "${text}"`);
+  return Number(text.trim());
+}
+/** An epoch's challenge window, in seconds. None at all is a term a deal can have, and is said aloud. */
+function claimDelay(text: string): bigint {
+  const seconds = wholeNumber(text, "--claim-delay");
+  if (seconds === 0n) console.error("note: --claim-delay 0 leaves no challenge window: a published epoch is final at once, and nobody can cancel a wrong one");
+  return seconds;
+}
 /** A length of time that has to be there: more than nothing, and a number. */
 function daysAhead(text: string, flag: string): bigint {
-  const value = Number(text);
-  if (text.trim() === "" || !Number.isFinite(value) || value <= 0) throw new Error(`${flag} wants a number of days above zero, not "${text}"`);
-  return BigInt(Math.round(value * 86_400));
+  if (!/^[0-9]+(\.[0-9]+)?$/.test(text.trim()) || Number(text) <= 0) throw new Error(`${flag} wants a number of days above zero, not "${text}"`);
+  return BigInt(Math.round(Number(text) * 86_400));
 }
 /** A share of the rewards as written: 0 to 100, in percent. */
 function shareOf(text: string, flag: string): bigint {
-  const value = Number(text);
-  if (text.trim() === "" || !Number.isFinite(value) || value < 0 || value > 100) throw new Error(`${flag} wants a percentage from 0 to 100, not "${text}"`);
+  if (!/^[0-9]+(\.[0-9]+)?$/.test(text.trim()) || Number(text) > 100) throw new Error(`${flag} wants a percentage from 0 to 100, not "${text}"`);
   return scaled(text.trim());
 }
 
@@ -562,14 +657,17 @@ function unlockSchedule(text: string): UnlockPoint[] {
   });
 }
 /** A percentage as the kernel scales it: 1e18 is all. */
-const scaled = (percent: string) => parseUnits(percent, 16);
+const scaled = (percent: string) => {
+  nonNegative(percent, "a percentage");
+  return parseUnits(percent.trim(), 16);
+};
 
 function governanceTerms(opts: DealTermOptions, window: bigint): GovernanceTerms {
   if (opts.lockRoles) {
     if (opts.executionDelay) throw new Error("--lock-roles rules handovers out; --execution-delay has nothing to delay then");
     return { executionDelay: 0n, lockRoles: true };
   }
-  const delay = BigInt(opts.executionDelay ?? 0);
+  const delay = wholeNumber(opts.executionDelay ?? "0", "--execution-delay");
   if (delay === 0n) {
     throw new Error("say how long a handover waits for the DAC's veto: --execution-delay <seconds>. Or rule handovers out: --lock-roles");
   }
@@ -676,7 +774,7 @@ function writeDealFile(
   }
 
   // Deadlines count from the chain's clock, not from this machine's.
-  const dealDeadline = context.now + days(opts.dealLength);
+  const dealDeadline = context.now + daysAhead(opts.dealLength, "--deal-length");
   // Until the evaluation deadline only the deal's own stakers can have it
   // evaluated, so an end the evaluator names would wait for one of them. By
   // default the deadline is therefore no later than that end, counted from now:
@@ -700,14 +798,14 @@ function writeDealFile(
     governanceFactory: context.governanceFactory,
     fundingToken: BASE_MAINNET.usdc,
     fundingAmount: funding,
-    rewardsLimit: parseUnits(opts.rewardsLimit, context.decimals),
-    dealRewardPoolPercent: scaled(opts.rewardPool),
-    approveDeadline: context.now + days(opts.approveWithin),
+    rewardsLimit: amountOf(opts.rewardsLimit, context.decimals, "--rewards-limit"),
+    dealRewardPoolPercent: shareOf(opts.rewardPool, "--reward-pool"),
+    approveDeadline: context.now + daysAhead(opts.approveWithin, "--approve-within"),
     evaluationDeadline,
     dealDeadline,
     evaluator,
-    agentsLimit: BigInt(opts.agentsLimit),
-    minimalStake: BigInt(opts.minimalStake),
+    agentsLimit: wholeNumber(opts.agentsLimit, "--agents-limit"),
+    minimalStake: wholeNumber(opts.minimalStake, "--minimal-stake"),
   });
   writeFileSync(opts.out, JSON.stringify(file, null, 2) + "\n");
   console.log(`written to ${opts.out}`);
@@ -746,7 +844,7 @@ withDealTerms(dealFileCommand.command("token").description("a token deal: a Bank
         throw new Error(`${proxy} is not a fee proxy of the module ${context.module}`);
       }
       const held = await readFeeShare(client, pool, proxy);
-      const feeShare = opts.feeShare ? scaled(opts.feeShare) : held;
+      const feeShare = opts.feeShare ? shareOf(opts.feeShare, "--fee-share") : held;
       if (feeShare === 0n) throw new Error("the proxy holds no share of the pool fee yet: commit the token's income to it first, or name the share with --fee-share");
 
       // The deal activates only if the proxy's owner has named this DAC. Not needed yet, but worth knowing now.
@@ -760,9 +858,9 @@ withDealTerms(dealFileCommand.command("token").description("a token deal: a Bank
         index: pool.quote,
         feeShare,
         vestingRecipient: opts.vestingRecipient ? getAddress(opts.vestingRecipient) : "0x0000000000000000000000000000000000000000",
-        vestingLocked: parseUnits(opts.vestingLocked, label.decimals),
-        holderFeeShareBps: Number(opts.holderFeeShare),
-        claimDelay: BigInt(opts.claimDelay),
+        vestingLocked: amountOf(opts.vestingLocked, label.decimals, "--vesting-locked"),
+        holderFeeShareBps: bpsOf(opts.holderFeeShare, "--holder-fee-share", 5_000),
+        claimDelay: claimDelay(opts.claimDelay),
         governance: context.governance,
       });
       console.log(`token deal for ${label.symbol}: ${percent(feeShare)} of the pool fee, quoted in the index ${pool.quote}`);
@@ -808,11 +906,15 @@ withDealTerms(dealFileCommand.command("manager").description("an index deal for 
         expectedFeeBps: feeBps,
         expectedCreatorShareBps: creatorShare,
         expectedComponents: components.map((c) => getAddress(c)),
-        rewards: { holderFeeShareBps: Number(opts.holderFeeShare), investToleranceBps: Number(opts.investTolerance), claimDelay: BigInt(opts.claimDelay) },
+        rewards: {
+          holderFeeShareBps: bpsOf(opts.holderFeeShare, "--holder-fee-share", 5_000),
+          investToleranceBps: bpsOf(opts.investTolerance, "--invest-tolerance", 1_000),
+          claimDelay: claimDelay(opts.claimDelay),
+        },
         governance: context.governance,
       });
       console.log(`index deal for ${vault}: handed over by ${getAddress(rebalancer)}, ${feeBps} bps fee, ${components.length} components`);
-      writeDealFile("manager", config, parseUnits(opts.funding, 6), opts, context);
+      writeDealFile("manager", config, amountOf(opts.funding, 6, "--funding"), opts, context);
     },
   );
 
@@ -866,18 +968,22 @@ withDealTerms(dealFileCommand.command("index").description("an index deal that c
         symbol: opts.symbol,
         components: basket.map((c) => c.token),
         weightsBps: basket.map((c) => c.weightBps),
-        feeBps: Number(opts.feeBps),
-        holderShareBps: Number(opts.holderShareBps),
-        deadMintAmount: parseUnits(opts.deadMint, 6),
-        creatorBuyAmount: parseUnits(opts.seed, 6),
-        creatorBuyMinShares: parseUnits(opts.minSeedShares, 18),
+        feeBps: bpsOf(opts.feeBps, "--fee-bps"),
+        holderShareBps: bpsOf(opts.holderShareBps, "--holder-share-bps"),
+        deadMintAmount: amountOf(opts.deadMint, 6, "--dead-mint"),
+        creatorBuyAmount: amountOf(opts.seed, 6, "--seed"),
+        creatorBuyMinShares: amountOf(opts.minSeedShares, 18, "--min-seed-shares"),
         salt: keccak256(toHex(opts.salt ?? opts.symbol)),
         sponsor: getAddress(opts.sponsor),
-        rewards: { holderFeeShareBps: Number(opts.holderFeeShare), investToleranceBps: Number(opts.investTolerance), claimDelay: BigInt(opts.claimDelay) },
+        rewards: {
+          holderFeeShareBps: bpsOf(opts.holderFeeShare, "--holder-fee-share", 5_000),
+          investToleranceBps: bpsOf(opts.investTolerance, "--invest-tolerance", 1_000),
+          claimDelay: claimDelay(opts.claimDelay),
+        },
         governance: context.governance,
       });
       console.log(`index deal creating ${opts.symbol}: ${basket.length} components, sponsored by ${getAddress(opts.sponsor)}`);
-      writeDealFile("index", config, parseUnits(opts.funding, 6), opts, context);
+      writeDealFile("index", config, amountOf(opts.funding, 6, "--funding"), opts, context);
     },
   );
 
@@ -999,9 +1105,10 @@ token
   .description("for a token launched to your own account: the two transactions that commit its income to a fee proxy")
   .requiredOption("--proxy <address>", "the fee proxy")
   .requiredOption("--recipient <address>", "the account the token was launched to")
-  .option("--module <address>", "the module factory the proxy must come from")
+  .requiredOption("--module <address>", "the module factory the proxy must come from")
+  .option("--owner <address>", "the proxy's owner, if that is not the recipient: the income goes to whoever owns the proxy")
   .option("--send", "send them now with PRIVATE_KEY, which must be the recipient's")
-  .action(async (tokenArg: string, opts: { proxy: string; recipient: string; module?: string; send?: boolean }) => {
+  .action(async (tokenArg: string, opts: { proxy: string; recipient: string; module: string; owner?: string; send?: boolean }) => {
     const client = publicClient();
     const proxy = getAddress(opts.proxy);
     const recipient = getAddress(opts.recipient);
@@ -1012,16 +1119,21 @@ token
       throw new Error(`${proxy} is not a fee proxy`);
     });
     if (!state.genuine) throw new Error(`${proxy} was not made by the module factory it names (${state.module})`);
-    if (opts.module && getAddress(opts.module) !== getAddress(state.module)) {
+    // A contract can name any factory, and a made-up factory vouches for
+    // anything. Moving the fee rights cannot be undone, so the factory has to
+    // be the one whoever commits names, before the transactions are so much
+    // as printed.
+    if (getAddress(opts.module) !== getAddress(state.module)) {
       throw new Error(`${proxy} was made by ${state.module}, not by ${getAddress(opts.module)}`);
     }
     console.error(`proxy made by module ${state.module}; owner ${state.owner}${state.attached ? ", attached to a deal" : ""}`);
-    // A contract can name any factory, and a made-up factory vouches for
-    // anything. Moving the fee rights cannot be undone, so before it is sent
-    // the factory has to be the one the sender names.
-    if (!opts.module) {
-      if (opts.send) throw new Error("to send, name the module factory the proxy must come from: --module <address>");
-      console.error("  check that this is the module you mean; --send will ask for it with --module");
+    // And the income goes to whoever owns the proxy: a genuine proxy of somebody else's is the wrong one.
+    const owner = getAddress(opts.owner ?? recipient);
+    if (getAddress(state.owner) !== owner) {
+      throw new Error(
+        `${proxy} is owned by ${state.owner}, not by ${owner}: its income would be that owner's, for good. ` +
+          "If that is meant (a proxy a deal has taken over, somebody else's on purpose), say so with --owner <address>",
+      );
     }
 
     const { transactions, feeShare, locked } = await commitTransactions(client, { token: getAddress(tokenArg), proxy, recipient });
@@ -1058,13 +1170,20 @@ epoch
   .description("work out who held the index (or token) since the last epoch and what each is owed")
   .requiredOption("--rewards <address>", "the deal's IndexHolderRewards contract")
   .requiredOption("--token <address=amount...>", "token and raw amount to distribute; `all` for the whole budget")
-  .option("--to-block <n>", "last block of the epoch (default: a few blocks behind the head)")
-  .option("--exclude <address...>", "more addresses that are not holders")
+  .option("--to-block <n>", "last block of the epoch (default: the newest final block, about twenty minutes behind the head)")
+  .option("--exclude <address...>", "more addresses that are not holders: a contract that holds the token for others and is not found by rule")
+  .option("--pay <address...>", "a contract among the largest payees that is a holder in its own right (a wallet), and is to be paid")
+  .option("--min-payout <address=amount...>", "smallest raw amount of a token paid to one holder; shares below it stay in the budget")
   .option("--uri <uri>", "where the file will be published; goes on-chain with the root. {root} stands for the root", "")
   .requiredOption("--out <file>", "where to write the epoch file")
-  .action(async (opts: { rewards: string; token: string[]; toBlock?: string; exclude?: string[]; uri: string; out: string }) => {
+  .action(async (opts: { rewards: string; token: string[]; toBlock?: string; exclude?: string[]; pay?: string[]; minPayout?: string[]; uri: string; out: string }) => {
     const client = publicClient();
     const rewards = getAddress(opts.rewards);
+    const floors = (opts.minPayout ?? []).map((spec) => {
+      const [tokenArg, least] = spec.split("=");
+      if (!tokenArg || !least) throw new Error(`--min-payout wants address=amount, got ${spec}`);
+      return { token: getAddress(tokenArg), least: wholeNumber(least, "--min-payout") };
+    });
 
     const totals = await Promise.all(
       opts.token.map(async (spec) => {
@@ -1074,7 +1193,7 @@ epoch
         const total =
           amount === "all"
             ? await client.readContract({ address: rewards, abi: rewardsAbi, functionName: "budget", args: [token] })
-            : BigInt(amount);
+            : wholeNumber(amount, "--token");
         if (total === 0n) throw new Error(`nothing to distribute in ${token}`);
         return { token, total };
       }),
@@ -1085,10 +1204,28 @@ epoch
       rewards,
       loadTransfers: transferLoader(client),
       totals,
-      toBlock: opts.toBlock ? BigInt(opts.toBlock) : undefined,
+      floors,
+      toBlock: opts.toBlock ? wholeNumber(opts.toBlock, "--to-block") : undefined,
       exclude: opts.exclude?.map((a) => getAddress(a)),
       uri: opts.uri,
+      note: (message) => console.error(`note: ${message}`),
     });
+
+    // A contract among the largest payees is either a wallet, which holds for
+    // its owner, or something that holds for others and cannot pass a payout
+    // on: a lending market, a vault, a pool of a kind no rule finds. Which it
+    // is, is for whoever builds the epoch to say, before the file exists.
+    const payees = await largestPayees(client, file, 10);
+    const decided = new Set((opts.pay ?? []).map((a) => getAddress(a)));
+    const undecided = payees.filter((p) => p.contract && p.bps >= 100 && !decided.has(p.account));
+    if (undecided.length) {
+      throw new Error(
+        `${undecided.length === 1 ? "a contract is" : "contracts are"} among the largest payees of this epoch:\n` +
+          undecided.map((p) => `  ${p.account}  ${p.bps / 100}% of the epoch`).join("\n") +
+          "\nIf it holds the token for others (a market, a vault, a pool), leave it out: --exclude <address>." +
+          "\nIf it is a holder in its own right (a multisig, a smart wallet), say so: --pay <address>.",
+      );
+    }
     writeFileSync(opts.out, JSON.stringify(file, null, 2) + "\n");
 
     console.log(`epoch for ${file.rewards}`);
@@ -1099,6 +1236,11 @@ epoch
       const paid = file.allocations.filter((a) => a.token === t.token).reduce((sum, a) => sum + BigInt(a.amount), 0n);
       console.log(`  ${label.symbol.padEnd(7)} ${formatUnits(BigInt(t.total), label.decimals)} to distribute, ${formatUnits(paid, label.decimals)} allocated`);
     }
+    for (const floor of file.floors ?? []) {
+      const label = await tokenLabel(client, floor.token);
+      console.log(`  smallest payout in ${label.symbol}: ${formatUnits(BigInt(floor.least), label.decimals)}  (to rebuild this epoch: --min-payout ${floor.token}=${floor.least}/${floor.of})`);
+    }
+    console.log(`  largest payees: ${payees.slice(0, 5).map((p) => `${p.account} ${p.bps / 100}%${p.contract ? " (a contract)" : ""}`).join(", ")}`);
     console.log(`  root    ${file.root}`);
     console.log(`written to ${opts.out}`);
   });
@@ -1107,6 +1249,7 @@ epoch
   .command("check <file>")
   .description("check an epoch file against itself: root and totals")
   .action((path: string) => {
+    deciding();
     readEpochFile(path);
     console.log("consistent: the allocations hash to the stated root and stay within the totals");
     console.log("whether they are the right allocations is a different question: see `epoch verify`");
@@ -1119,7 +1262,11 @@ epoch
   .option("--rewards <address>", "or: that deal's IndexHolderRewards contract")
   .option("--proposal <id>", "with --deal: also hold the file to this proposal's root, blocks and totals")
   .option("--accept-exclusion <address...>", "an address the file leaves out beyond the deal's own rules, accepted as justified")
-  .action(async (path: string, opts: { deal?: string; rewards?: string; proposal?: string; acceptExclusion?: string[] }) => {
+  .option("--min-length <seconds>", `the shortest epoch taken for one (default: ${MIN_EPOCH_SECONDS}, an hour)`)
+  .option("--accept-unpaid <percent>", `the most of the epoch's weight a smallest payout may leave unpaid (default: ${Number(MAX_UNPAID_SHARE / 10n ** 14n) / 100})`)
+  .action(async (path: string, opts: { deal?: string; rewards?: string; proposal?: string; acceptExclusion?: string[]; minLength?: string; acceptUnpaid?: string }) => {
+    // Not verified until it is: whatever happens on the way, and whoever is still reading.
+    deciding();
     const client = publicClient();
     const file = readEpochFile(path);
 
@@ -1130,13 +1277,18 @@ epoch
       throw new Error("say which deal this epoch is for: --deal <address> (or --rewards <address>)");
     }
     const deal = opts.deal ? getAddress(opts.deal) : undefined;
-    const rewards = opts.rewards
-      ? getAddress(opts.rewards)
-      : getAddress(await client.readContract({ address: deal!, abi: dealAbi, functionName: "rewards" }));
+    const dealRewards = deal ? getAddress(await client.readContract({ address: deal, abi: dealAbi, functionName: "rewards" })) : undefined;
+    const rewards = opts.rewards ? getAddress(opts.rewards) : dealRewards!;
+    // Named both, they have to belong together: the verdict below names the deal.
+    if (dealRewards && dealRewards !== rewards) {
+      throw new Error(`${rewards} is not the rewards contract of deal ${deal}: that is ${dealRewards}`);
+    }
 
     const result = await recomputeEpoch(file, client, transferLoader(client), {
       rewards,
       acceptExclusions: opts.acceptExclusion?.map((a) => getAddress(a)),
+      minSeconds: opts.minLength === undefined ? undefined : Number(wholeNumber(opts.minLength, "--min-length")),
+      maxUnpaidShare: opts.acceptUnpaid === undefined ? undefined : shareOf(opts.acceptUnpaid, "--accept-unpaid"),
     });
     const problems = [...result.problems];
 
@@ -1158,13 +1310,38 @@ epoch
           problems.push(`proposal ${opts.proposal} is for blocks ${proposed.fromBlock}..${proposed.toBlock}, the file for ${file.fromBlock}..${file.toBlock}`);
         }
         if (!sameTotals) problems.push(`proposal ${opts.proposal} sets other totals aside than the file states`);
+        // The link goes on-chain with the root, and is where holders are sent for the file.
+        if (proposed.uri !== file.uri) {
+          problems.push(`proposal ${opts.proposal} would publish the link ${JSON.stringify(plainText(proposed.uri))}, the file states ${JSON.stringify(plainText(file.uri))}`);
+        }
       }
     }
 
     console.log(`verified against rewards contract ${rewards}${deal ? `, of deal ${deal}` : ""}`);
-    console.log(`recomputed root ${result.root}`);
+    console.log(`recomputed root ${result.root ?? "(none: the epoch could not be worked out)"}`);
     console.log(result.rootMatches ? "the same as the file's" : `NOT the file's (${file.root})`);
+    // What the verdict does not judge, and a reader should see: how long the
+    // epoch is, how much of the budget it carries, and who it pays most.
+    console.log(`covers ${duration(result.seconds)} (blocks ${file.fromBlock}..${file.toBlock})`);
+    const live = result.published.some((e) => !e.cancelled);
+    for (const t of file.totals) {
+      // A token that cannot say what it is called is shown by its address, in raw units.
+      const label = await tokenLabel(client, t.token).catch(() => undefined);
+      let line = label ? `sets aside ${formatUnits(BigInt(t.total), label.decimals)} ${label.symbol}` : `sets aside ${t.total} of ${t.token}`;
+      if (!live) {
+        const budget = await client.readContract({ address: rewards, abi: rewardsAbi, functionName: "budget", args: [t.token] });
+        if (budget > 0n) line += `, ${Number((BigInt(t.total) * 10_000n) / budget) / 100}% of the budget there is now`;
+      }
+      console.log(line);
+    }
+    for (const p of await largestPayees(client, file, 5)) {
+      console.log(`pays ${String(p.bps / 100).padStart(6)}% to ${p.account}${p.contract ? "  (a contract: a wallet, or something that holds for others?)" : ""}`);
+    }
+    if (result.unpaid.accounts > 0) {
+      console.log(`${result.unpaid.accounts} holder(s) with ${Number(result.unpaid.share / 10n ** 14n) / 100}% of the weight are paid nothing: their shares are under the smallest payout`);
+    }
     for (const a of result.extraExclusions) console.log(`left out beyond the deal's rules: ${a}`);
+    for (const note of result.notes) console.log(`note: ${note}`);
     for (const problem of problems) console.log(`PROBLEM: ${problem}`);
 
     if (result.published.length === 0) console.log("this root is not published on-chain");
@@ -1175,7 +1352,7 @@ epoch
 
     const verified = result.rootMatches && problems.length === 0;
     console.log(verified ? "VERIFIED" : "NOT VERIFIED");
-    if (!verified) process.exitCode = 1;
+    if (!verified) failed();
   });
 
 epoch
@@ -1184,16 +1361,25 @@ epoch
   .requiredOption("--rewards <address>", "the deal's IndexHolderRewards contract")
   .requiredOption("--epoch <n>", "the epoch's number")
   .option("--exclude <address...>", "addresses the epoch left out beyond the deal's own rules")
+  .option("--min-payout <address=least/of...>", "the epoch's smallest payout in a token, and the total its split was worked out from, as `epoch build` printed them")
   .option("--uri <uri>", "where the file will be published. {root} stands for the root", "")
   .requiredOption("--out <file>", "where to write the epoch file")
-  .action(async (opts: { rewards: string; epoch: string; exclude?: string[]; uri: string; out: string }) => {
+  .action(async (opts: { rewards: string; epoch: string; exclude?: string[]; minPayout?: string[]; uri: string; out: string }) => {
+    deciding();
     const client = publicClient();
+    const floors = (opts.minPayout ?? []).map((spec) => {
+      const [tokenArg, terms] = spec.split("=");
+      const [least, of] = (terms ?? "").split("/");
+      if (!tokenArg || !least || !of) throw new Error(`--min-payout wants address=least/of here, got ${spec}`);
+      return { token: getAddress(tokenArg), least: wholeNumber(least, "--min-payout"), of: wholeNumber(of, "--min-payout") };
+    });
     const { file, published, matches } = await rebuildEpoch({
       client,
       rewards: getAddress(opts.rewards),
-      epochId: BigInt(opts.epoch),
+      epochId: wholeNumber(opts.epoch, "--epoch"),
       loadTransfers: transferLoader(client),
       exclude: opts.exclude?.map((a) => getAddress(a)),
+      floors,
       uri: opts.uri,
     });
     console.log(`epoch ${opts.epoch} of ${file.rewards}, blocks ${file.fromBlock}..${file.toBlock}, ${file.holders} holders`);
@@ -1201,7 +1387,7 @@ epoch
       // Not written: a file with another root proves nothing and claims nothing.
       throw new Error(
         `the allocations come out as root ${file.root}, the epoch was published with ${published}. ` +
-          "It was built with other holder rules: if it left addresses out, name them with --exclude",
+          "It was built with other terms: if it left addresses out, name them with --exclude; if it had a smallest payout, give it with --min-payout",
       );
     }
     writeFileSync(opts.out, JSON.stringify(file, null, 2) + "\n");
@@ -1241,6 +1427,7 @@ epoch
   .description("publish an epoch file to the allocations API")
   .requiredOption("--api <url>", "base URL of the backend")
   .action(async (path: string, opts: { api: string }) => {
+    deciding();
     const file = readEpochFile(path);
     const token = process.env.UPLOAD_TOKEN;
     const api = new URL(opts.api);
@@ -1248,14 +1435,29 @@ epoch
     if (token && api.protocol !== "https:" && !["localhost", "127.0.0.1", "[::1]"].includes(api.hostname)) {
       throw new Error("refusing to send UPLOAD_TOKEN over plain http");
     }
+    // The service takes a file from its operator (UPLOAD_TOKEN), or from one of
+    // the deal's staked agents, who signs for this very file with PRIVATE_KEY.
+    // The signature is good for this file, this contract and half an hour.
+    const body = JSON.stringify(file);
+    let headers: Record<string, string>;
+    if (token) headers = { authorization: `Bearer ${token}` };
+    else {
+      if (!process.env.PRIVATE_KEY) {
+        throw new Error("the service takes a file from an agent with stake in the deal: set PRIVATE_KEY to sign for it (or UPLOAD_TOKEN, if you run the service)");
+      }
+      const { account } = wallet();
+      const stake = await agentStake(publicClient(), file.rewards, account.address).catch(() => undefined);
+      if (stake === 0n) throw new Error(`${account.address} has no stake in the deal behind ${file.rewards}: the service would refuse its file`);
+      headers = await signUpload(account, file.chainId, file.rewards, file.root, body, Math.floor(Date.now() / 1000));
+    }
     const response = await fetch(`${opts.api.replace(/\/$/, "")}/v1/${file.chainId}/${file.rewards}/epochs`, {
       method: "POST",
-      headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
-      body: JSON.stringify(file),
+      headers: { "content-type": "application/json", ...headers },
+      body,
     });
-    const body = await response.text();
-    if (!response.ok) throw new Error(`upload failed (${response.status}): ${body}`);
-    console.log(`uploaded: ${body}`);
+    const answer = plainText(await response.text()).slice(0, 500);
+    if (!response.ok) throw new Error(`upload failed (${response.status}): ${answer}`);
+    console.log(`uploaded: ${answer}`);
   });
 
 /*//////////////////////////////////////////////////////////////
@@ -1337,13 +1539,44 @@ proposal
   .command("vote <deal> <id>")
   .description("vote on a staked-agent proposal")
   .option("--against", "vote no")
-  .action(async (dealArg: string, id: string, opts: { against?: boolean }) => {
-    const address = await publicClient().readContract({
-      address: getAddress(dealArg),
-      abi: dealAbi,
-      functionName: "getProposal",
-      args: [BigInt(id)],
+  .option("--dac <address>", "the DAC the deal should belong to; fails if it belongs to another")
+  .action(async (dealArg: string, id: string, opts: { against?: boolean; dac?: string }) => {
+    deciding();
+    const client = publicClient();
+    const deal = getAddress(dealArg);
+    const address = await client.readContract({ address: deal, abi: dealAbi, functionName: "getProposal", args: [BigInt(id)] });
+
+    // The vote is signed at whatever address the deal answers with. A contract
+    // that is no deal, or not the one meant, could answer with any proposal,
+    // of this DAC or of another: the proposal has to name the deal it was
+    // asked from, and what is voted on is shown before anything is signed.
+    const [of, typ, target, i, data] = await Promise.all([
+      client.readContract({ address, abi: dealProposalAbi, functionName: "deal" }),
+      client.readContract({ address, abi: dealProposalAbi, functionName: "typ" }),
+      client.readContract({ address, abi: dealProposalAbi, functionName: "target" }),
+      client.readContract({ address, abi: dealProposalAbi, functionName: "i" }),
+      client.readContract({ address, abi: dealProposalAbi, functionName: "data" }),
+    ]).catch(() => {
+      throw new Error(`${address}, which ${deal} gives as its proposal ${id}, is not a deal's proposal`);
     });
+    // The kernel's proposal names the deal by its cell; the listing below holds the cell to the deal.
+    const cell = await client.readContract({ address: deal, abi: dealAbi, functionName: "getCell" });
+    if (getAddress(of) !== getAddress(cell)) {
+      throw new Error(`proposal ${id} of ${deal} is at ${address}, which belongs to another deal (its cell is ${of}, this deal's is ${cell}): not voting`);
+    }
+    const listing = await dealListing(client, deal);
+    if (!listing.listed) throw new Error(`${deal} is not listed by the DAC it names (${listing.dac}): not voting`);
+    if (opts.dac && getAddress(opts.dac) !== getAddress(listing.dac)) {
+      throw new Error(`this deal belongs to DAC ${listing.dac}, not to ${getAddress(opts.dac)}`);
+    }
+
+    const name = Object.entries(PROPOSAL).find(([, selector]) => selector === typ)?.[0];
+    console.log(`proposal ${id} of deal ${deal} (DAC ${listing.dac}), at ${address}`);
+    console.log(`  type    ${name ?? typ}${name ? "" : "  (a kernel proposal type)"}`);
+    console.log(`  target  ${target}`);
+    console.log(`  i       ${i}`);
+    console.log(`  data    ${data.length > 202 ? `${data.slice(0, 202)}... (${(data.length - 2) / 2} bytes)` : data}`);
+    console.log(`voting ${opts.against ? "AGAINST" : "FOR"}`);
     await send(address, encodeFunctionData({ abi: proposalAbi, functionName: "vote", args: [!opts.against] }), "voted");
   });
 
@@ -1383,6 +1616,43 @@ program
   )
   .action(async (dealArg: string) => {
     await send(getAddress(dealArg), encodeFunctionData({ abi: dealAbi, functionName: "reclaim" }), "given back");
+  });
+
+program
+  .command("take-back <deal>")
+  .description(
+    "have an index deal accept the rebalancer role again, where whoever holds the index now has offered it: a deal that handed its index on, or one that a deal with locked roles gives it back to. Anyone can send it",
+  )
+  .action(async (dealArg: string) => {
+    const client = publicClient();
+    const deal = getAddress(dealArg);
+    const vault = await client.readContract({ address: deal, abi: dealAbi, functionName: "vault" });
+    const offered = await client.readContract({ address: BASE_MAINNET.rebalancer, abi: rebalancerAbi, functionName: "pendingRebalancerOf", args: [vault] });
+    if (getAddress(offered) !== deal) {
+      throw new Error(`nothing to take: the index's rebalancer role is ${offered === ZERO ? "offered to nobody" : `offered to ${offered}`}`);
+    }
+    await send(deal, encodeFunctionData({ abi: dealAbi, functionName: "takeBack" }), "index taken back");
+  });
+
+program
+  .command("note-fee-recipient <deal>")
+  .description(
+    "have a manager deal note who holds its index's fee-recipient role now. Send this before making the deal the recipient, if you took the role over after the deal was made: the role, and the fees paid before activation, go back to whoever the deal noted",
+  )
+  .action(async (dealArg: string) => {
+    const client = publicClient();
+    const deal = getAddress(dealArg);
+    const vault = await client.readContract({ address: deal, abi: dealAbi, functionName: "vault" });
+    const [recipient, noted] = await Promise.all([
+      client.readContract({ address: BASE_MAINNET.feeSplitter, abi: feeSplitterAbi, functionName: "creatorRecipientOf", args: [vault] }),
+      client.readContract({ address: deal, abi: dealAbi, functionName: "feeFrom" }),
+    ]);
+    if (getAddress(recipient) === deal) throw new Error(`the deal holds the fee role already; it goes back to ${noted}`);
+    if (getAddress(recipient) === getAddress(noted)) {
+      console.log(`nothing to note: the deal already has ${noted} down as the holder of the fee role`);
+      return;
+    }
+    await send(deal, encodeFunctionData({ abi: dealAbi, functionName: "noteFeeRecipient" }), `noted ${recipient} as the holder of the fee role`);
   });
 
 /*//////////////////////////////////////////////////////////////
@@ -1444,10 +1714,21 @@ program
     // A file that could not be used may hold something for this account: say so, and do not report success.
     if (skipped > 0) {
       console.error(`${skipped} of ${sources.length} file(s) could not be used; what they allocate is not shown`);
-      process.exitCode = 1;
+      failed();
     }
 
-    const entries = await accountEntries(client, rewards, files, account);
+    // Live epochs none of these files is for: the account may be owed something there, and nothing here can say.
+    const epochsOnChain = await readEpochs(client, rewards);
+    const given = new Set(files.map((f) => `${f.root.toLowerCase()}:${f.fromBlock}:${f.toBlock}`));
+    const unknown = epochsOnChain.filter((e) => !e.cancelled && !given.has(`${e.root.toLowerCase()}:${e.fromBlock}:${e.toBlock}`));
+    if (unknown.length) {
+      console.error(
+        `note: no file here for the live epoch(s) ${unknown.map((e) => e.epochId).join(", ")}: what they allocate is not shown. ` +
+          "Anyone can rebuild such a file from the chain: bnkr-index epoch rebuild",
+      );
+    }
+
+    const entries = await accountEntries(client, rewards, files, account, { epochs: epochsOnChain });
     if (entries.length === 0) console.log(skipped ? "nothing allocated to this account in the files that could be read" : "nothing allocated to this account in these epochs");
     for (const e of entries) {
       // A token that cannot say what it is called is still claimable: show the raw amount.
@@ -1500,16 +1781,23 @@ async function sendClaims(rewards: Address, account: Address, claims: ClaimInput
   }
   if (leftOut.length > 0) {
     console.error(`${leftOut.length} allocation(s) could not be claimed now`);
-    process.exitCode = 1;
+    failed();
   }
 }
 
-program.parseAsync().catch((error: unknown) => {
-  // A contract's refusal by its name, where it is one of the module's or the kernel's.
-  let message = explainRevert(error) ?? (error instanceof Error ? error.message : String(error));
-  // An RPC URL usually carries its key, and client errors quote the URL.
-  const url = program.opts().rpc ?? process.env.BASE_RPC_URL ?? process.env.RPC_URL;
-  if (url) message = message.replaceAll(url, "<rpc>");
-  console.error(message);
-  process.exit(1);
-});
+program
+  .parseAsync()
+  .then(() => {
+    // Ran to its end: the answer is whatever the command said it was.
+    process.exitCode = flagged ? 1 : 0;
+  })
+  .catch((error: unknown) => {
+    // A contract's refusal by its name, where it is one of the module's or the kernel's.
+    const message = explainRevert(error) ?? (error instanceof Error ? error.message : String(error));
+    // An RPC URL usually carries its key, and client errors quote the URL: in
+    // the form the URL parser gives it, not as it was typed. What a contract
+    // or a server chose to say is printed as plain text.
+    const url = program.opts().rpc ?? process.env.BASE_RPC_URL ?? process.env.RPC_URL;
+    console.error(plainText(hideUrl(message, url)));
+    process.exit(1);
+  });

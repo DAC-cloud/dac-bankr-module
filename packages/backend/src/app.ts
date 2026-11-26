@@ -1,20 +1,29 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { Hono } from "hono";
+import { Hono, type Context, type Next } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { cors } from "hono/cors";
 import { HTTPException } from "hono/http-exception";
-import { getAddress, isAddress, isHex, type Address, type Hex, type PublicClient } from "viem";
+import { getAddress, isAddress, isHex, keccak256, recoverTypedDataAddress, type Address, type Hex, type PublicClient } from "viem";
 import {
-  accountEntries,
+  agentStake,
+  allocationsOf,
   chainNow,
-  checkEpochFile,
+  checkEpochFileGently,
   claimTransaction,
+  entriesOf,
+  packTree,
+  packedProof,
   readEpochs,
   readEpochTotals,
+  rewardsAbi,
   statusOf,
   TreeCache,
+  UPLOAD_HEADERS,
+  UPLOAD_VALIDITY_SECONDS,
+  uploadTypedData,
   type EpochFile,
   type OnChainEpoch,
+  type UploadTicket,
 } from "@dac-cloud/bankr-index-core";
 import type { EpochStore, EpochSummary } from "./store.ts";
 
@@ -22,10 +31,20 @@ export interface AppConfig {
   store: EpochStore;
   /** A client for a chain id, or undefined if the chain is not served. */
   clientFor: (chainId: number) => PublicClient | undefined;
-  /** Secret that lets a caller upload an epoch before its root is on-chain. */
+  /** The operator's secret: it starts the service for a rewards contract, and corrects a file. */
   uploadToken?: string;
+  /**
+   * Rewards contracts the service takes a first file for from one of the deal's
+   * staked agents. For any other contract the operator's first upload decides
+   * that it is served.
+   */
+  serves?: Address[];
+  /** The largest upload, in bytes. Default: 32 MB, which holds a full file. */
+  maxUpload?: number;
   /** Overrides the chain's clock, for tests. */
   now?: () => number;
+  /** Overrides this machine's clock (unix seconds), by which a signed upload's deadline is judged; for tests. */
+  clock?: () => number;
   /** How long a contract's epochs are remembered between requests, in milliseconds. Default: not at all. */
   epochsTtl?: number;
   /** Applied to anything logged, to keep secrets such as an RPC key out of the logs. */
@@ -33,6 +52,7 @@ export interface AppConfig {
 }
 
 const bad = (message: string) => new HTTPException(400, { message });
+const refused = (message: string) => new HTTPException(401, { message });
 
 function address(value: string, what: string): Address {
   if (!isAddress(value)) throw bad(`${what} is not an address`);
@@ -40,25 +60,48 @@ function address(value: string, what: string): Address {
 }
 
 const digest = (text: string) => createHash("sha256").update(text).digest();
+/** Lets whatever else waits on this thread have its turn. */
+const pause = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+interface Upload {
+  chainId: number;
+  client: PublicClient;
+  rewards: Address;
+  /** Who is uploading: the operator, or an agent's address. */
+  by: string;
+  /** What an agent signed for. */
+  ticket?: UploadTicket;
+}
 
 /**
  * Public, read-only API over published reward allocations, plus one upload
  * route. It holds no keys and moves no money: everything it serves can be
  * checked against the Merkle root on-chain.
  *
- * It works only for the rewards contracts it serves: those somebody with the
- * upload token has given it a file for. A request about any other address is
- * answered from the store alone, without a call to the chain.
+ * It works only for the rewards contracts it serves: those its operator named
+ * or gave a first file for. A request about any other address is answered from
+ * the store alone, without a call to the chain.
+ *
+ * A file is taken from the people who answer for the epoch, and from nobody
+ * else: an agent with stake in the deal, who signs for that very file, or the
+ * operator. What an upload is asked first costs the service nothing; its body
+ * is read only once the caller is known to be one of them.
  */
 export function createApp(config: AppConfig) {
   const { store } = config;
   // Epochs open by the chain's clock, so that is the clock the API reports by.
   const timeOn = async (client: PublicClient) => (config.now ? config.now() : chainNow(client));
+  const clock = config.clock ?? (() => Math.floor(Date.now() / 1000));
   const redact = config.redact ?? ((text: string) => text);
+  const maxUpload = config.maxUpload ?? 32 * 1024 * 1024;
+  const named = new Set((config.serves ?? []).map((a) => getAddress(a)));
   const trees = new TreeCache();
-  const app = new Hono();
+  const setAside = new Map<string, Promise<Map<Address, bigint>>>();
+  const app = new Hono<{ Variables: { upload: Upload } }>();
 
-  app.use("*", cors());
+  // Reading is for everybody, from any page. Uploads are not a browser's business:
+  // no page gets to make its visitors send one.
+  app.use("*", cors({ origin: "*", allowMethods: ["GET", "HEAD", "OPTIONS"] }));
   app.onError((error, c) => {
     if (error instanceof HTTPException) return c.json({ error: error.message }, error.status);
     console.error(redact(error instanceof Error ? (error.stack ?? error.message) : String(error)));
@@ -66,16 +109,17 @@ export function createApp(config: AppConfig) {
   });
 
   const scope = (chainIdParam: string, rewardsParam: string) => {
-    const chainId = Number(chainIdParam);
-    const client = Number.isInteger(chainId) ? config.clientFor(chainId) : undefined;
-    if (!client) throw new HTTPException(404, { message: `chain ${chainIdParam} is not served` });
+    // One spelling for a chain: its number in decimal.
+    const chainId = /^[1-9][0-9]{0,15}$/.test(chainIdParam) ? Number(chainIdParam) : Number.NaN;
+    const client = Number.isSafeInteger(chainId) ? config.clientFor(chainId) : undefined;
+    if (!client) throw new HTTPException(404, { message: "this chain is not served" });
     return { chainId, client, rewards: address(rewardsParam, "rewards") };
   };
 
   // Compared as digests in constant time, so the answer says nothing about the token.
   const tokenDigest = config.uploadToken ? digest(config.uploadToken) : undefined;
-  const holdsToken = (header: string | undefined) => {
-    const token = header?.replace(/^Bearer\s+/i, "");
+  const holdsToken = (header: string) => {
+    const token = /^Bearer (.+)$/.exec(header)?.[1];
     return Boolean(tokenDigest && token && timingSafeEqual(digest(token), tokenDigest));
   };
 
@@ -121,19 +165,37 @@ export function createApp(config: AppConfig) {
       throw new HTTPException(502, { message: "could not read the rewards contract on-chain" });
     });
 
-  const summary = (file: EpochSummary, epoch: OnChainEpoch | undefined, now: number) => ({
-    root: file.root,
-    epochId: epoch ? epoch.epochId.toString() : null,
-    status: statusOf(epoch, now),
-    claimableAt: epoch?.claimableAt ?? null,
-    fromBlock: file.fromBlock,
-    toBlock: file.toBlock,
-    windowStart: file.windowStart,
-    windowEnd: file.windowEnd,
-    holders: file.holders,
-    totals: file.totals,
-    uri: file.uri,
-  });
+  /** What a live epoch set aside. It never changes once the epoch is published, so it is read once. */
+  const totalsOf = (client: PublicClient, rewards: Address, epoch: OnChainEpoch) => {
+    const key = `${rewards.toLowerCase()}:${epoch.epochId}`;
+    let read = setAside.get(key);
+    if (!read) {
+      read = readEpochTotals(client, rewards, epoch);
+      setAside.set(key, read);
+      read.catch(() => setAside.delete(key));
+    }
+    return read;
+  };
+
+  const summary = async (client: PublicClient, file: EpochSummary, epoch: OnChainEpoch | undefined, now: number) => {
+    // A file that came before the vote states the totals that were proposed; the
+    // epoch may have been published with others. What counts is what is on record.
+    const onChain = epoch && !epoch.cancelled ? await fromChain(totalsOf(client, file.rewards, epoch)) : undefined;
+    return {
+      root: file.root,
+      epochId: epoch ? epoch.epochId.toString() : null,
+      status: statusOf(epoch, now),
+      claimableAt: epoch?.claimableAt ?? null,
+      fromBlock: file.fromBlock,
+      toBlock: file.toBlock,
+      windowStart: file.windowStart,
+      windowEnd: file.windowEnd,
+      holders: file.holders,
+      totals: onChain ? [...onChain].map(([token, total]) => ({ token, total: total.toString() })) : file.totals,
+      uri: file.uri,
+      suppliedBy: file.suppliedBy ?? null,
+    };
+  };
 
   app.get("/health", (c) => c.json({ ok: true }));
 
@@ -144,12 +206,14 @@ export function createApp(config: AppConfig) {
     if (files.length === 0) return c.json({ rewards, epochs: [] });
 
     const [epochs, now] = await Promise.all([epochsOf(chainId, client, rewards), fromChain(timeOn(client))]);
-    // Live epochs whose allocations this service was never given: holders are
-    // owed something there and cannot be told what. Anyone can rebuild such a
-    // file from the chain (`bnkr-index epoch rebuild`) and upload it.
-    const known = new Set(files.map((f) => f.root.toLowerCase()));
+    // Live epochs this service has no file for: holders are owed something
+    // there and cannot be told what. Anyone can rebuild such a file from the
+    // chain (`bnkr-index epoch rebuild`); one of the deal's agents uploads it.
+    // An epoch is this file's by its root and its blocks, so one that carries a
+    // known root for other blocks is missing too.
+    const described = new Set(files.map((f) => epochFor(f, epochs)?.epochId));
     const missing = epochs
-      .filter((e) => !e.cancelled && !known.has(e.root.toLowerCase()))
+      .filter((e) => !e.cancelled && !described.has(e.epochId))
       .map((e) => ({
         epochId: e.epochId.toString(),
         root: e.root,
@@ -157,7 +221,11 @@ export function createApp(config: AppConfig) {
         fromBlock: e.fromBlock.toString(),
         toBlock: e.toBlock.toString(),
       }));
-    return c.json({ rewards, epochs: files.map((f) => summary(f, epochFor(f, epochs), now)), missing });
+    return c.json({
+      rewards,
+      epochs: await Promise.all(files.map((f) => summary(client, f, epochFor(f, epochs), now))),
+      missing,
+    });
   });
 
   // One full file: every account, token and amount behind a root.
@@ -170,6 +238,18 @@ export function createApp(config: AppConfig) {
     return c.json(file);
   });
 
+  /** A file's tree: the one stored beside it, or, for a file stored before trees were, worked out once. */
+  const treeOf = (chainId: number, rewards: Address, root: Hex) =>
+    trees.get(TreeCache.keyOf({ chainId, rewards, root }), async () => {
+      const stored = await store.tree(chainId, rewards, root);
+      if (stored) return stored;
+      const file = await store.get(chainId, rewards, root);
+      if (!file) throw new Error(`no file for root ${root}`);
+      const tree = await packTree(allocationsOf(file), pause);
+      await (store as { keepTree?: (c: number, r: Address, root: Hex, tree: Uint8Array) => Promise<void> }).keepTree?.(chainId, rewards, root, tree);
+      return tree;
+    });
+
   // What one holder is owed, with proofs, and the transaction that pays it.
   // Anyone can send that transaction; the contract pays the holder.
   app.get("/v1/:chainId/:rewards/accounts/:account", async (c) => {
@@ -178,15 +258,25 @@ export function createApp(config: AppConfig) {
 
     // What an account is owed changes with every claim: nothing in front of this may keep an answer.
     c.header("Cache-Control", "no-store");
-    const files = await store.listFor(chainId, rewards, account);
-    const entries = files.length
+    const held = await store.holdingsOf(chainId, rewards, account);
+    const entries = held.length
       ? await fromChain(
           (async () =>
-            accountEntries(client, rewards, files, account, {
-              now: await timeOn(client),
-              epochs: await epochsOf(chainId, client, rewards),
-              trees,
-            }))(),
+            entriesOf(
+              client,
+              rewards,
+              account,
+              held.map((h) => ({
+                root: h.summary.root,
+                allocations: h.allocations,
+                proof: async (token: Address, amount: bigint) => {
+                  const proof = packedProof(await treeOf(chainId, rewards, h.summary.root), account, token, amount);
+                  if (!proof) throw new Error(`the stored tree of ${h.summary.root} has no leaf for ${account}`);
+                  return proof;
+                },
+              })),
+              { now: await timeOn(client), epochs: await epochsOf(chainId, client, rewards), totals: setAside },
+            ))(),
         )
       : [];
     // One token only, on request: a token that refuses to pay this account
@@ -242,79 +332,173 @@ export function createApp(config: AppConfig) {
     });
   });
 
-  // Publish an allocation file.
-  //
-  // With the upload token a file can arrive before the vote, so holders can
-  // inspect a proposed epoch, and it can replace an earlier file for the same
-  // root. Without the token, anybody may supply the allocations behind a root
-  // that is live on a contract this service already serves, and nothing else:
-  // that keeps the service from storing, or reading the chain, for a contract
-  // of the caller's own making.
-  //
-  // Either way the file has to hash to its own root, and once the root is
-  // on-chain its block range and totals have to be the ones on record.
-  app.post("/v1/:chainId/:rewards/epochs", bodyLimit({ maxSize: 32 * 1024 * 1024 }), async (c) => {
-    const { chainId, client, rewards } = scope(c.req.param("chainId"), c.req.param("rewards"));
+  /*
+   * Publish an allocation file.
+   *
+   * From the operator (`Authorization: Bearer <token>`): any file, before or
+   * after the vote, for any contract, which is thereby served; and over an
+   * earlier file for the same root, to correct what it says beside its
+   * allocations.
+   *
+   * From an agent with stake in the deal, for a contract already served: a
+   * file it signed for (EIP-712, see `uploadTypedData`), before or after the
+   * vote. The first one for a root is kept.
+   *
+   * From anybody else: nothing, and nothing is read.
+   *
+   * Either way the file has to hash to its own root, be about this contract's
+   * own token and blocks, and, once the root is on-chain, state the totals on
+   * record. The rest of what it says is its uploader's word, and the listing
+   * says whose.
+   */
 
-    // Who is asking comes first; the costly checks only after.
-    const trusted = holdsToken(c.req.header("authorization"));
-    if (!trusted && !(await store.knows(chainId, rewards))) {
-      throw new HTTPException(401, { message: "this rewards contract is not served yet; an upload token is required" });
+  /** Who is asking, before a byte of the body is read. */
+  const whoUploads = async (c: Context<{ Variables: { upload: Upload } }>, next: Next) => {
+    const { chainId, client, rewards } = scope(c.req.param("chainId")!, c.req.param("rewards")!);
+    if (!/^application\/json\s*(;|$)/i.test(c.req.header("content-type") ?? "")) {
+      throw new HTTPException(415, { message: "an epoch file is sent as application/json" });
     }
 
-    let raw: unknown;
+    const authorization = c.req.header("authorization");
+    if (authorization !== undefined) {
+      if (!holdsToken(authorization)) throw refused("not the upload token (send it as `Authorization: Bearer <token>`)");
+      c.set("upload", { chainId, client, rewards, by: "operator" });
+      return next();
+    }
+
+    const header = (name: string) => c.req.header(name) ?? "";
+    const [root, signer, deadline, signature, contentHash] = [
+      header(UPLOAD_HEADERS.root),
+      header(UPLOAD_HEADERS.signer),
+      header(UPLOAD_HEADERS.deadline),
+      header(UPLOAD_HEADERS.signature),
+      header(UPLOAD_HEADERS.content),
+    ];
+    const hash32 = (value: string) => isHex(value) && value.length === 66;
+    if (!hash32(root) || !hash32(contentHash) || !isAddress(signer) || !/^[1-9][0-9]{0,15}$/.test(deadline) || !isHex(signature) || signature.length > 4_096) {
+      throw refused("a file is taken from an agent with stake in the deal, who signs for it, or from the operator");
+    }
+    // Nothing is read from the chain for a contract of the caller's own making.
+    if (!named.has(rewards) && !(await store.knows(chainId, rewards))) {
+      throw refused("this rewards contract is not served yet: its first file comes from the operator");
+    }
+    const now = clock();
+    if (Number(deadline) < now) throw refused("the signature has run out");
+    if (Number(deadline) > now + UPLOAD_VALIDITY_SECONDS) throw refused(`a signature is good for at most ${UPLOAD_VALIDITY_SECONDS} seconds`);
+
+    const ticket: UploadTicket = { root: root as Hex, contentHash: contentHash as Hex, deadline: BigInt(deadline) };
+    const typed = uploadTypedData(chainId, rewards, ticket);
+    const who = getAddress(signer);
+    let signed = false;
     try {
-      raw = await c.req.json();
+      signed = (await recoverTypedDataAddress({ ...typed, signature: signature as Hex })) === who;
     } catch {
-      throw bad("invalid epoch file: the body is not JSON");
+      signed = false;
     }
-    const root = typeof raw === "object" && raw !== null ? (raw as { root?: unknown }).root : undefined;
-    if (typeof root !== "string" || !isHex(root) || root.length !== 66) {
-      throw bad("invalid epoch file: root is not a 32-byte hex value");
+    // A contract account (a multisig, a smart wallet) is asked itself.
+    if (!signed) {
+      const ask = client.verifyTypedData as (args: unknown) => Promise<boolean>;
+      signed = await fromChain(ask({ ...typed, address: who, signature })).catch((error: unknown) => {
+        if (error instanceof HTTPException) throw error;
+        return false;
+      });
     }
+    if (!signed) throw refused("the signature is not this signer's for this file");
+    if ((await fromChain(agentStake(client, rewards, who))) === 0n) {
+      throw new HTTPException(403, { message: "the signer has no stake in this deal" });
+    }
+    c.set("upload", { chainId, client, rewards, by: who, ticket });
+    return next();
+  };
 
-    // Whoever came first with the allocations behind a root has supplied them:
-    // nothing an outsider sends afterwards is stored, so nothing is read or
-    // worked out for it.
-    if (!trusted && (await store.has(chainId, rewards, root as Hex))) {
-      return c.json({ root, stored: false }, 200);
-    }
-
-    const epochs = await epochsOf(chainId, client, rewards);
-    const live = epochs.filter((e) => e.root.toLowerCase() === root.toLowerCase() && !e.cancelled);
-    if (!trusted && live.length === 0) {
-      throw new HTTPException(401, { message: "this root is not published on-chain; an upload token is required" });
-    }
-
-    let file: EpochFile;
+  // One file is checked at a time: checking takes memory in proportion to the
+  // file, and the people who may upload are few.
+  let uploading = false;
+  const oneAtATime = async (_: Context, next: Next) => {
+    if (uploading) throw new HTTPException(429, { message: "another file is being checked: try again in a moment" });
+    uploading = true;
     try {
-      file = checkEpochFile(raw);
-    } catch (error) {
-      throw bad(`invalid epoch file: ${error instanceof Error ? error.message : String(error)}`);
+      await next();
+    } finally {
+      uploading = false;
     }
-    if (file.chainId !== chainId || file.rewards !== rewards) {
-      throw bad("the file is for another chain or rewards contract");
-    }
+  };
 
-    // An epoch published with this root for this very block range has its
-    // totals on record, and the file has to agree with them. A root can repeat
-    // (the same holders and total in two epochs): an epoch that carries it for
-    // other blocks says nothing about this file, which is then a proposal like
-    // any other, and so needs the token.
-    const same = live.find((e) => e.fromBlock === BigInt(file.fromBlock) && e.toBlock === BigInt(file.toBlock));
-    if (same) {
-      const onChain = await fromChain(readEpochTotals(client, rewards, same));
-      const stated = new Map(file.totals.map((t) => [t.token, BigInt(t.total)]));
-      if (onChain.size !== stated.size || [...onChain].some(([token, total]) => stated.get(token) !== total)) {
-        throw bad("the file's totals are not the ones this root was published with");
+  app.post(
+    "/v1/:chainId/:rewards/epochs",
+    whoUploads,
+    oneAtATime,
+    bodyLimit({
+      maxSize: maxUpload,
+      onError: (c) => c.json({ error: `the file is larger than the ${Math.floor(maxUpload / (1024 * 1024))} MB a file may be` }, 413),
+    }),
+    async (c) => {
+      const { chainId, client, rewards, by, ticket } = c.get("upload");
+      const trusted = by === "operator";
+
+      const body = new Uint8Array(await c.req.arrayBuffer());
+      if (ticket && keccak256(body) !== ticket.contentHash) throw refused("the body is not the one that was signed for");
+      let raw: unknown;
+      try {
+        raw = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
+      } catch {
+        throw bad("invalid epoch file: the body is not JSON");
       }
-    } else if (!trusted) {
-      throw bad("the file's block range is not the one this root was published for");
-    }
+      const root = typeof raw === "object" && raw !== null ? (raw as { root?: unknown }).root : undefined;
+      if (typeof root !== "string" || !isHex(root) || root.length !== 66) {
+        throw bad("invalid epoch file: root is not a 32-byte hex value");
+      }
+      if (ticket && ticket.root.toLowerCase() !== root.toLowerCase()) throw refused("the file's root is not the one that was signed for");
 
-    const stored = await store.save(file, trusted);
-    return c.json({ root: file.root, allocations: file.allocations.length, stored }, stored ? 201 : 200);
-  });
+      // The first file an agent gave for a root is kept: nothing is worked out for a second.
+      if (!trusted && (await store.has(chainId, rewards, root as Hex))) {
+        return c.json({ root, stored: false }, 200);
+      }
+
+      let file: EpochFile;
+      let tree: Uint8Array;
+      try {
+        ({ file, tree } = await checkEpochFileGently(raw, pause));
+      } catch (error) {
+        throw bad(`invalid epoch file: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      if (file.chainId !== chainId || file.rewards !== rewards) {
+        throw bad("the file is for another chain or rewards contract");
+      }
+
+      // What the chain can say of the file's other fields, it says.
+      const [index, startBlock, endBlock, epochs] = await fromChain(
+        Promise.all([
+          client.readContract({ address: rewards, abi: rewardsAbi, functionName: "index" }),
+          client.getBlock({ blockNumber: BigInt(file.fromBlock) }),
+          client.getBlock({ blockNumber: BigInt(file.toBlock) + 1n }),
+          epochsOf(chainId, client, rewards),
+        ]),
+      );
+      if (getAddress(index) !== file.index) throw bad("the file counts the holders of another token than this contract pays");
+      if (Number(startBlock.timestamp) !== file.windowStart || Number(endBlock.timestamp) !== file.windowEnd) {
+        throw bad("the file's window times are not those of its blocks");
+      }
+
+      // An epoch published with this root for this very block range has its
+      // totals on record, and the file has to agree with them. A root can
+      // repeat (the same holders and total in two epochs): an epoch that
+      // carries it for other blocks says nothing about this file, which is
+      // then a proposal like any other.
+      const live = epochs.filter((e) => e.root.toLowerCase() === root.toLowerCase() && !e.cancelled);
+      const same = live.find((e) => e.fromBlock === BigInt(file.fromBlock) && e.toBlock === BigInt(file.toBlock));
+      if (same) {
+        const onChain = await fromChain(totalsOf(client, rewards, same));
+        const stated = new Map(file.totals.map((t) => [t.token, BigInt(t.total)]));
+        if (onChain.size !== stated.size || [...onChain].some(([token, total]) => stated.get(token) !== total)) {
+          throw bad("the file's totals are not the ones this root was published with");
+        }
+      }
+
+      const stored = await store.save(file, tree, by, trusted);
+      return c.json({ root: file.root, allocations: file.allocations.length, stored }, stored ? 201 : 200);
+    },
+  );
 
   return app;
 }

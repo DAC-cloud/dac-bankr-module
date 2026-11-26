@@ -47,6 +47,10 @@ for _ in $(seq 1 100); do
     "$BIN/cast" block-number --rpc-url "$RPC" >/dev/null 2>&1 && break
     sleep 0.3
 done
+# The node that answers has to be the one started here: with the port taken,
+# anvil exits, and what follows (time jumps, impersonation, deployments) would
+# be done to whatever else listens there.
+kill -0 "$ANVIL_PID" 2>/dev/null || { echo "anvil did not start: is port $PORT in use?" >&2; exit 1; }
 echo "anvil fork of Base at block $("$BIN/cast" block-number --rpc-url "$RPC")"
 
 # The index trades only while every stock in it has a fresh price. Say so here,
@@ -89,11 +93,12 @@ explain_failure() {
     "$BIN/cast" run "$hash" --rpc-url "$RPC" 2>&1 | grep -E "Revert|revert|Error|OutOfGas|← \[" | tail -12 || true
 }
 
-# The kernel guarantees a module's hooks their gas: where a deal is approved or
-# closed it wants a million of gas in hand for each hook, however little the
-# hook then uses. A wallet's gas estimate finds that by itself. forge sets the
-# limit from what its simulation used, which is too little, so the stages that
-# pass through such a hook ask for a wider margin (third argument, in percent).
+# The kernel guarantees a deal's close hook five million of gas, however little
+# the hook then uses, and an approval sent with too little gas for an
+# evaluator's start fails as a whole. A wallet's gas estimate finds both by
+# itself. forge sets the limit from what its simulation used, which can be too
+# little: the approval asks for a wider margin (third argument, in percent),
+# and the evaluation that closes the deal names its gas in the script.
 stage() {
     local out
     echo
@@ -202,7 +207,9 @@ UPLOAD_TOKEN="e2e-upload-token-for-the-fork"
 echo
 echo "=== allocations API"
 # Started as one process, so stopping it by pid leaves nothing behind.
-RPC_URL="$RPC" PORT="$API_PORT" UPLOAD_TOKEN="$UPLOAD_TOKEN" node --import tsx packages/backend/src/server.ts >/dev/null 2>&1 &
+# REWARDS names the deal's rewards contract, so that its first file can come
+# from one of the deal's own agents, signed, and not only from the operator.
+HOST=127.0.0.1 RPC_URL="$RPC" PORT="$API_PORT" UPLOAD_TOKEN="$UPLOAD_TOKEN" REWARDS="$REWARDS" node --import tsx packages/backend/src/server.ts >/dev/null 2>&1 &
 API_PID=$!
 trap 'kill $ANVIL_PID $API_PID 2>/dev/null || true' EXIT
 curl -s --retry 40 --retry-delay 1 --retry-connrefused -o /dev/null "$API/health"
@@ -215,7 +222,11 @@ echo "listening on $API"
 echo
 echo "=== build the epoch: who held the token, wrapped or not, and for how long"
 cli epoch build --rewards "$REWARDS" --token "$TOKEN=all" --token "$BBULL=all" --uri "$API/v1/8453/$REWARDS/epochs/{root}" --out "$EPOCH"
-UPLOAD_TOKEN="$UPLOAD_TOKEN" cli epoch upload "$EPOCH" --api "$API"
+# An outsider's file is not taken, nor read; the agent's, signed for with its key, is.
+if PRIVATE_KEY=$KEEPER_KEY cli epoch upload "$EPOCH" --api "$API" >/dev/null 2>&1; then
+    echo "an account without stake in the deal uploaded a file" >&2; exit 1
+fi
+PRIVATE_KEY=$AGENT_KEY cli epoch upload "$EPOCH" --api "$API"
 
 echo
 echo "=== the agents propose to publish it"
@@ -224,7 +235,9 @@ advance 2
 
 echo
 echo "=== before the vote, anyone can work it out again from the chain and hold the proposal to it"
-cli epoch verify "$EPOCH" --deal "$DEAL" --proposal "$PROPOSAL_ID"
+# The fork's epochs are minutes long, where `epoch verify` takes an hour for the
+# least: a shorter one is accepted by saying so.
+cli epoch verify "$EPOCH" --deal "$DEAL" --proposal "$PROPOSAL_ID" --min-length 1
 
 echo
 echo "=== the agents pass it"
@@ -262,7 +275,7 @@ stage stage10 "the agent's rewards are evaluated and paid from the treasury"
 
 advance $((30 * 24 * 3600))
 # Closing a deal passes the close hook and the return of each funding token.
-stage stage11 "every reward is unlocked: the kernel closes the deal" 1000
+stage stage11 "every reward is unlocked: the kernel closes the deal"
 
 echo
 echo "=== the deal ran with locked roles: nobody could hand the proxy on. It is closed now, and anyone sends the proxy back to its creator"

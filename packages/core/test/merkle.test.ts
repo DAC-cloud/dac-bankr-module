@@ -5,6 +5,9 @@ import type { Address, Hex } from "viem";
 import {
   buildTree,
   checkEpochFile,
+  packTree,
+  packedProof,
+  packedRoot,
   encodeClaim,
   proofFor,
   proposals,
@@ -194,5 +197,42 @@ describe("the Solidity side reads what this side writes", () => {
       };
     });
     fixture("trees.json", { token: USDC, count: trees.length, trees });
+  });
+});
+
+describe("the tree kept as bytes", () => {
+  it("is OpenZeppelin's tree: the same root and the same proof for every leaf, at every size", async () => {
+    const sizes = [...TREE_SIZES, 64, 100, 257, 1_000];
+    for (const size of sizes) {
+      const leaves = treeOf(size);
+      const tree = buildTree(leaves);
+      const nodes = await packTree(leaves);
+      expect(nodes.length, String(size)).toBe((2 * size - 1) * 32);
+      expect(packedRoot(nodes), String(size)).toBe(tree.root);
+      for (const a of leaves) {
+        expect(packedProof(nodes, a.account, a.token, a.amount), `${size}: ${a.account}`).toEqual(proofFor(tree, a.account, a.token)!.proof);
+      }
+    }
+  });
+
+  it("does not depend on the order of the allocations, and has no proof for what is not in it", async () => {
+    const nodes = await packTree(allocations);
+    const shuffled = await packTree([...allocations].reverse());
+    expect(packedRoot(shuffled)).toBe(packedRoot(nodes));
+    expect(packedRoot(nodes)).toBe(buildTree(allocations).root);
+
+    const a = allocations[0]!;
+    expect(packedProof(nodes, a.account, a.token, a.amount + 1n)).toBeUndefined();
+    expect(packedProof(nodes, holder(0xdead), a.token, a.amount)).toBeUndefined();
+    await expect(packTree([a, a])).rejects.toThrow(/more than one allocation/);
+    await expect(packTree([])).rejects.toThrow(/no allocations/);
+  });
+
+  it("gives whoever shares the thread a turn while it hashes", async () => {
+    let pauses = 0;
+    await packTree(treeOf(5_000), async () => {
+      pauses++;
+    });
+    expect(pauses).toBeGreaterThanOrEqual(2);
   });
 });

@@ -22,6 +22,12 @@ import {
 } from "../src/index.ts";
 import { DEAL, FakeChain, REWARDS, ZERO } from "./fake.ts";
 
+// The fake chain makes a block a second, so its epochs are minutes long: the
+// rule that an epoch covers at least an hour has a test of its own.
+const recompute: typeof recomputeEpoch = (file, client, loadTransfers, options = {}) =>
+  recomputeEpoch(file, client, loadTransfers, { minSeconds: 0, ...options });
+
+
 const INDEX = getAddress("0x4dA646F0D27bEc4731e92429e5073E89C94585B4");
 const USDC = getAddress(BASE_MAINNET.usdc);
 const ALICE = getAddress("0x00000000000000000000000000000000000a11ce");
@@ -238,11 +244,11 @@ describe("recomputeEpoch", () => {
   it("confirms an honest file, before and after it is published", async () => {
     const chain = indexChain();
     const file = await build(chain);
-    let result = await recomputeEpoch(file, chain.client(), chain.loadTransfers);
+    let result = await recompute(file, chain.client(), chain.loadTransfers);
     expect(result).toMatchObject({ matches: true, rootMatches: true, problems: [], extraExclusions: [] });
 
     publish(chain, file);
-    result = await recomputeEpoch(file, chain.client(), chain.loadTransfers);
+    result = await recompute(file, chain.client(), chain.loadTransfers);
     expect(result.matches).toBe(true);
     expect(result.published).toHaveLength(1);
   });
@@ -254,14 +260,14 @@ describe("recomputeEpoch", () => {
     expect(file.allocations).toEqual([{ account: ALICE, token: USDC, amount: "1000" }]);
     expect(() => checkEpochFile(file)).not.toThrow();
 
-    const result = await recomputeEpoch(file, chain.client(), chain.loadTransfers);
+    const result = await recompute(file, chain.client(), chain.loadTransfers);
     expect(result.rootMatches).toBe(true); // the arithmetic is right...
     expect(result.matches).toBe(false); // ...for a holder set nobody agreed to
     expect(result.extraExclusions).toEqual([BOB]);
     expect(result.problems.join(" ")).toMatch(new RegExp(`leaves out ${BOB}`));
 
     // Somebody who knows why Bob is left out says so by name.
-    const accepted = await recomputeEpoch(file, chain.client(), chain.loadTransfers, { acceptExclusions: [BOB] });
+    const accepted = await recompute(file, chain.client(), chain.loadTransfers, { acceptExclusions: [BOB] });
     expect(accepted.matches).toBe(true);
   });
 
@@ -270,7 +276,7 @@ describe("recomputeEpoch", () => {
     const file = await build(chain);
     const generous = { ...file, excluded: file.excluded.filter((a) => a !== getAddress(BASE_MAINNET.poolManager)) };
 
-    const result = await recomputeEpoch(generous, chain.client(), chain.loadTransfers);
+    const result = await recompute(generous, chain.client(), chain.loadTransfers);
     expect(result.matches).toBe(false);
     expect(result.problems.join(" ")).toMatch(/counts .* as holders/);
   });
@@ -285,11 +291,11 @@ describe("recomputeEpoch", () => {
     const file = await build(chain);
 
     const { heldAs: _, ...unwrapped } = file;
-    let result = await recomputeEpoch(unwrapped, chain.client(), chain.loadTransfers);
+    let result = await recompute(unwrapped, chain.client(), chain.loadTransfers);
     expect(result.matches).toBe(false);
     expect(result.problems.join(" ")).toMatch(/other forms of the token/);
 
-    result = await recomputeEpoch({ ...file, index: USDC }, chain.client(), chain.loadTransfers);
+    result = await recompute({ ...file, index: USDC }, chain.client(), chain.loadTransfers);
     expect(result.problems.join(" ")).toMatch(/pays the holders of/);
   });
 
@@ -310,10 +316,10 @@ describe("recomputeEpoch", () => {
     expect(file.allocations).toEqual([{ account: CAROL, token: USDC, amount: "1000" }]);
 
     // Taken at its word, the file checks out: against its own made-up contract.
-    expect((await recomputeEpoch(file, fake.client(), fake.loadTransfers)).matches).toBe(true);
+    expect((await recompute(file, fake.client(), fake.loadTransfers)).matches).toBe(true);
 
     // Held to the real rewards contract, it does not.
-    const result = await recomputeEpoch(file, real.client(), real.loadTransfers, { rewards: REWARDS });
+    const result = await recompute(file, real.client(), real.loadTransfers, { rewards: REWARDS });
     expect(result.matches).toBe(false);
     expect(result.rootMatches).toBe(false);
     expect(result.problems.join(" ")).toMatch(/the file is for rewards contract .* not for/);
@@ -328,14 +334,14 @@ describe("recomputeEpoch", () => {
     expect(second.root).toBe(first.root);
     expect(second.fromBlock).toBe("200");
 
-    const result = await recomputeEpoch(second, chain.client(), chain.loadTransfers);
+    const result = await recompute(second, chain.client(), chain.loadTransfers);
     expect(result.problems).toEqual([]);
     expect(result.matches).toBe(true);
 
     // The first file still verifies against its own epoch, and a third range that is neither does not.
-    expect((await recomputeEpoch(first, chain.client(), chain.loadTransfers)).matches).toBe(true);
+    expect((await recompute(first, chain.client(), chain.loadTransfers)).matches).toBe(true);
     const neither = { ...second, fromBlock: "220" };
-    expect((await recomputeEpoch(neither, chain.client(), chain.loadTransfers)).problems.join(" ")).toMatch(
+    expect((await recompute(neither, chain.client(), chain.loadTransfers)).problems.join(" ")).toMatch(
       /published as epoch 1 for blocks 100\.\.199; the file covers 220\.\.250, and the next epoch has to start at block 200/,
     );
   });
@@ -345,7 +351,7 @@ describe("recomputeEpoch", () => {
     const file = await build(chain);
     chain.nextFromBlock = 150n; // an earlier epoch was published meanwhile
 
-    const result = await recomputeEpoch(file, chain.client(), chain.loadTransfers);
+    const result = await recompute(file, chain.client(), chain.loadTransfers);
     expect(result.matches).toBe(false);
     expect(result.problems.join(" ")).toMatch(/has to start at block 150, the file starts at 100/);
   });
@@ -355,13 +361,13 @@ describe("recomputeEpoch", () => {
     const file = await build(chain);
 
     publish(chain, file, { fromBlock: 90n });
-    let result = await recomputeEpoch(file, chain.client(), chain.loadTransfers);
+    let result = await recompute(file, chain.client(), chain.loadTransfers);
     expect(result.problems.join(" ")).toMatch(/published as epoch 1 for blocks 90\.\.199; the file covers 100\.\.199/);
     expect(result.matches).toBe(false);
 
     chain.epochs = [];
     publish(chain, file, { totals: [999n] });
-    result = await recomputeEpoch(file, chain.client(), chain.loadTransfers);
+    result = await recompute(file, chain.client(), chain.loadTransfers);
     expect(result.matches).toBe(false);
     expect(result.problems.join(" ")).toMatch(/other totals/);
   });
@@ -582,14 +588,28 @@ describe("readEpochs", () => {
 });
 
 describe("TreeCache", () => {
-  it("builds a file's tree once and forgets the least recently used", async () => {
-    const file = await build(indexChain());
-    const other = { ...file, root: `0x${"11".repeat(32)}` as Hex };
-    const cache = new TreeCache(file.allocations.length); // room for one file
+  it("makes a tree once, forgets the least recently used, and does not keep one that failed", async () => {
+    const tree = (leaves: number) => new Uint8Array((2 * leaves - 1) * 32);
+    const cache = new TreeCache(tree(10).length); // room for one tree of ten leaves
+    let made = 0;
+    const make = (leaves: number) => async () => {
+      made++;
+      return tree(leaves);
+    };
 
-    const tree = cache.get(file);
-    expect(cache.get(file)).toBe(tree);
-    cache.get(other);
-    expect(cache.get(file)).not.toBe(tree);
+    const first = await cache.get("a", make(10));
+    expect(await cache.get("a", make(10))).toBe(first);
+    expect(made).toBe(1);
+    // Two requests that arrive together share one making.
+    const [x, y] = await Promise.all([cache.get("b", make(10)), cache.get("b", make(10))]);
+    expect(x).toBe(y);
+    expect(made).toBe(2);
+    // "a" gave way to "b".
+    expect(await cache.get("a", make(10))).not.toBe(first);
+    expect(made).toBe(3);
+
+    await expect(cache.get("c", async () => Promise.reject(new Error("no such file")))).rejects.toThrow(/no such file/);
+    await cache.get("c", make(1));
+    expect(made).toBe(4);
   });
 });

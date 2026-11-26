@@ -101,6 +101,7 @@ export const knownErrorsAbi = parseAbi([
   "error ModuleDisabled()",
   "error ModuleNotApproved()",
   "error NoClaimableRewards()",
+  "error NavUnavailable()",
   "error NoFunding()",
   "error NoStake()",
   "error NoVotingPower()",
@@ -160,7 +161,7 @@ export const knownErrorsAbi = parseAbi([
 const HINTS: Record<string, string> = {
   VotingNotStarted: "voting opens the second after a proposal is created: send the vote again",
   InsufficientGas:
-    "the kernel wants a guaranteed amount of gas in hand for a module's hook. Let the wallet estimate the gas limit (eth_estimateGas) instead of setting one from the gas used",
+    "the transaction carried too little gas: the kernel wants five million in hand for a deal's close hook, and an index evaluator will not take a read that ran out of gas for a missing price. Let the wallet estimate the gas limit (eth_estimateGas) instead of setting one from the gas used",
   NoVotingPower: "nobody had stake in the deal the second before: stake first, then propose",
   VotesLocked: "part of these votes is locked by a vote or an open proposal, and cannot be moved or unwrapped yet",
   VetoRequired: "a deal that can hand its roles on has to be created with vetoEnabled, or with locked roles",
@@ -169,6 +170,7 @@ const HINTS: Record<string, string> = {
   ProposalNotExecutable: "the proposal has not passed, has expired, or is held by the DAC's veto",
   CannotStartNow:
     "the evaluator's start is already taken, the DAC has not approved the deal yet, or the index has no complete price at this moment",
+  NavUnavailable: "the index has no complete price at this moment (a stock outside its session, a price Bankr has not pushed): try again later",
   DealIsClosed:
     "the deal is closed. A deal of this module takes no new proposal after that, until the DAC appoints a liquidator for it; the DAC runs it by message meanwhile",
   InvalidToken: "the token cannot be used here. A deal that manages an index never takes a tranche in the index's own token",
@@ -195,10 +197,55 @@ export function explainRevert(error: unknown): string | undefined {
   if (!data) return undefined;
   try {
     const { errorName, args } = decodeErrorResult({ abi: knownErrorsAbi, data });
-    const call = `${errorName}(${(args ?? []).map(String).join(", ")})`;
+    // What a contract chose to say is shown as plain text, whatever it holds.
+    const call = `${errorName}(${(args ?? []).map((arg) => plainText(String(arg))).join(", ")})`;
     const hint = HINTS[errorName];
     return hint ? `${call}: ${hint}` : call;
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Text from somewhere else (a contract's revert reason, a server's answer, a
+ * link in a file) as it can be shown in a terminal: without the control
+ * characters that move the cursor or recolour what follows, and without the
+ * marks that make text read in another order than it is written.
+ */
+export function plainText(text: string): string {
+  return text.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "\ufffd");
+}
+
+/**
+ * `text` with every way a URL can be written taken out: an RPC URL carries its
+ * key, and client libraries quote the URL in their errors in the form the URL
+ * parser gives it (no default port, lower-case host, escapes), not as it was
+ * typed. The URL's path and query, where a key sits, are taken out wherever
+ * they appear, as are a user name and password.
+ */
+export function hideUrl(text: string, url: string | undefined, instead = "<rpc>"): string {
+  if (!url) return text;
+  const spellings = new Set<string>([url, url.trim()]);
+  const secrets = new Set<string>();
+  try {
+    const parsed = new URL(url.trim());
+    spellings.add(parsed.toString());
+    spellings.add(parsed.href.replace(/\/$/, ""));
+    const bare = new URL(parsed.toString());
+    bare.username = "";
+    bare.password = "";
+    spellings.add(bare.toString());
+    for (const part of [parsed.pathname + parsed.search, parsed.pathname, parsed.search, parsed.password, parsed.username]) {
+      // Short pieces ("/", "/v2") are not secrets, and replacing them would shred the text.
+      if (part.length >= 8) secrets.add(part);
+    }
+    for (const segment of parsed.pathname.split("/")) if (segment.length >= 8) secrets.add(segment);
+    for (const value of parsed.searchParams.values()) if (value.length >= 8) secrets.add(value);
+  } catch {
+    // Not a URL the parser takes: only its literal spelling can be looked for.
+  }
+  let out = text;
+  for (const spelling of [...spellings].sort((a, b) => b.length - a.length)) if (spelling) out = out.replaceAll(spelling, instead);
+  for (const secret of [...secrets].sort((a, b) => b.length - a.length)) out = out.replaceAll(secret, "<hidden>");
+  return out;
 }

@@ -1,12 +1,16 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { decodeFunctionData } from "viem";
-import { DAC_CLOUD_BUILDER_CODE, readBuilderCodes, rewardsAbi } from "@dac-cloud/bankr-index-core";
+import { decodeFunctionData, type Account } from "viem";
+import { privateKeyToAccount } from "viem/accounts";
+import { DAC_CLOUD_BUILDER_CODE, readBuilderCodes, rewardsAbi, signUpload, UPLOAD_HEADERS } from "@dac-cloud/bankr-index-core";
 import { createApp } from "../src/app.ts";
 import { MemoryStore, type EpochStore } from "../src/store.ts";
 import { ALICE, BOB, CHAIN_ID, epochFile, FakeChain, MAIN, REWARDS, USDC } from "./fixtures.ts";
 import { isolatedStore } from "./pg.ts";
 
 const TOKEN = "upload-secret-for-tests";
+// anvil's first two development accounts: an agent with stake in the deal, and somebody without.
+const AGENT = privateKeyToAccount("0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80");
+const STRANGER = privateKeyToAccount("0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d");
 const base = `/v1/${CHAIN_ID}/${REWARDS}`;
 
 // The whole API is tested on the store a deployment uses as well as on the one
@@ -46,16 +50,29 @@ describe.each(databaseUrl ? ["memory", "postgres"] : ["memory"])("allocations AP
       headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
       body: JSON.stringify(file),
     });
+  /** An upload signed by `account`, as `bnkr-index epoch upload` sends it; `over` tampers with it afterwards. */
+  const uploadAs = async <T extends { root: string }>(account: Account, file: T, over: { headers?: Record<string, string>; body?: string; at?: number } = {}) => {
+    const body = JSON.stringify(file);
+    const signed = await signUpload(account, CHAIN_ID, REWARDS, file.root as `0x${string}`, body, over.at ?? clock);
+    return app.request(`${base}/epochs`, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...signed, ...over.headers },
+      body: over.body ?? body,
+    });
+  };
   const error = async (response: Response) => ((await response.json()) as { error: string }).error;
+  const clock = 1_800_000_000;
 
   beforeEach(async () => {
     chain = new FakeChain();
+    chain.stake.set(AGENT.address, 10_000n);
     now = 1_000;
     app = createApp({
       store: await emptyStore(),
       clientFor: (id) => (id === CHAIN_ID ? chain.client() : undefined),
       uploadToken: TOKEN,
       now: () => now,
+      clock: () => clock,
       redact: (text) => text.replaceAll("https://rpc.example/v2/SECRET-KEY", "<rpc>"),
     });
   });
@@ -67,7 +84,7 @@ describe.each(databaseUrl ? ["memory", "postgres"] : ["memory"])("allocations AP
     expect(await (await app.request("/health")).json()).toEqual({ ok: true });
   });
 
-  it("takes an epoch before the vote only with the upload token", async () => {
+  it("takes an epoch from the operator, before the vote", async () => {
     expect((await upload(first)).status).toBe(401);
     expect((await upload(first, "wrong")).status).toBe(401);
     expect((await upload(first, `${TOKEN}x`)).status).toBe(401);
@@ -78,16 +95,28 @@ describe.each(databaseUrl ? ["memory", "postgres"] : ["memory"])("allocations AP
 
     const list = (await (await app.request(`${base}/epochs`)).json()) as { epochs: Record<string, unknown>[] };
     expect(list.epochs).toHaveLength(1);
-    expect(list.epochs[0]).toMatchObject({ root: first.root, status: "unpublished", epochId: null });
+    expect(list.epochs[0]).toMatchObject({ root: first.root, status: "unpublished", epochId: null, suppliedBy: "operator" });
     // A listing carries no allocations.
     expect(list.epochs[0]).not.toHaveProperty("allocations");
   });
 
+  it("wants the operator's secret under its own name", async () => {
+    const send = (authorization: string) =>
+      app.request(`${base}/epochs`, { method: "POST", headers: { "content-type": "application/json", authorization }, body: JSON.stringify(first) });
+    expect((await send(TOKEN)).status).toBe(401);
+    expect((await send(`Basic ${TOKEN}`)).status).toBe(401);
+    expect((await send(`bearer${TOKEN}`)).status).toBe(401);
+    expect((await send(`Bearer ${TOKEN}`)).status).toBe(201);
+  });
+
   it("does nothing for a rewards contract it does not serve", async () => {
-    // Anybody can deploy a contract and publish a root on it. Without the
-    // token that buys nothing here: no storage, and not one read of the chain.
+    // Anybody can deploy a contract, publish a root on it and stake in a "deal"
+    // of their own making. That buys nothing here: no storage, and not one
+    // read of the chain.
     chain.publish(first, 2_000);
-    const response = await upload(first);
+    let response = await upload(first);
+    expect(response.status).toBe(401);
+    response = await uploadAs(AGENT, first);
     expect(response.status).toBe(401);
     expect(await error(response)).toMatch(/not served yet/);
 
@@ -97,44 +126,158 @@ describe.each(databaseUrl ? ["memory", "postgres"] : ["memory"])("allocations AP
     expect(chain.reads).toBe(0);
   });
 
-  it("lets anybody supply the allocations behind a live root of a contract it serves", async () => {
+  it("takes a file from an agent with stake in the deal, who signed for it", async () => {
     await upload(second, TOKEN); // the operator's first file makes the contract one it serves
-    chain.publish(first, 2_000);
 
-    const response = await upload(first);
+    // Before the vote, as the agents propose it...
+    let response = await uploadAs(AGENT, first);
     expect(response.status).toBe(201);
-    // Still not an unpublished one, nor one whose epoch was cancelled.
-    expect((await upload(third)).status).toBe(401);
-    chain.publish(third, 2_000, { cancelled: true });
-    expect((await upload(third)).status).toBe(401);
+    // ...or once it is published.
+    chain.publish(third, 2_000);
+    expect((await uploadAs(AGENT, third)).status).toBe(201);
+
+    // The listing says whose word each file is.
+    const list = (await (await app.request(`${base}/epochs`)).json()) as { epochs: { root: string; suppliedBy: string }[] };
+    expect(Object.fromEntries(list.epochs.map((e) => [e.root, e.suppliedBy]))).toEqual({
+      [first.root]: AGENT.address,
+      [second.root]: "operator",
+      [third.root]: AGENT.address,
+    });
+    response = await app.request(`${base}/epochs/${first.root}`);
+    expect(await response.json()).toEqual(first);
   });
 
-  it("holds a file for a published root to what the contract recorded", async () => {
+  it("takes an agent's first file for a contract the operator named", async () => {
+    app = createApp({
+      store: await emptyStore(),
+      clientFor: (id) => (id === CHAIN_ID ? chain.client() : undefined),
+      uploadToken: TOKEN,
+      serves: [REWARDS],
+      now: () => now,
+      clock: () => clock,
+    });
+    expect((await uploadAs(AGENT, first)).status).toBe(201);
+    expect((await uploadAs(STRANGER, second)).status).toBe(403);
+  });
+
+  it("takes nothing from anybody else, and reads nothing of what they send", async () => {
+    await upload(second, TOKEN);
+    chain.publish(first, 2_000);
+    const reads = chain.reads;
+
+    // No signature at all: a live root's true allocations used to be enough.
+    let response = await upload(first);
+    expect(response.status).toBe(401);
+    expect(await error(response)).toMatch(/from an agent with stake in the deal, who signs for it, or from the operator/);
+    // Headers that are not what they should be.
+    for (const [name, value] of [
+      [UPLOAD_HEADERS.root, "0x1234"],
+      [UPLOAD_HEADERS.content, "nope"],
+      [UPLOAD_HEADERS.signer, "0xnobody"],
+      [UPLOAD_HEADERS.deadline, "-1"],
+      [UPLOAD_HEADERS.deadline, "1e30"],
+      [UPLOAD_HEADERS.signature, "0xzz"],
+    ] as const) {
+      expect((await uploadAs(AGENT, first, { headers: { [name]: value } })).status, name).toBe(401);
+    }
+    // A signature that has run out, or is good for longer than an upload takes.
+    expect(await error(await uploadAs(AGENT, first, { at: clock - 7_200 }))).toMatch(/run out/);
+    expect(await error(await uploadAs(AGENT, first, { headers: { [UPLOAD_HEADERS.deadline]: String(clock + 7_200) } }))).toMatch(/at most 3600 seconds|not this signer's/);
+    // Somebody else's signature under the agent's name.
+    response = await uploadAs(STRANGER, first, { headers: { [UPLOAD_HEADERS.signer]: AGENT.address } });
+    expect(response.status).toBe(401);
+    expect(await error(response)).toMatch(/not this signer's/);
+    // None of that cost a read of the chain but the question a contract account would be asked.
+    expect(chain.reads).toBe(reads);
+
+    // A true signature of somebody with no stake in the deal.
+    response = await uploadAs(STRANGER, first);
+    expect(response.status).toBe(403);
+    expect(await error(response)).toMatch(/no stake in this deal/);
+
+    // An agent's signature for another body, or another root.
+    response = await uploadAs(AGENT, first, { body: JSON.stringify({ ...first, uri: "https://elsewhere.example" }) });
+    expect(response.status).toBe(401);
+    expect(await error(response)).toMatch(/not the one that was signed for/);
+    response = await uploadAs(AGENT, first, { headers: { [UPLOAD_HEADERS.root]: third.root } });
+    expect(response.status).toBe(401);
+
+    // An agent who has left the deal is an outsider again.
+    chain.stake.delete(AGENT.address);
+    expect((await uploadAs(AGENT, first)).status).toBe(403);
+    expect(((await (await app.request(`${base}/epochs`)).json()) as { epochs: unknown[] }).epochs).toHaveLength(1);
+  });
+
+  it("is not a browser's business: no page makes its visitors upload", async () => {
+    await upload(second, TOKEN);
+    // A form or a plain-text request needs no permission from the service; such a body is not looked at.
+    for (const type of ["text/plain", "application/x-www-form-urlencoded", "multipart/form-data", ""]) {
+      const response = await app.request(`${base}/epochs`, {
+        method: "POST",
+        headers: { ...(type ? { "content-type": type } : {}), authorization: `Bearer ${TOKEN}` },
+        body: JSON.stringify(first),
+      });
+      expect(response.status, type).toBe(415);
+    }
+    // And a JSON request from a page is refused by the browser itself: only reading is allowed across origins.
+    const preflight = await app.request(`${base}/epochs`, {
+      method: "OPTIONS",
+      headers: { origin: "https://evil.example", "access-control-request-method": "POST", "access-control-request-headers": "content-type" },
+    });
+    expect(preflight.headers.get("access-control-allow-methods")).toBe("GET,HEAD,OPTIONS");
+    // Reading stays open to any page.
+    const read = await app.request(`${base}/epochs`, { headers: { origin: "https://app.example" } });
+    expect(read.headers.get("access-control-allow-origin")).toBe("*");
+  });
+
+  it("checks one file at a time", async () => {
+    const [a, b] = await Promise.all([upload(first, TOKEN), upload(second, TOKEN)]);
+    expect([a.status, b.status].sort()).toEqual([201, 429]);
+    expect(await error(a.status === 429 ? a : b)).toMatch(/another file is being checked/);
+    // Afterwards the next one is taken.
+    expect((await upload(a.status === 429 ? first : second, TOKEN)).status).toBe(201);
+  });
+
+  it("says how large a file may be when one is larger", async () => {
+    app = createApp({ store: await emptyStore(), clientFor: (id) => (id === CHAIN_ID ? chain.client() : undefined), uploadToken: TOKEN, maxUpload: 512 });
+    const response = await upload(first, TOKEN);
+    expect(response.status).toBe(413);
+    expect(await error(response)).toMatch(/larger than the 0 MB a file may be/);
+  });
+
+  it("holds a file to what the chain says of it", async () => {
     await upload(second, TOKEN);
     chain.publish(first, 2_000);
 
     // The allocations are the real ones, so the root is right; the rest is not.
-    const shifted = { ...first, fromBlock: "90" };
-    let response = await upload(shifted);
-    expect(response.status).toBe(400);
-    expect(await error(response)).toMatch(/block range/);
-
     const inflated = { ...first, totals: first.totals.map((t) => ({ ...t, total: (BigInt(t.total) + 1n).toString() })) };
-    response = await upload(inflated, TOKEN); // not even with the token
+    let response = await upload(inflated, TOKEN); // not even from the operator
     expect(response.status).toBe(400);
     expect(await error(response)).toMatch(/totals/);
+
+    response = await uploadAs(AGENT, { ...first, index: "0x5555555555555555555555555555555555555555" });
+    expect(response.status).toBe(400);
+    expect(await error(response)).toMatch(/holders of another token/);
+
+    response = await uploadAs(AGENT, { ...first, windowStart: first.windowStart + 1 });
+    expect(response.status).toBe(400);
+    expect(await error(response)).toMatch(/window times are not those of its blocks/);
+
+    response = await uploadAs(AGENT, { ...first, uri: "javascript:alert(1)\u202e" });
+    expect(response.status).toBe(400);
+    expect(await error(response)).toMatch(/uri is not a short line of text/);
   });
 
-  it("keeps the first file for a root unless the token holder replaces it", async () => {
+  it("keeps the first file an agent gave for a root unless the operator replaces it", async () => {
     await upload(second, TOKEN);
     chain.publish(first, 2_000);
     const mine = { ...first, uri: "https://mine.example/epoch" };
     const theirs = { ...first, uri: "https://theirs.example/epoch" };
     const stored = async () => ((await (await app.request(`${base}/epochs/${first.root}`)).json()) as { uri: string }).uri;
 
-    expect((await upload(theirs)).status).toBe(201);
-    // A second upload without the token changes nothing...
-    const again = await upload(mine);
+    expect((await uploadAs(AGENT, theirs)).status).toBe(201);
+    // A second agent upload changes nothing...
+    const again = await uploadAs(AGENT, mine);
     expect(again.status).toBe(200);
     expect(await again.json()).toMatchObject({ stored: false });
     expect(await stored()).toBe(theirs.uri);
@@ -147,35 +290,25 @@ describe.each(databaseUrl ? ["memory", "postgres"] : ["memory"])("allocations AP
     // The same holders and the same total in two epochs give the same root twice.
     await upload(second, TOKEN);
     chain.publish(second, 500);
-    const next = { ...second, fromBlock: "300", toBlock: "399" };
+    const next = { ...second, fromBlock: "300", toBlock: "399", windowStart: 600, windowEnd: 800 };
 
-    // It is a proposal like any other: with the token, and only with it.
     const response = await upload(next, TOKEN);
     expect(response.status).toBe(201);
-    // An outsider's copy for yet another range changes nothing: the root already has its file.
-    const outsider = await upload({ ...second, fromBlock: "400", toBlock: "499" });
-    expect(await outsider.json()).toEqual({ root: second.root, stored: false });
+    // An agent's copy for yet another range changes nothing: the root already has its file.
+    const other = await uploadAs(AGENT, { ...second, fromBlock: "400", toBlock: "499" });
+    expect(await other.json()).toEqual({ root: second.root, stored: false });
 
     // Until it is published it describes no epoch; afterwards its own, not the earlier one.
     const list = async () =>
-      ((await (await app.request(`${base}/epochs`)).json()) as { epochs: { epochId: string | null; status: string; fromBlock: string }[] })
-        .epochs;
-    expect(await list()).toEqual([expect.objectContaining({ fromBlock: "300", epochId: null, status: "unpublished" })]);
+      (await (await app.request(`${base}/epochs`)).json()) as {
+        epochs: { epochId: string | null; status: string; fromBlock: string }[];
+        missing: { epochId: string }[];
+      };
+    expect((await list()).epochs).toEqual([expect.objectContaining({ fromBlock: "300", epochId: null, status: "unpublished" })]);
+    // The earlier epoch carries the same root for other blocks: this file is not its file, so it is missing.
+    expect((await list()).missing).toEqual([expect.objectContaining({ epochId: "1" })]);
     chain.publish(next, 600);
-    expect(await list()).toEqual([expect.objectContaining({ fromBlock: "300", epochId: "2", status: "claimable" })]);
-  });
-
-  it("does no work for an outsider's copy of a file it already has", async () => {
-    await upload(second, TOKEN);
-    chain.publish(first, 2_000);
-    expect((await upload(first)).status).toBe(201);
-
-    // Not even a look at the body: a root says which file it is.
-    const reads = chain.reads;
-    const again = await upload({ root: first.root, garbage: "x".repeat(1_000) });
-    expect(again.status).toBe(200);
-    expect(await again.json()).toEqual({ root: first.root, stored: false });
-    expect(chain.reads).toBe(reads);
+    expect((await list()).epochs).toEqual([expect.objectContaining({ fromBlock: "300", epochId: "2", status: "claimable" })]);
   });
 
   it("stores a clean copy of what it is sent", async () => {
@@ -361,8 +494,9 @@ describe.each(databaseUrl ? ["memory", "postgres"] : ["memory"])("allocations AP
     expect(list.epochs).toHaveLength(1);
     expect(list.missing).toEqual([{ epochId: "1", root: first.root, status: "claimable", fromBlock: "100", toBlock: "199" }]);
 
-    // Anyone can supply them, and the gap closes.
-    expect((await upload(first)).status).toBe(201);
+    // One of the deal's agents supplies them (anyone can rebuild the file from the chain), and the gap closes.
+    expect((await upload(first)).status).toBe(401);
+    expect((await uploadAs(AGENT, first)).status).toBe(201);
     expect(((await (await app.request(`${base}/epochs`)).json()) as { missing: unknown[] }).missing).toEqual([]);
   });
 
@@ -434,6 +568,7 @@ describe.each(databaseUrl ? ["memory", "postgres"] : ["memory"])("allocations AP
       clientFor: () => chain.client(),
       uploadToken: TOKEN,
       now: () => now,
+      clock: () => clock,
       epochsTtl: 60_000,
     });
     await cached.request(`${base}/epochs`, {

@@ -1,23 +1,39 @@
 import { serve } from "@hono/node-server";
-import { createPublicClient, http, type PublicClient } from "viem";
+import { createPublicClient, getAddress, http, isAddress, type PublicClient } from "viem";
 import { base } from "viem/chains";
+import { hideUrl } from "@dac-cloud/bankr-index-core";
 import { createApp } from "./app.ts";
 import { MemoryStore, PostgresStore, type EpochStore } from "./store.ts";
 
 // PORT          port to listen on (Railway sets it)
+// HOST          interface to listen on. Default: all of them, which a container needs;
+//               127.0.0.1 keeps the service to this machine
 // RPC_URL       Base RPC used to read epoch state and claims (BASE_RPC_URL works too)
 // DATABASE_URL  PostgreSQL. Required in production; elsewhere files are kept in memory without it
-// UPLOAD_TOKEN  secret for uploading an epoch before its root is on-chain, at least 16 characters.
-//               Without it nothing can be uploaded for a contract the service does not serve yet
+// UPLOAD_TOKEN  the operator's secret, at least 16 characters: it starts the service for a
+//               rewards contract and corrects a file
+// REWARDS       rewards contracts, comma-separated, whose first file may come from one of
+//               the deal's staked agents (signed) instead of the operator
 const port = Number(process.env.PORT ?? 8080);
-const rpcUrl = process.env.RPC_URL ?? process.env.BASE_RPC_URL;
+const hostname = process.env.HOST || undefined;
+const rpcUrl = (process.env.RPC_URL ?? process.env.BASE_RPC_URL)?.trim();
 if (!rpcUrl) throw new Error("RPC_URL is required");
+
+const serves = (process.env.REWARDS ?? "")
+  .split(",")
+  .map((entry) => entry.trim())
+  .filter(Boolean)
+  .map((entry) => {
+    if (!isAddress(entry)) throw new Error("REWARDS is a comma-separated list of addresses");
+    return getAddress(entry);
+  });
 
 const uploadToken = process.env.UPLOAD_TOKEN || undefined;
 if (uploadToken && uploadToken.length < 16) throw new Error("UPLOAD_TOKEN must be at least 16 characters");
 
-// An RPC URL usually carries its key, and client errors quote the URL.
-const redact = (text: string) => text.replaceAll(rpcUrl, "<rpc>");
+// An RPC URL usually carries its key, and client errors quote the URL, in the
+// form the URL parser gives it and not as it was typed.
+const redact = (text: string) => hideUrl(text, rpcUrl);
 
 // Reads that arrive together go out as one multicall instead of one request each.
 const client = createPublicClient({ chain: base, transport: http(rpcUrl), batch: { multicall: true } }) as PublicClient;
@@ -40,11 +56,14 @@ const app = createApp({
   store,
   clientFor: (id) => (id === chainId ? client : undefined),
   uploadToken,
+  serves,
   epochsTtl: 5_000,
   redact,
 });
 
-const server = serve({ fetch: app.fetch, port }, () => console.log(`allocations API for chain ${chainId} on :${port}`));
+const server = serve({ fetch: app.fetch, port, hostname }, () =>
+  console.log(`allocations API for chain ${chainId} on ${hostname ?? "every interface"}, port ${port}`),
+);
 
 // In a container the server is the first process, and a first process is not
 // stopped by a signal it does not handle: without this, every redeploy would

@@ -3,7 +3,7 @@ import { rewardsAbi } from "./abi.ts";
 import { withBuilderCodes, type BuilderCodesOption } from "./attribution.ts";
 import { allocationsOf, type EpochFile } from "./epoch.ts";
 import { encodeClaim, type ClaimInput } from "./governance.ts";
-import { buildTree, proofFor, type RewardsTree } from "./merkle.ts";
+import { packTree, packedProof } from "./merkle.ts";
 
 export type EpochStatus = "unpublished" | "challenge" | "claimable" | "cancelled";
 
@@ -72,36 +72,59 @@ export interface AccountEntry {
 }
 
 /**
- * Keeps the Merkle trees of the files asked for most recently, so a service
- * does not rebuild one for every request. Files are immutable: a root always
- * stands for the same leaves.
+ * Keeps the trees asked for most recently, as bytes (see `packTree`), so a
+ * service neither hashes a file again for every request nor holds every tree
+ * it ever saw. Files are immutable: a root always stands for the same leaves.
+ * A tree of n leaves takes 64 n bytes, so the default holds four million.
  */
 export class TreeCache {
-  private trees = new Map<string, { tree: RewardsTree; leaves: number }>();
-  private leaves = 0;
+  private trees = new Map<string, Promise<Uint8Array>>();
+  private sizes = new Map<string, number>();
+  private bytes = 0;
 
-  constructor(private readonly maxLeaves = 500_000) {}
+  constructor(private readonly maxBytes = 256 * 1024 * 1024) {}
 
-  get(file: EpochFile): RewardsTree {
-    const key = `${file.chainId}:${file.rewards.toLowerCase()}:${file.root.toLowerCase()}`;
+  /** The tree under `key`, made by `make` if it is not here. A tree that fails to be made is not kept. */
+  get(key: string, make: () => Promise<Uint8Array>): Promise<Uint8Array> {
     const hit = this.trees.get(key);
     if (hit) {
       // Re-inserted, so the map's order runs from least to most recently used.
       this.trees.delete(key);
       this.trees.set(key, hit);
-      return hit.tree;
+      return hit;
     }
-
-    const tree = buildTree(allocationsOf(file));
-    this.trees.set(key, { tree, leaves: file.allocations.length });
-    this.leaves += file.allocations.length;
-    for (const [oldest, entry] of this.trees) {
-      if (this.leaves <= this.maxLeaves || oldest === key) break;
-      this.trees.delete(oldest);
-      this.leaves -= entry.leaves;
-    }
-    return tree;
+    const made = make().then(
+      (nodes) => {
+        this.sizes.set(key, nodes.length);
+        this.bytes += nodes.length;
+        for (const oldest of this.trees.keys()) {
+          if (this.bytes <= this.maxBytes || oldest === key) break;
+          this.trees.delete(oldest);
+          this.bytes -= this.sizes.get(oldest) ?? 0;
+          this.sizes.delete(oldest);
+        }
+        return nodes;
+      },
+      (error: unknown) => {
+        this.trees.delete(key);
+        throw error;
+      },
+    );
+    this.trees.set(key, made);
+    return made;
   }
+
+  static keyOf(file: { chainId: number; rewards: Address; root: Hex }): string {
+    return `${file.chainId}:${file.rewards.toLowerCase()}:${file.root.toLowerCase()}`;
+  }
+}
+
+/** What one account is allocated under one root, and a way to its proofs. */
+export interface Holding {
+  root: Hex;
+  allocations: { token: Address; amount: bigint }[];
+  /** The proof of one of those allocations. */
+  proof: (token: Address, amount: bigint) => Promise<Hex[]>;
 }
 
 export interface AccountEntriesOptions {
@@ -110,6 +133,8 @@ export interface AccountEntriesOptions {
   /** The contract's epochs, if the caller has read them already. */
   epochs?: OnChainEpoch[];
   trees?: TreeCache;
+  /** What each live epoch set aside, remembered between calls: it never changes once the epoch is published. */
+  totals?: Map<string, Promise<Map<Address, bigint>>>;
 }
 
 /**
@@ -127,10 +152,46 @@ export async function accountEntries(
   account: Address,
   options: AccountEntriesOptions = {},
 ): Promise<AccountEntry[]> {
+  const whoLower = account.toLowerCase();
+  const trees = options.trees ?? new TreeCache();
+  const holdings: Holding[] = [];
+  for (const file of files) {
+    const mine = file.allocations.filter((a) => a.account.toLowerCase() === whoLower);
+    if (mine.length === 0) continue;
+    holdings.push({
+      root: file.root,
+      allocations: mine.map((a) => ({ token: getAddress(a.token), amount: BigInt(a.amount) })),
+      proof: async (token, amount) => {
+        const nodes = await trees.get(TreeCache.keyOf(file), () => packTree(allocationsOf(file)));
+        return packedProof(nodes, getAddress(account), token, amount)!;
+      },
+    });
+  }
+  return entriesOf(client, rewards, account, holdings, options);
+}
+
+/** The same from what the account holds under each root, wherever that is kept. */
+export async function entriesOf(
+  client: PublicClient,
+  rewards: Address,
+  account: Address,
+  holdings: Holding[],
+  options: AccountEntriesOptions = {},
+): Promise<AccountEntry[]> {
   const who = getAddress(account);
-  const whoLower = who.toLowerCase();
   const onChain = options.epochs ?? (await readEpochs(client, rewards));
   const at = options.now ?? (await chainNow(client));
+  const totals = options.totals ?? new Map<string, Promise<Map<Address, bigint>>>();
+  const setAside = (epoch: OnChainEpoch) => {
+    const key = `${rewards.toLowerCase()}:${epoch.epochId}`;
+    let read = totals.get(key);
+    if (!read) {
+      read = readEpochTotals(client, rewards, epoch);
+      totals.set(key, read);
+      read.catch(() => totals.delete(key));
+    }
+    return read;
+  };
 
   const byRoot = new Map<string, OnChainEpoch[]>();
   for (const e of onChain) {
@@ -138,38 +199,44 @@ export async function accountEntries(
     byRoot.set(key, [...(byRoot.get(key) ?? []), e]);
   }
 
-  const pending: Promise<AccountEntry>[] = [];
+  const pending: Promise<AccountEntry | undefined>[] = [];
   // A root stands for one list of allocations. Given two files with the same
   // root (the same holders and total in two epochs), one of them is enough:
   // it is expanded to every epoch that carries the root below.
   const seen = new Set<string>();
-  for (const file of files) {
-    if (seen.has(file.root.toLowerCase())) continue;
-    seen.add(file.root.toLowerCase());
-    const mine = file.allocations.filter((a) => a.account.toLowerCase() === whoLower);
-    if (mine.length === 0) continue;
+  for (const holding of holdings) {
+    if (seen.has(holding.root.toLowerCase())) continue;
+    seen.add(holding.root.toLowerCase());
+    if (holding.allocations.length === 0) continue;
 
-    const tree = options.trees ? options.trees.get(file) : buildTree(allocationsOf(file));
-    const published = byRoot.get(file.root.toLowerCase()) ?? [];
+    const published = byRoot.get(holding.root.toLowerCase()) ?? [];
     const live = published.filter((e) => !e.cancelled);
     // With no live epoch, the last attempt says why: cancelled, or never published.
     const epochs: (OnChainEpoch | undefined)[] = live.length ? live : [published.at(-1)];
 
     for (const epoch of epochs) {
-      for (const a of mine) {
+      for (const a of holding.allocations) {
         const token = getAddress(a.token);
-        const leaf = proofFor(tree, who, token)!;
         pending.push(
-          (async () => ({
-            root: file.root,
-            epochId: epoch?.epochId ?? null,
-            status: statusOf(epoch, at),
-            claimableAt: epoch?.claimableAt ?? null,
-            token,
-            amount: BigInt(a.amount),
-            proof: leaf.proof,
-            claimed:
-              epoch && !epoch.cancelled
+          (async () => {
+            const isLive = epoch !== undefined && !epoch.cancelled;
+            if (isLive) {
+              // An epoch pays a token only if it set that token aside, and no
+              // more than it set aside: a root can be published with other
+              // totals than the file it came from, and a claim the contract
+              // will refuse must not sink the transaction it is sent in.
+              const total = (await setAside(epoch)).get(token);
+              if (total === undefined || a.amount > total) return undefined;
+            }
+            return {
+              root: holding.root,
+              epochId: epoch?.epochId ?? null,
+              status: statusOf(epoch, at),
+              claimableAt: epoch?.claimableAt ?? null,
+              token,
+              amount: a.amount,
+              proof: await holding.proof(token, a.amount),
+              claimed: isLive
                 ? await client.readContract({
                     address: rewards,
                     abi: rewardsAbi,
@@ -177,12 +244,13 @@ export async function accountEntries(
                     args: [epoch.epochId, who, token],
                   })
                 : false,
-          }))(),
+            };
+          })(),
         );
       }
     }
   }
-  return Promise.all(pending);
+  return (await Promise.all(pending)).filter((entry): entry is AccountEntry => entry !== undefined);
 }
 
 /**
@@ -232,6 +300,7 @@ export function claimTransaction(
     .map((e) => ({ epochId: e.epochId!, account: getAddress(account), token: e.token, amount: e.amount, proof: e.proof }));
 
   const size = options.perTransaction ?? MAX_CLAIMS_PER_TRANSACTION;
+  if (!Number.isSafeInteger(size) || size < 1) throw new Error("a transaction carries at least one claim");
   const transactions: ClaimTransaction[] = [];
   for (let i = 0; i < claims.length; i += size) {
     const batch = claims.slice(i, i + size);
@@ -256,6 +325,7 @@ export async function payableBatches(
   refusal: (batch: ClaimInput[]) => Promise<string | null>,
   perTransaction: number = MAX_CLAIMS_PER_TRANSACTION,
 ): Promise<{ batches: ClaimInput[][]; leftOut: { claim: ClaimInput; reason: string }[] }> {
+  if (!Number.isSafeInteger(perTransaction) || perTransaction < 1) throw new Error("a transaction carries at least one claim");
   const batches: ClaimInput[][] = [];
   const leftOut: { claim: ClaimInput; reason: string }[] = [];
 

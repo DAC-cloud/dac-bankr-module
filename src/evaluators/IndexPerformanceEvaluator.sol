@@ -97,18 +97,21 @@ abstract contract IndexPerformanceEvaluator is IEvaluator, IEvaluatorActivation 
     //////////////////////////////////////////////////////////////*/
 
     /// @notice The kernel's call when the DAC approves the deal: the start is
-    ///         taken here. If it cannot be, the approval is not held up.
+    ///         taken here, with all the gas the approval carries. If it cannot
+    ///         be (the index has no complete price in this block), the call
+    ///         fails, the kernel reports it (`EvaluatorActivationSkipped`) and
+    ///         approves the deal all the same; the start is then taken by
+    ///         `start`. A start that failed for want of gas reverts the whole
+    ///         approval instead: the kernel sees to that, and `_enoughGas` to
+    ///         the calls made from here.
     function onDealActivated() external {
         require(msg.sender == IDACCell(dac).getDealManager(), DACErrorsLib.NotAuthorized());
-        _tryStart();
+        require(_tryStart(), CannotStartNow());
     }
 
-    /// @notice Takes the start. The deal calls this itself while the DAC
-    ///         approves it (the kernel's hook above has too little gas for an
-    ///         index of a dozen assets), so the start is the approval's. Should
-    ///         the index have had no complete price in that block, anyone can
-    ///         call this afterwards: the first complete reading counts,
-    ///         whoever asks for it.
+    /// @notice Takes the start, where the approval could not: the index had no
+    ///         complete price in that block. Anyone can call it once the deal
+    ///         is approved: the first complete reading counts, whoever asks.
     function start() external {
         require(_tryStart(), CannotStartNow());
     }
@@ -120,10 +123,29 @@ abstract contract IndexPerformanceEvaluator is IEvaluator, IEvaluatorActivation 
         // Read now, not when the evaluator is made: the kernel makes it before
         // the deal has finished setting itself up.
         address v = IIndexDeal(address(IDealCell(cell).deal())).vault();
-        if (!_takeStart(v)) return false;
+        uint256 inHand = gasleft();
+        if (!_takeStart(v)) {
+            _enoughGas(inHand);
+            return false;
+        }
         vault = v;
         startedAt = uint64(block.timestamp);
         return true;
+    }
+
+    /// @dev A reading that failed counts as "no price" only if gas was not what
+    ///      it lacked. The readings below catch the failures of the calls they
+    ///      make, Bankr's lens catches some of its own, and whoever sends the
+    ///      transaction chooses its gas: with too little, a price would look
+    ///      missing that is there, the start would be left open, or a deal
+    ///      closed without its last reading. A call that runs out of gas leaves
+    ///      its caller a 64th of what it had, however deep it happened; any
+    ///      other failure leaves nearly all of it. So a reading that failed and
+    ///      left less than an eighth of the gas in hand reverts, and the
+    ///      transaction takes more gas. The kernel applies the same rule to the
+    ///      activation hook.
+    function _enoughGas(uint256 inHand) internal view {
+        require(gasleft() > inHand / 8, DACErrorsLib.InsufficientGas());
     }
 
     /// @dev Records what the level is measured against. False if it cannot be read now.
@@ -199,7 +221,9 @@ abstract contract IndexPerformanceEvaluator is IEvaluator, IEvaluatorActivation 
             // Nothing to compare with yet: this evaluation is the start, if it can be.
             _tryStart();
         } else {
+            uint256 inHand = gasleft();
             (bool measured, uint256 value) = _level(vault);
+            if (!measured) _enoughGas(inHand);
             uint256 due = measured ? unlockedAt(value) : 0;
             if (due > unlocked) {
                 delta = due - unlocked;

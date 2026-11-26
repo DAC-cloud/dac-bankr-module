@@ -135,6 +135,8 @@ export function decodeEpochProposal(data: Hex): {
     [{ type: "bytes32" }, { type: "uint64" }, { type: "uint64" }, { type: "address[]" }, { type: "uint256[]" }, { type: "string" }],
     data,
   );
+  // The contract refuses an epoch whose tokens and totals do not pair up; so does this.
+  if (tokens.length !== totals.length) throw new Error(`the proposal names ${tokens.length} tokens and ${totals.length} totals`);
   return { root, fromBlock, toBlock, totals: tokens.map((token, n) => ({ token: getAddress(token), total: totals[n]! })), uri };
 }
 

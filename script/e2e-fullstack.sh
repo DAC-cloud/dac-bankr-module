@@ -236,8 +236,12 @@ stage() {
 step "a fork of Base"
 "$BIN/anvil" --fork-url "$BASE_RPC_URL" ${E2E_FORK_BLOCK:+--fork-block-number "$E2E_FORK_BLOCK"} \
     --hardfork base:Cobalt --port "$PORT" --auto-impersonate --silent &
-PIDS+=($!)
+ANVIL_PID=$!
+PIDS+=("$ANVIL_PID")
 wait_for "the fork" "$BIN/cast" block-number --rpc-url "$RPC"
+# The node that answers has to be the one started here: with the port taken,
+# anvil exits, and what follows would be done to whatever else listens there.
+kill -0 "$ANVIL_PID" 2>/dev/null || fail "anvil did not start: is port $PORT in use?"
 echo "at block $("$BIN/cast" block-number --rpc-url "$RPC"), chain $("$BIN/cast" chain-id --rpc-url "$RPC")"
 "$BIN/cast" rpc --rpc-url "$RPC" anvil_setBlockTimestampInterval 1 >/dev/null
 # Fee estimates look ten blocks back: with that many blocks of its own the node
@@ -257,7 +261,9 @@ manifest() { jget "$1" <"$WORK/deployments/8453/protocol.json"; }
 echo "DAC factory $(manifest dacFactory), core module $(manifest coreModuleFactory)"
 
 step "the module, by its own deployment script"
-CORE_MODULE=$(manifest coreModuleFactory) DEPLOYMENT_FILE=$MODULE_FILE "$BIN/forge" script script/Deploy.s.sol:Deploy \
+# The record of the run goes with the run's other files: `broadcast/` in the
+# repository is where a real deployment's record sits, under this very chain id.
+FOUNDRY_BROADCAST="$WORK/broadcast" CORE_MODULE=$(manifest coreModuleFactory) DEPLOYMENT_FILE=$MODULE_FILE "$BIN/forge" script script/Deploy.s.sol:Deploy \
     --rpc-url "$RPC" --broadcast --slow --private-key "$DEPLOYER_KEY" >"$WORK/deploy-module.log" 2>&1 ||
     { tail -5 "$WORK/deploy-module.log"; fail "module deployment"; }
 MODULE=$(jget module <"$MODULE_FILE")
@@ -281,7 +287,7 @@ docker run -d --name "$REDIS" -p "127.0.0.1:$REDIS_PORT:6379" redis:7-alpine >/d
 wait_for "Hasura" curl -sf "http://127.0.0.1:$HASURA_PORT/healthz"
 
 step "DAC.cloud's indexer, reading the fork"
-rsync -a --exclude .git --exclude .idea --exclude .pnpm-store --exclude .claude "$INDEXER_DIR/" "$WORK/indexer/"
+rsync -a --exclude .git --exclude .idea --exclude .pnpm-store --exclude .claude --exclude '.env' --exclude '.env.*' "$INDEXER_DIR/" "$WORK/indexer/"
 rm -rf "$WORK/indexer/.envio/cache"
 python3 -I - "$WORK/indexer/config.yaml" "$(manifest dacFactory)" "$(manifest blockNumber)" "$RPC" <<'EOF'
 import pathlib, re, sys
@@ -335,7 +341,7 @@ echo "$(curl -s "$BACKEND/health")"
 step "this module's allocations API, on PostgreSQL"
 UPLOAD_TOKEN=$(head -c 24 /dev/urandom | base64 | tr -d '/+=\n')
 RPC_URL="$RPC" PORT="$API_PORT" UPLOAD_TOKEN="$UPLOAD_TOKEN" DATABASE_URL="postgres://bnkr:bnkr@127.0.0.1:$PG_PORT/allocations" \
-    node --import tsx packages/backend/src/server.ts >"$WORK/api.log" 2>&1 &
+    HOST=127.0.0.1 node --import tsx packages/backend/src/server.ts >"$WORK/api.log" 2>&1 &
 PIDS+=($!)
 wait_for "the allocations API" curl -sf "$API/health"
 
@@ -460,12 +466,12 @@ TYPE=$(cli epoch propose "$WORK/epoch.json" --deal "$DEAL" --raw "$WORK/epoch-pr
 EPOCH_PROPOSAL=$(dac agent deal propose "$TYPE" --input "$WORK/epoch-proposal.json" --deal "$DEAL" | jget proposalId)
 advance 2
 # Before the vote, anyone can work it out again from the chain and hold the proposal to it.
-cli epoch verify "$WORK/epoch.json" --deal "$DEAL" --proposal "$EPOCH_PROPOSAL" | tail -1
+cli epoch verify "$WORK/epoch.json" --deal "$DEAL" --proposal "$EPOCH_PROPOSAL" --min-length 1 | tail -1
 dac agent deal vote proposal "$EPOCH_PROPOSAL" true --deal "$DEAL" >/dev/null
 advance 2
 dac agent deal execute "$EPOCH_PROPOSAL" --deal "$DEAL" >/dev/null
 advance 2
-cli epoch verify "$WORK/epoch.json" --deal "$DEAL" | tail -2
+cli epoch verify "$WORK/epoch.json" --deal "$DEAL" --min-length 1 | tail -2
 
 # ─── A handover the DAC does not want ────────────────────────────────────────
 

@@ -13,3 +13,4 @@ abis
 src
 test
 script
+packages/*/test

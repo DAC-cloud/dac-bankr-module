@@ -112,10 +112,33 @@ If one of these is upgraded or misbehaves, the deals built on it are affected.
   "only" can be all there is at that moment; earlier epochs' unclaimed amounts
   are out of its reach. Anyone can work an epoch out again from the chain with
   `bnkr-index epoch verify --deal <deal>`, which reads the rules for who is a
-  holder from that deal, not from the file. The challenge window is a term of
-  the deal (`claimDelay`); with zero there is none and a published epoch is
-  final at once, and one shorter than a DAC vote leaves the cancelling to the
-  deal's own agents.
+  holder from that deal and from the chain, not from the file. The challenge
+  window is a term of the deal (`claimDelay`); with zero there is none and a
+  published epoch is final at once, and one shorter than a DAC vote leaves the
+  cancelling to the deal's own agents.
+- **What `epoch verify` judges, and what it shows.** VERIFIED means the file
+  pays the right holders for its block range and totals. Which range and
+  which totals is the agents' choice, and the contract takes any: an epoch of
+  one second that carries the whole budget pays whoever held through that
+  second. The verdict is therefore given with the epoch's length, the share of
+  the budget it sets aside and its largest payees, and an epoch shorter than
+  an hour, or one ending in blocks that are not final, does not verify unless
+  whoever verifies accepts it. Read those lines, not only the last one.
+- **Who is paid as a holder.** Balances that sit in a contract for others must
+  not be paid to that contract: it cannot pass a payout on. The tooling leaves
+  out, by rule, the contracts the module knows by name, any liquidity pool
+  that names the token as one of its two (found on the chain at the epoch's
+  last block) and the DAC's own contracts. A contract that pools the token
+  another way, such as a lending market or a vault, is found by no rule: the
+  build refuses to pay a contract a hundredth of an epoch or more until its
+  builder says what it is, and whoever verifies accepts each exclusion by
+  name. Leaving such a contract out pays its depositors nothing for that
+  epoch; paying them through it would take a rule for each such protocol.
+- **Whose word an allocation file is.** The allocations service takes a file
+  only from an agent with stake in the deal, who signs for it, or from its own
+  operator, and says which. A file's allocations are held to the root; its
+  other fields are its supplier's word. Check an epoch with `epoch verify`
+  against the chain, not by what a service lists.
 
 ## Known limits
 
@@ -160,10 +183,10 @@ If one of these is upgraded or misbehaves, the deals built on it are affected.
   deal. Their prices are Bankr's (Chainlink feeds, and prices pushed by Bankr's
   signer for assets without one): whoever can move those, or the thin market a
   pushed price is taken from, can move a reading. The start they measure from
-  is taken inside the DAC's approval, by the deal itself: the kernel's own call
-  to an evaluator has too little gas for an index of a dozen assets. Only if
-  the index has no complete price in that block is the start the first
-  complete reading afterwards, which anyone can take.
+  is taken inside the DAC's approval, when the kernel calls each evaluator's
+  activation hook. Only if the index has no complete price in that block is
+  the start the first complete reading afterwards, which anyone can take; the
+  kernel then emits `EvaluatorActivationSkipped`.
 - **A gift to an index counts as its value.** Bankr values an index by what its
   vault holds of its components, however that got there. Whoever sends an index
   its own components, or buys shares and gives them up (`redeem` with every
@@ -203,14 +226,20 @@ If one of these is upgraded or misbehaves, the deals built on it are affected.
   nothing while any asset of the basket it started from has no fresh price,
   and for good if one loses its price for good. The DAC's way out is another
   evaluator for the deal.
-- **Gas for the kernel's hooks.** Where a deal is approved, closed or has its
-  capital returned, the kernel guarantees each module hook a million of gas and
-  reverts with `InsufficientGas` if it is not in hand. A wallet's gas estimate
-  accounts for it; a limit set from the gas a simulation used does not. The
-  start a deal has its index evaluators take inside the approval follows the
-  same rule without a fixed amount: an approval sent with too little gas for
-  it fails with `InsufficientGas`, so nobody can leave the start open by
-  sending less.
+- **Gas for the kernel's hooks.** Where a deal is closed the kernel guarantees
+  its close hook five million of gas, and a million to each funding token
+  where capital is returned, and reverts with `InsufficientGas` if that is not
+  in hand, whatever the hook then uses. So an evaluation that closes a deal
+  needs a gas limit above five million. A wallet's gas estimate accounts for
+  it; a limit set from the gas a simulation used does not. An evaluator's
+  activation at the approval has no fixed amount: it runs with all the gas the
+  approval carries, and an approval sent with too little fails as a whole.
+- **Too little gas is never read as a missing price.** Whoever sends a
+  transaction chooses its gas, and the index evaluators catch the failures of
+  the price reads they make, as Bankr's lens catches some of its own. A read
+  that failed and left almost no gas behind reverts the transaction with
+  `InsufficientGas` instead of counting as "no price": nobody can leave a
+  start open, or close a deal without its last reading, by sending less gas.
 - **The return of the DAC's index shares is kept apart from its funding.** When
   capital is withdrawn the shares go back in kind. If they cannot move at that
   moment, the funding tokens still return, the shares stay counted, and the
