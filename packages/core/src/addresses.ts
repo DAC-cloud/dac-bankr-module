@@ -15,6 +15,11 @@ export const BASE_MAINNET = {
   dopplerFees: "0xBDF938149ac6a781F94FAa0ed45E6A0e984c6544",
   dopplerAirlock: "0x660eAaEdEBc968f8f3694354FA8EC0b4c5Ba8D12",
   dopplerRehypeHook: "0x9982538F41f2ae29ddb9d3D9307010052984FDbB",
+  // Bankr's own launch contracts (Launch v4), every Bankr launch's since the end of November 2026.
+  bankrLaunchFactory: "0x8cdE4Edb9A51909eef93F102f5Ce1b950769792E",
+  bankrLedger: "0x7C836e937831Cd5931A1ACbB9117dF9714D7d1F7",
+  bankrLaunchHook: "0xf8Df392d399aF9c1235B02e5df8c56fEdb7978Cc",
+  bankrLocker: "0x9525077330d2f7954CC85820227921acD7BD45ff",
 } as const satisfies Record<string, Address | number>;
 
 export const ZERO_ADDRESS: Address = "0x0000000000000000000000000000000000000000";

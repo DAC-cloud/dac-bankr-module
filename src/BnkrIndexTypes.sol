@@ -9,6 +9,7 @@ interface IBnkrIndexDeals {
     function createBnkrIndexDeal() external pure returns (bytes4);
     function createBnkrIndexManagerDeal() external pure returns (bytes4);
     function createBnkrTokenDeal() external pure returns (bytes4);
+    function createBnkrTokenV4Deal() external pure returns (bytes4);
 }
 
 library BnkrDealType {
@@ -16,8 +17,11 @@ library BnkrDealType {
     bytes4 internal constant BNKR_INDEX = IBnkrIndexDeals.createBnkrIndexDeal.selector;
     /// Takes over an index that already exists, once its owner hands the roles over.
     bytes4 internal constant BNKR_INDEX_MANAGER = IBnkrIndexDeals.createBnkrIndexManagerDeal.selector;
-    /// Takes over the creator income of a Bankr token: its trading fees and its vested allocation.
+    /// Takes over the creator income of a Bankr token launched through Doppler: its trading
+    /// fees and its vested allocation.
     bytes4 internal constant BNKR_TOKEN = IBnkrIndexDeals.createBnkrTokenDeal.selector;
+    /// The same for a token launched through Bankr's own contracts (Launch v4, the Launch SDK).
+    bytes4 internal constant BNKR_TOKEN_V4 = IBnkrIndexDeals.createBnkrTokenV4Deal.selector;
 }
 
 /*//////////////////////////////////////////////////////////////
@@ -154,7 +158,8 @@ struct BankrAddresses {
     address usdc;
     address weth;
     address rewardsFactory; // IndexHolderRewardsFactory
-    address dopplerFees; // Doppler's pool initializer: holds the creator fee shares of Bankr tokens
+    address dopplerFees; // Doppler's pool initializer: holds the creator fee shares of Bankr's Doppler tokens
+    address bankrLaunchFactory; // Bankr's own launch factory (Launch v4): every Bankr launch since November 2026
 }
 
 /// How a deal's staked agents are held in check. Every deal of the module has these terms.
@@ -271,6 +276,25 @@ struct TokenDealConfig {
     uint256 feeShare; // least share of the pool fee the proxy must hold (1e18 = all; a Bankr creator has 0.95e18)
     // Zero: the proxy itself is the launch's vesting recipient. Otherwise the
     // account that was, and that lets the proxy move its vested tokens by allowance.
+    address vestingRecipient;
+    // Least amount of the token that must not have vested yet for that recipient when
+    // the deal activates. Vesting runs with time, so name what will be left by then.
+    uint256 vestingLocked;
+    uint16 holderFeeShareBps; // share of the trading fees added to the token holders' budget (0..5000)
+    uint64 claimDelay; // challenge window of a holder-rewards epoch, in seconds (0..30 days)
+    GovernanceTerms governance;
+}
+
+/// `DealParams.dealConfig` of a BNKR_TOKEN_V4 deal: a token launched through
+/// Bankr's own contracts (Launch v4). The same terms as a BNKR_TOKEN deal, but
+/// for the currency the pool is quoted in, which need not be an index.
+struct TokenV4DealConfig {
+    address token; // a token launched through Bankr's launch factory
+    address proxy; // BnkrFeeProxy created through this module; its owner must have allowed this DAC
+    address quote; // the currency the token's pool must be quoted in; zero takes whatever it is
+    uint256 feeShare; // least share of the creators' fee bucket the proxy must hold (1e18 = all)
+    // Zero: the proxy itself is the launch's vesting recipient. Otherwise the
+    // account that is, and that lets the proxy move its released vested tokens by allowance.
     address vestingRecipient;
     // Least amount of the token that must not have vested yet for that recipient when
     // the deal activates. Vesting runs with time, so name what will be left by then.

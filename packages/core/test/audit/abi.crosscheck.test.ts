@@ -120,7 +120,9 @@ const PAIRS: [name: string, ours: Abi, file: string, contract: string, skip?: st
   // Only a manager deal takes an index with a fee recipient of somebody else's, and so only it notes one.
   ["dealAbi (index deal)", dealAbi, "BnkrIndexDeal.sol", "BnkrIndexDeal", ["DealManagementProposalCreated", "noteFeeRecipient"]],
   ["dealAbi's event", dealAbi.filter((item) => item.type === "event"), "DACEventsLib.sol", "DACEventsLib"],
-  ["tokenDealAbi", tokenDealAbi, "BnkrTokenDeal.sol", "BnkrTokenDeal"],
+  // Each token deal kind names what its token is paired with its own way: an index, or a quote.
+  ["tokenDealAbi", tokenDealAbi, "BnkrTokenDeal.sol", "BnkrTokenDeal", ["quote"]],
+  ["tokenDealAbi (Launch v4)", tokenDealAbi, "BnkrTokenV4Deal.sol", "BnkrTokenV4Deal", ["index"]],
   ["feeProxyAbi", feeProxyAbi, "BnkrFeeProxy.sol", "BnkrFeeProxy"],
   ["moduleAbi", moduleAbi, "BnkrIndexModuleFactory.sol", "BnkrIndexModuleFactory"],
   ["indexEvaluatorAbi (price)", indexEvaluatorAbi, "IndexPriceEvaluator.sol", "IndexPriceEvaluator", ["basket"]],
@@ -166,6 +168,7 @@ describe("AUDIT abi.ts against the compiled contracts", () => {
       ["BnkrIndexManagerDeal.sol", "BnkrIndexManagerDeal"],
       ["BnkrIndexDeal.sol", "BnkrIndexDeal"],
       ["BnkrTokenDeal.sol", "BnkrTokenDeal"],
+      ["BnkrTokenV4Deal.sol", "BnkrTokenV4Deal"],
       ["BnkrFeeProxy.sol", "BnkrFeeProxy"],
       ["BnkrIndexModuleFactory.sol", "BnkrIndexModuleFactory"],
       ["BnkrIndexProposalFactory.sol", "BnkrIndexProposalFactory"],
@@ -214,7 +217,7 @@ describe("AUDIT deals.ts and governance.ts against the text of src/BnkrIndexType
   it("proposal types, DAC messages, deal kinds and evaluator kinds are the selectors of the Solidity interfaces, in order", () => {
     expect(Object.values(PROPOSAL)).toEqual(selectorsOf("IBnkrIndexProposals"));
     expect(Object.values(DAC_MESSAGE)).toEqual(selectorsOf("IBnkrIndexMessages"));
-    expect([DEAL_KIND.index, DEAL_KIND.manager, DEAL_KIND.token]).toEqual(selectorsOf("IBnkrIndexDeals"));
+    expect([DEAL_KIND.index, DEAL_KIND.manager, DEAL_KIND.token, DEAL_KIND.tokenV4]).toEqual(selectorsOf("IBnkrIndexDeals"));
     expect(Object.values(EVALUATOR_KIND)).toEqual(selectorsOf("IBnkrIndexEvaluators"));
     // No two of them collide.
     const all = [...Object.values(PROPOSAL), ...Object.values(DAC_MESSAGE), ...Object.values(DEAL_KIND), ...Object.values(EVALUATOR_KIND)];

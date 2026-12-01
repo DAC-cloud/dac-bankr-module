@@ -19,18 +19,22 @@ import {ExistingTokenAssetController} from "dac-cloud/kernel/controllers/Existin
 import {DACManagementProposalType} from "dac-cloud/kernel/governance/DACManagementProposals.sol";
 import {Deployers, BaseMainnet} from "./common/Deployers.sol";
 import {BankrLaunch} from "./common/BankrLaunch.sol";
+import {BankrLaunchV4, IBankrLauncher, LaunchResult} from "./common/BankrLaunchV4.sol";
+import {IBankrFeeLedger, BankrBuckets} from "../src/bankr/IBankrLaunch.sol";
 import {IIndexHook, IUniversalRouter, IPermit2Allowance, PoolKey} from "../src/bankr/IBankr.sol";
 import {IDopplerFees, DopplerPool} from "../src/bankr/IDoppler.sol";
 import {BankrTrade} from "../src/bankr/BankrTrade.sol";
 import {
     BankrAddresses,
     TokenDealConfig,
+    TokenV4DealConfig,
     GovernanceTerms,
     TimeUnlockConfig,
     BnkrDealType,
     BnkrEvaluatorType
 } from "../src/BnkrIndexTypes.sol";
 import {BnkrTokenDeal} from "../src/deals/BnkrTokenDeal.sol";
+import {BnkrTokenDealBase} from "../src/deals/BnkrTokenDealBase.sol";
 import {BnkrFeeProxy} from "../src/token/BnkrFeeProxy.sol";
 import {IndexHolderRewards} from "../src/rewards/IndexHolderRewards.sol";
 import {evenUnlock} from "./common/TimeUnlock.sol";
@@ -44,6 +48,10 @@ import {evenUnlock} from "./common/TimeUnlock.sol";
 ///         the token and names it on the proxy. An agent proposes the token
 ///         deal, the token's holders approve it, and from then on the trading
 ///         fees and the vested allocation belong to the DAC.
+///
+///         With E2E_LAUNCH=v4 the token is launched through Bankr's own
+///         contracts (Launch v4) instead, quoted in WETH, on a launchpad the
+///         run registers; the deal is then a token-v4 deal and the fees are WETH.
 contract E2ETokenFork is Script, Deployers {
     // anvil's development accounts 0..5, derived from its well-known mnemonic
     string constant MNEMONIC = "test test test test test test test test test test test junk";
@@ -59,6 +67,15 @@ contract E2ETokenFork is Script, Deployers {
     IDopplerFees constant FEES = IDopplerFees(BaseMainnet.DOPPLER_FEES);
     // A live crypto index, so the run does not depend on stock-market hours.
     address constant BBULL = 0x4dA646F0D27bEc4731e92429e5073E89C94585B4;
+    address constant WETH = BankrLaunchV4.WETH;
+    IBankrFeeLedger constant LEDGER = IBankrFeeLedger(0x7C836e937831Cd5931A1ACbB9117dF9714D7d1F7);
+    /// Launch v4: the fee recipients' part of the creators' fees, after holders (11.67%) and auto-LP (30%).
+    uint256 constant V4_FEE_SHARE = 0.5833e18;
+
+    /// Which launch path the run takes: E2E_LAUNCH=v4 for Bankr's own contracts, Doppler otherwise.
+    bool immutable V4 = keccak256(bytes(vm.envOr("E2E_LAUNCH", string("doppler")))) == keccak256("v4");
+    /// What the token's pool is quoted in, and so what its fees come in besides the token.
+    address immutable QUOTE = V4 ? WETH : BBULL;
 
     uint256 constant SEED = 100_000_000e18; // the creator's tokens that start the treasury
     uint256 constant MEMBER_TOKENS = 300_000_000e18;
@@ -144,6 +161,7 @@ contract E2ETokenFork is Script, Deployers {
     /// A trader buys the index while its prices are fresh, and the token is
     /// launched the way Bankr launches one, naming the proxy as fee recipient.
     function stage2() external {
+        if (V4) return _launchV4();
         vm.startBroadcast(TRADER_KEY);
         _approveRouter(address(USDC));
         (PoolKey memory indexPool,) = IIndexHook(bankr.hook).poolsOf(BBULL);
@@ -159,14 +177,32 @@ contract E2ETokenFork is Script, Deployers {
         _save();
     }
 
+    /// Launch v4: a launchpad of the run's own (Bankr's takes only launches it
+    /// signed), then the launch, naming the proxy as fee and vesting recipient.
+    /// The trader holds WETH to buy with.
+    function _launchV4() internal {
+        vm.startBroadcast(TRADER_KEY);
+        (bool ok,) = WETH.call{value: 5 ether}(abi.encodeWithSignature("deposit()"));
+        require(ok, "no WETH");
+        vm.stopBroadcast();
+
+        vm.startBroadcast(BANKR_KEY);
+        uint64 pad = BankrLaunchV4.registerOpenPad();
+        LaunchResult memory r = IBankrLauncher(address(BankrLaunchV4.FACTORY))
+            .launch(BankrLaunchV4.params("Community Token", "COMMV", pad, proxy, keccak256("e2e-token-v4")));
+        vm.stopBroadcast();
+        token = r.token;
+        _save();
+    }
+
     /// The launch protections have run out. People buy the token with the index;
     /// some of it ends up with the creator and with a holder who will vote.
     function stage3() external {
         vm.startBroadcast(TRADER_KEY);
-        _approveRouter(BBULL);
+        _approveRouter(QUOTE);
         _approveRouter(token);
-        uint256 indexHeld = IERC20(BBULL).balanceOf(vm.addr(TRADER_KEY));
-        _swap(BBULL, indexHeld / 2);
+        // A Launch v4 token caps a wallet at 2% of the supply for its first day: about 0.24 WETH's worth here.
+        _swap(QUOTE, V4 ? 0.15 ether : IERC20(BBULL).balanceOf(vm.addr(TRADER_KEY)) / 2);
         IERC20(token).transfer(vm.addr(CREATOR_KEY), SEED);
         IERC20(token).transfer(vm.addr(MEMBER_KEY), MEMBER_TOKENS);
         // And somebody sells, so fees accrue in the token as well.
@@ -268,7 +304,7 @@ contract E2ETokenFork is Script, Deployers {
     /// More trading, both ways, now for the DAC's account.
     function stage9() external {
         vm.startBroadcast(TRADER_KEY);
-        _swap(BBULL, IERC20(BBULL).balanceOf(vm.addr(TRADER_KEY)) / 2);
+        _swap(QUOTE, V4 ? 0.05 ether : IERC20(BBULL).balanceOf(vm.addr(TRADER_KEY)) / 2);
         _swap(token, IERC20(token).balanceOf(vm.addr(TRADER_KEY)) / 10);
         vm.stopBroadcast();
     }
@@ -299,48 +335,55 @@ contract E2ETokenFork is Script, Deployers {
         ExistingTokenAssetController treasury = ExistingTokenAssetController(DACCell(dac).getAssetController());
         address member = vm.addr(MEMBER_KEY);
         address agent = vm.addr(AGENT_KEY);
-        bytes32 poolId = DopplerPool.id(_poolKey());
         uint256 vestedSoFar = BnkrFeeProxy(payable(proxy)).vestedForwarded(token);
         uint256 returnedWrapped = IDealCell(dealCell).getReturnedCapital(wrapped);
 
         // The deal ran with locked roles, was closed, and gave the proxy back to its creator.
         require(d.rolesLocked() && IDealCell(dealCell).isClosed(), "deal should be locked and closed");
-        require(uint8(d.status()) == uint8(BnkrTokenDeal.Status.ENDED), "proxy not given back");
+        require(uint8(d.status()) == uint8(BnkrTokenDealBase.Status.ENDED), "proxy not given back");
         require(!BnkrFeeProxy(payable(proxy)).attached(), "the proxy should have come back free of the takeover");
         require(
             BnkrFeeProxy(payable(proxy)).owner() == vm.addr(CREATOR_KEY), "the creator does not own the proxy again"
         );
-        require(FEES.getShares(poolId, proxy) == 0.95e18, "proxy lost the fee share");
+        require(_feeShare() == (V4 ? V4_FEE_SHARE : 0.95e18), "proxy lost the fee share");
         require(d.mainTokenWrapsToken(), "the DAC's main token should wrap the token");
 
         // Fees and vested tokens reached the treasury, the token as main token.
-        require(vestedSoFar > BankrLaunch.VESTED * 30 / 365, "vested tokens not collected");
-        require(returnedWrapped > vestedSoFar, "treasury did not get fees and vesting");
-        require(IDealCell(dealCell).getReturnedCapital(BBULL) > 0, "no index fees returned to the DAC");
+        require(
+            vestedSoFar > (V4 ? BankrLaunchV4.VESTED : BankrLaunch.VESTED) * 30 / 365, "vested tokens not collected"
+        );
+        // A Doppler pool also pays fees in the token, on top of the vesting; a Launch v4 pool pays them in its quote alone.
+        require(
+            V4 ? returnedWrapped >= vestedSoFar : returnedWrapped > vestedSoFar, "treasury did not get fees and vesting"
+        );
+        require(IDealCell(dealCell).getReturnedCapital(QUOTE) > 0, "no quote fees returned to the DAC");
         require(IERC20(token).balanceOf(address(treasury)) == 0, "raw token left in the treasury");
-        require(IERC20(token).balanceOf(deal) + IERC20(BBULL).balanceOf(deal) == 0, "income stuck on the deal");
+        require(IERC20(token).balanceOf(deal) + IERC20(QUOTE).balanceOf(deal) == 0, "income stuck on the deal");
 
         // The holder wrapped two thirds of its tokens to vote and was still paid for all of them.
         require(rewards.epochCount() == 1, "no epoch published");
-        require(
-            rewards.claimed(1, member, token) && rewards.claimed(1, member, BBULL), "holder's allocation not claimed"
-        );
-        require(IERC20(BBULL).balanceOf(member) > 0, "holder received no index tokens");
-        require(IERC20(token).balanceOf(member) > MEMBER_TOKENS - MEMBER_WRAPS, "holder received no tokens");
+        // A Launch v4 pool pays its fees in the quote alone: the holders are paid in that.
+        require(rewards.claimed(1, member, QUOTE), "holder's allocation not claimed");
+        require(IERC20(QUOTE).balanceOf(member) > 0, "holder received no quote tokens");
+        if (!V4) {
+            require(rewards.claimed(1, member, token), "holder's token allocation not claimed");
+            require(IERC20(token).balanceOf(member) > MEMBER_TOKENS - MEMBER_WRAPS, "holder received no tokens");
+        }
         require(WrappedMainToken(wrapped).balanceOf(member) == MEMBER_WRAPS, "holder's wrapped tokens moved");
 
         // The agent was paid out of the treasury, in the DAC's main token.
         require(WrappedMainToken(wrapped).balanceOf(agent) > 0, "agent received no reward");
 
+        console2.log("launched through              ", V4 ? "Bankr Launch v4" : "Doppler");
         console2.log("token                         ", token);
         console2.log("fee proxy                     ", proxy);
         console2.log("community DAC                 ", dac);
         console2.log("token deal                    ", deal);
         console2.log("vested tokens collected       ", vestedSoFar);
         console2.log("main token returned to the DAC", returnedWrapped);
-        console2.log("index tokens returned         ", IDealCell(dealCell).getReturnedCapital(BBULL));
+        console2.log("quote tokens returned         ", IDealCell(dealCell).getReturnedCapital(QUOTE));
         console2.log("treasury, main token          ", treasury.treasuryBalance(wrapped));
-        console2.log("holder paid, index tokens     ", IERC20(BBULL).balanceOf(member));
+        console2.log("holder paid, quote tokens     ", IERC20(QUOTE).balanceOf(member));
         console2.log("holder paid, tokens           ", IERC20(token).balanceOf(member) - (MEMBER_TOKENS - MEMBER_WRAPS));
         console2.log("agent reward, main token      ", WrappedMainToken(wrapped).balanceOf(agent));
         console2.log("proxy back with its creator   ", BnkrFeeProxy(payable(proxy)).owner());
@@ -352,7 +395,14 @@ contract E2ETokenFork is Script, Deployers {
     //////////////////////////////////////////////////////////////*/
 
     function _poolKey() internal view returns (PoolKey memory key) {
-        (,,,,, key,) = FEES.getState(token);
+        if (V4) (, key) = BankrLaunchV4.FACTORY.poolOf(token);
+        else (,,,,, key,) = FEES.getState(token);
+    }
+
+    function _feeShare() internal view returns (uint256) {
+        if (!V4) return FEES.getShares(DopplerPool.id(_poolKey()), proxy);
+        (bytes32 poolId,) = BankrLaunchV4.FACTORY.poolOf(token);
+        return LEDGER.getShares(BankrBuckets.creatorId(poolId), proxy);
     }
 
     function _approveRouter(address asset) internal {
@@ -372,8 +422,30 @@ contract E2ETokenFork is Script, Deployers {
         DACCell(dac).executeDACProposal(id);
     }
 
-    function _dealParams() internal view returns (DealParams memory) {
-        TokenDealConfig memory config = TokenDealConfig({
+    function _dealParams() internal view returns (DealParams memory p) {
+        // The proxy can never be handed to anybody else: it goes back to the
+        // creator when the deal ends. With that, no proposal has to wait.
+        GovernanceTerms memory locked = GovernanceTerms({executionDelay: 0, lockRoles: true});
+        if (!V4) {
+            p = _params(BnkrDealType.BNKR_TOKEN, abi.encode(_dopplerConfig(locked)));
+        } else {
+            TokenV4DealConfig memory c = TokenV4DealConfig({
+                token: token,
+                proxy: proxy,
+                quote: WETH,
+                feeShare: V4_FEE_SHARE,
+                vestingRecipient: address(0),
+                vestingLocked: BankrLaunchV4.VESTED,
+                holderFeeShareBps: 2_000,
+                claimDelay: 1 hours,
+                governance: locked
+            });
+            p = _params(BnkrDealType.BNKR_TOKEN_V4, abi.encode(c));
+        }
+    }
+
+    function _dopplerConfig(GovernanceTerms memory locked) internal view returns (TokenDealConfig memory) {
+        return TokenDealConfig({
             token: token,
             proxy: proxy,
             index: BBULL,
@@ -382,13 +454,13 @@ contract E2ETokenFork is Script, Deployers {
             vestingLocked: BankrLaunch.VESTED,
             holderFeeShareBps: 2_000,
             claimDelay: 1 hours,
-            // The proxy can never be handed to anybody else: it goes back to the
-            // creator when the deal ends. With that, no proposal has to wait.
-            governance: GovernanceTerms({executionDelay: 0, lockRoles: true})
+            governance: locked
         });
+    }
 
+    function _params(bytes4 kind, bytes memory config) internal view returns (DealParams memory) {
         return DealParams({
-            dealKind: BnkrDealType.BNKR_TOKEN,
+            dealKind: kind,
             name: "COMME income",
             description: "The token's trading fees and vested allocation, governed by its holders",
             linkHash: "",
@@ -404,7 +476,7 @@ contract E2ETokenFork is Script, Deployers {
             approveDeadline: block.timestamp + 7 days,
             evaluationDeadline: block.timestamp + 60 days,
             dealDeadline: block.timestamp + 365 days,
-            dealConfig: abi.encode(config),
+            dealConfig: config,
             evaluatorSelector: BnkrEvaluatorType.TIME_UNLOCK,
             evaluatorConfig: abi.encode(
                 // The deal's roles are locked: its evaluator says when it ends.

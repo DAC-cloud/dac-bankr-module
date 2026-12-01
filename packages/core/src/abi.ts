@@ -109,6 +109,7 @@ export const tokenDealAbi = parseAbi([
   "function token() view returns (address)",
   "function proxy() view returns (address)",
   "function index() view returns (address)",
+  "function quote() view returns (address)",
   "function feeShare() view returns (uint256)",
   "function vestingRecipient() view returns (address)",
   "function vestingLocked() view returns (uint256)",
@@ -137,6 +138,12 @@ export const feeProxyAbi = parseAbi([
   "function MODULE() view returns (address)",
   "function vestedForwarded(address token) view returns (uint256)",
   "function vestingCover(address token, address recipient) view returns (uint256 locked, uint256 allowance, uint256 pullable)",
+  "struct PoolKey { address currency0; address currency1; uint24 fee; int24 tickSpacing; address hooks; }",
+  "function launchOf(address token) view returns (uint8 kind, bytes32 poolId, PoolKey key)",
+  "function feeShareOf(address token) view returns (uint256)",
+  "function vestingOf(address token, address holder) view returns (uint256 total, uint256 released, uint256 available)",
+  "function LAUNCHES() view returns (address)",
+  "function LEDGER() view returns (address)",
   "function allow(address dac)",
   "function transferOwnership(address to)",
   "function collect(address token) returns (address quote, uint256 quoteFees, uint256 tokenFees, uint256 vested)",
@@ -161,6 +168,33 @@ export const dopplerFeesAbi = parseAbi([
   "function getShares(bytes32 poolId, address beneficiary) view returns (uint256)",
   "function updateBeneficiary(bytes32 poolId, address newBeneficiary)",
   "function collectFees(bytes32 poolId) returns (uint128 fees0, uint128 fees1)",
+]);
+
+/** Bankr's own launch factory (Launch v4, the Launch SDK's `bankr_v4`): which pool and escrow a token has. */
+export const bankrLaunchFactoryAbi = parseAbi([
+  "struct PoolKey { address currency0; address currency1; uint24 fee; int24 tickSpacing; address hooks; }",
+  "function poolOf(address token) view returns (bytes32 poolId, PoolKey key)",
+  "function vestingEscrowOf(address token) view returns (address)",
+  "function launcherOf(address token) view returns (address)",
+  "function isSuite(address account) view returns (bool)",
+]);
+
+/** Bankr's fee ledger (Launch v4): fee rights per pool, in buckets. Its payout names are Doppler's. */
+export const bankrLedgerAbi = parseAbi([
+  "function getShares(bytes32 bucketId, address beneficiary) view returns (uint256)",
+  "function claimable(bytes32 bucketId, address beneficiary) view returns (uint256, uint256)",
+  "function updateBeneficiary(bytes32 bucketId, address newBeneficiary)",
+  "function claimRestricted(address account) view returns (bool)",
+  "function ctoEligible(bytes32 bucketId) view returns (bool)",
+]);
+
+/** The escrow that holds a Launch v4 token's vested allocations. */
+export const bankrEscrowAbi = parseAbi([
+  "function vestingStart() view returns (uint256)",
+  "function getScheduleIdsOf(address beneficiary) view returns (uint256[])",
+  "function scheduleOf(uint256 scheduleId) view returns (address beneficiary, uint256 total, uint256 released, uint64 cliff, uint64 duration, bool push)",
+  "function computeAvailableVestedAmount(address beneficiary) view returns (uint256)",
+  "function release(uint256 amount)",
 ]);
 
 /** A token launched through Doppler: its built-in vesting. */

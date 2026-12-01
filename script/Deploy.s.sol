@@ -47,6 +47,7 @@ contract Deploy is Script, Deployers {
         console2.log("index deal impl    ", m.indexDealImpl);
         console2.log("manager deal impl  ", m.managerDealImpl);
         console2.log("token deal impl    ", m.tokenDealImpl);
+        console2.log("token v4 deal impl ", m.tokenV4DealImpl);
 
         string memory o = "deployment";
         vm.serializeAddress(o, "coreModule", coreModule);
@@ -56,6 +57,7 @@ contract Deploy is Script, Deployers {
         vm.serializeAddress(o, "evaluatorFactory", address(m.evaluatorFactory));
         vm.serializeAddress(o, "indexDealImpl", m.indexDealImpl);
         vm.serializeAddress(o, "managerDealImpl", m.managerDealImpl);
-        vm.writeJson(vm.serializeAddress(o, "tokenDealImpl", m.tokenDealImpl), vm.envOr("DEPLOYMENT_FILE", OUT));
+        vm.serializeAddress(o, "tokenDealImpl", m.tokenDealImpl);
+        vm.writeJson(vm.serializeAddress(o, "tokenV4DealImpl", m.tokenV4DealImpl), vm.envOr("DEPLOYMENT_FILE", OUT));
     }
 }

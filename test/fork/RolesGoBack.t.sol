@@ -21,6 +21,7 @@ import {TokenDealConfig} from "../../src/BnkrIndexTypes.sol";
 import {BnkrIndexDealBase} from "../../src/deals/BnkrIndexDealBase.sol";
 import {BnkrIndexManagerDeal} from "../../src/deals/BnkrIndexManagerDeal.sol";
 import {BnkrTokenDeal} from "../../src/deals/BnkrTokenDeal.sol";
+import {BnkrTokenDealBase} from "../../src/deals/BnkrTokenDealBase.sol";
 import {BnkrFeeProxy} from "../../src/token/BnkrFeeProxy.sol";
 import {IDopplerToken} from "../../script/common/BankrLaunch.sol";
 import {TokenFixture} from "./TokenFixture.sol";
@@ -441,7 +442,7 @@ contract ProxyGoesBackTest is TokenFixture {
         // The second deal runs its course and ends.
         _close(second);
         secondDeal.reclaim();
-        assertEq(uint8(secondDeal.status()), uint8(BnkrTokenDeal.Status.ENDED));
+        assertEq(uint8(secondDeal.status()), uint8(BnkrTokenDealBase.Status.ENDED));
         assertEq(proxy.owner(), first.dealAddr);
         assertTrue(proxy.attached(), "still taken over");
 

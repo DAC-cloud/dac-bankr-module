@@ -687,11 +687,13 @@ contract IndexEvaluatorsTest is Test {
             address(1),
             address(2),
             address(3),
+            address(7),
             address(4),
             address(new BnkrIndexEvaluatorFactory(address(bankr))),
             core,
             address(5),
-            address(6)
+            address(6),
+            address(8)
         );
         address self = address(module);
 

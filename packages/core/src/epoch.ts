@@ -10,7 +10,7 @@ import {
   type Hex,
   type PublicClient,
 } from "viem";
-import { assetControllerAbi, dacAbi, dealAbi, poolAbi, rewardsAbi, tokenDealAbi } from "./abi.ts";
+import { assetControllerAbi, bankrLaunchFactoryAbi, dacAbi, dealAbi, poolAbi, rewardsAbi, tokenDealAbi } from "./abi.ts";
 import { BASE_MAINNET, DEAD_ADDRESS, ZERO_ADDRESS } from "./addresses.ts";
 import { buildTree, packTree, packedRoot } from "./merkle.ts";
 import { mergeTransfers, transferEvent, type Transfer } from "./transfers.ts";
@@ -77,8 +77,8 @@ export interface BuildEpochInput {
 
 /**
  * Addresses that are never holders of an index: burns, the index itself, its
- * manager, Bankr's plumbing, and Doppler's contracts, which hold the index for
- * others once a token is paired with it.
+ * manager, Bankr's plumbing, and the launch contracts (Doppler's, Bankr's own),
+ * which hold the index for others once a token is paired with it.
  */
 export function defaultExclusions(index: Address, deal: Address, rewards: Address): Address[] {
   const list: Address[] = [
@@ -92,14 +92,19 @@ export function defaultExclusions(index: Address, deal: Address, rewards: Addres
     BASE_MAINNET.dopplerFees,
     BASE_MAINNET.dopplerAirlock,
     BASE_MAINNET.dopplerRehypeHook,
+    BASE_MAINNET.bankrLaunchFactory,
+    BASE_MAINNET.bankrLedger,
+    BASE_MAINNET.bankrLaunchHook,
+    BASE_MAINNET.bankrLocker,
   ];
   return [...new Set(list.map((a) => getAddress(a)))];
 }
 
 /**
- * The same for a token paired with an index. The token contract holds the
- * unvested allocation, the pool manager the liquidity, Doppler's contracts the
- * fees in transit; the DAC's treasury and the wrapper hold tokens for others.
+ * The same for a Bankr token. The token contract (Doppler) or a launch's escrow
+ * (Launch v4, found on the chain) holds the unvested allocation, the pool
+ * manager the liquidity, the launch contracts the fees in transit; the DAC's
+ * treasury and the wrapper hold tokens for others.
  */
 export function tokenExclusions(scope: {
   token: Address;
@@ -123,6 +128,10 @@ export function tokenExclusions(scope: {
     BASE_MAINNET.dopplerFees,
     BASE_MAINNET.dopplerAirlock,
     BASE_MAINNET.dopplerRehypeHook,
+    BASE_MAINNET.bankrLaunchFactory,
+    BASE_MAINNET.bankrLedger,
+    BASE_MAINNET.bankrLaunchHook,
+    BASE_MAINNET.bankrLocker,
   ];
   if (scope.wrapped) list.push(scope.wrapped);
   return [...new Set(list.map((a) => getAddress(a)))];
@@ -196,6 +205,8 @@ export async function holderScope(
 export const LOOKED_AT_FROM = 10_000n;
 
 const PROBE_CHUNK = 300;
+/** Questions asked of each account looked at. */
+const PROBES = 4;
 
 /**
  * Accounts that hold the token for others, found on the chain itself:
@@ -205,7 +216,10 @@ const PROBE_CHUNK = 300;
  *   What such a pool holds belongs to its liquidity providers, and a payout
  *   sent to it is lost to everybody or taken by whoever comes first;
  * - a contract of the deal's own DAC, by its asset controller's word: its
- *   deals, their rewards contracts, its treasury.
+ *   deals, their rewards contracts, its treasury;
+ * - a contract of Bankr's own launches, by its launch factory's word
+ *   (`isSuite`): a launch's vesting escrow, its holder rewards distributor,
+ *   the buyback, the tokens it launched. Before the factory existed nothing is.
  *
  * Read at the epoch's last block, for every account with at least one part in
  * ten thousand of the epoch's weight under the deal's fixed rules, so that
@@ -232,6 +246,7 @@ export async function contractExclusions(
           { address: account, abi: poolAbi, functionName: "token0" },
           { address: account, abi: poolAbi, functionName: "token1" },
           { address: controller, abi: assetControllerAbi, functionName: "isControlledAddress", args: [account] },
+          { address: BASE_MAINNET.bankrLaunchFactory, abi: bankrLaunchFactoryAbi, functionName: "isSuite", args: [account] },
         ] as const,
     );
     let answers: unknown[];
@@ -250,9 +265,9 @@ export async function contractExclusions(
       );
     }
     chunk.forEach((account, n) => {
-      const [token0, token1, controlled] = answers.slice(n * 3, n * 3 + 3);
+      const [token0, token1, controlled, bankrs] = answers.slice(n * PROBES, n * PROBES + PROBES);
       const names = (value: unknown) => typeof value === "string" && isAddress(value) && tokens.has(getAddress(value));
-      if (names(token0) || names(token1) || controlled === true) found.push(account);
+      if (names(token0) || names(token1) || controlled === true || bankrs === true) found.push(account);
     });
   }
   return found;

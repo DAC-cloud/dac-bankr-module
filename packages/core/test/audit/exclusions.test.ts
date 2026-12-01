@@ -184,4 +184,24 @@ describe("the DAC's own contracts are not holders, whichever of its deals they b
     expect(file.excluded).toContain(DEAL);
     expect((await verify(file, chain.client(), chain.loadTransfers, { rewards: REWARDS })).matches).toBe(true);
   });
+
+  it("leaves out what Bankr's launch factory calls its own: a Launch v4 token's vesting escrow holds the unvested allocation", async () => {
+    const ESCROW = getAddress("0x00000000000000000000000000000000000e5c70");
+    const chain = new FakeChain("token", TOKEN)
+      .move(TOKEN, 50, ZERO, ALICE, 100n)
+      .move(TOKEN, 51, ZERO, BOB, 100n)
+      .move(TOKEN, 52, ZERO, ESCROW, 15_000n);
+    chain.bankrSuite.add(ESCROW);
+
+    const file = await buildEpoch({
+      client: chain.client(),
+      rewards: REWARDS,
+      loadTransfers: chain.loadTransfers,
+      totals: [{ token: USDC, total: 1_000n }],
+      toBlock: 199n,
+    });
+    expect(paid(file)).toEqual({ [ALICE]: "500", [BOB]: "500" });
+    expect(file.excluded).toContain(ESCROW);
+    expect((await verify(file, chain.client(), chain.loadTransfers, { rewards: REWARDS })).matches).toBe(true);
+  });
 });

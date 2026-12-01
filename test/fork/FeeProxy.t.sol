@@ -223,11 +223,13 @@ contract FeeProxyTest is TokenFixture {
             module.indexDealImpl(),
             module.managerDealImpl(),
             module.tokenDealImpl(),
+            module.tokenV4DealImpl(),
             address(proposalFactory),
             address(module.evaluatorFactory()),
             address(coreModule),
             address(USDC),
-            address(FEES)
+            address(FEES),
+            address(module.bankrLaunchFactory())
         );
         vm.prank(creator);
         BnkrFeeProxy other = BnkrFeeProxy(payable(otherModule.createFeeProxy()));

@@ -10,11 +10,12 @@ import {IDealManagerAdapter} from "dac-cloud/kernel/interfaces/IDealManagerAdapt
 import {DealState} from "dac-cloud/kernel/interfaces/Structs.sol";
 import {PoolKey} from "../bankr/IBankr.sol";
 import {IDopplerFees, IDopplerToken, DopplerPool} from "../bankr/IDoppler.sol";
+import {IBankrLaunchFactory, IBankrFeeLedger, IBankrVestingEscrow, BankrBuckets} from "../bankr/IBankrLaunch.sol";
 
 /// @title BnkrFeeProxy
 /// @notice Stands in for a DAC that does not exist yet when a token launches.
 ///
-///         A Bankr launch names one address that earns the creator's trading
+///         A Bankr launch names the address that earns the creator's trading
 ///         fees and receives the vested allocation, and the vesting can never
 ///         be moved to another address afterwards. A community's DAC, however,
 ///         is created on a token that is already live. So the creator deploys
@@ -32,15 +33,30 @@ import {IDopplerFees, IDopplerToken, DopplerPool} from "../bankr/IDoppler.sol";
 ///              back to the previous owner when the deal ends.
 ///
 ///         For a token that was launched to somebody's own account, the fee
-///         rights can be moved here (Doppler's `updateBeneficiary`), and the
-///         vested tokens can be passed on by a token allowance: see `pullVested`.
+///         rights can be moved here (`updateBeneficiary`, on Doppler's fee
+///         contract or on Bankr's fee ledger), and the vested tokens can be
+///         passed on by a token allowance: see `pullVested`.
+///
+///         Bankr has launched through two sets of contracts, and one proxy
+///         serves a token of either: Doppler's, until the end of November
+///         2026, and Bankr's own ("Launch v4", IBankrLaunch.sol) since. Which
+///         one a token belongs to is read from the chain, token by token.
 contract BnkrFeeProxy is ReentrancyGuard {
     using SafeERC20 for IERC20;
 
     /// The overload of a Doppler token's `computeAvailableVestedAmount` that takes a schedule id.
     bytes4 internal constant AVAILABLE_VESTED = bytes4(keccak256("computeAvailableVestedAmount(address,uint256)"));
+    /// Gas for asking a token whether it is a Doppler token with vesting. A
+    /// Doppler token answers in a few thousand. Any other contract is asked
+    /// too (a pool's quote, a token sent to the proxy), and a failed static
+    /// call spends everything it was given: WETH's fallback, which deposits,
+    /// would otherwise burn nearly the whole transaction's gas.
+    uint256 internal constant VESTING_PROBE_GAS = 50_000;
 
     IDopplerFees public immutable FEES;
+    /// Bankr's own launch factory, and its fee ledger. Zero on a chain without them.
+    IBankrLaunchFactory public immutable LAUNCHES;
+    IBankrFeeLedger public immutable LEDGER;
     /// The module factory that created this proxy. Only its deals may attach.
     address public immutable MODULE;
 
@@ -73,15 +89,30 @@ contract BnkrFeeProxy is ReentrancyGuard {
     error PaymentFailed();
     error InvalidOwner();
 
-    constructor(IDopplerFees fees, address creator) {
+    constructor(IDopplerFees fees, IBankrLaunchFactory launches, address creator) {
         require(creator != address(0), ZeroAddress());
         FEES = fees;
         MODULE = msg.sender;
         owner = creator;
         emit OwnershipTransferred(address(0), creator);
+
+        IBankrFeeLedger ledger;
+        if (address(launches).code.length != 0) {
+            ledger = IBankrFeeLedger(launches.ledger());
+            // Bankr names a contract as a launch's fee recipient only once it
+            // has restricted its claims: then nobody but the proxy itself has
+            // its fees paid out, which is how a deal wants it anyway (see
+            // `ownerOnceAttached`). The proxy collects for itself, so it never
+            // needs a claim operator.
+            ledger.setClaimRestricted(true);
+        } else {
+            launches = IBankrLaunchFactory(address(0));
+        }
+        LAUNCHES = launches;
+        LEDGER = ledger;
     }
 
-    /// Doppler pays fees of a pool quoted in ETH as plain ETH.
+    /// Fees of a pool quoted in ETH are paid as plain ETH.
     receive() external payable {}
 
     modifier onlyOwner() {
@@ -184,17 +215,12 @@ contract BnkrFeeProxy is ReentrancyGuard {
         ownerOnceAttached
         returns (address quote, uint256 quoteFees, uint256 tokenFees, uint256 vested)
     {
-        (,,,,, PoolKey memory key,) = FEES.getState(token);
-        require(key.hooks != address(0), UnknownToken());
-        quote = key.currency0 == token ? key.currency1 : key.currency0;
-
-        // Pays this proxy its share of the fees. Doppler stops paying a pool
-        // that has left the locked state; what has vested must get through all
-        // the same.
-        try FEES.collectFees(DopplerPool.id(key)) {}
-        catch {
-            emit FeesNotCollected(token);
-        }
+        // Pays this proxy its share of the fees. A collection that fails (Doppler
+        // stops paying a pool that has left the locked state) must not hold up
+        // what has vested.
+        bool collected;
+        (quote, collected) = _collectFees(token);
+        if (!collected) emit FeesNotCollected(token);
 
         // Whatever the proxy holds of the token beyond the vested part is fees.
         (tokenFees, vested) = _payOut(token);
@@ -222,13 +248,18 @@ contract BnkrFeeProxy is ReentrancyGuard {
         ownerOnceAttached
         returns (uint256 amount)
     {
-        IDopplerToken t = IDopplerToken(token);
-        if (t.computeAvailableVestedAmount(recipient, 0) > 0) t.releaseFor(recipient, 0, 0);
+        // A Doppler token releases to the recipient at anybody's call. Bankr's
+        // escrow lets only the recipient release its own: until it does, its
+        // vested tokens stay where they are, and nothing here can move them.
+        if (address(_escrowOf(token)) == address(0)) {
+            (,, uint256 available) = vestingOf(token, recipient);
+            if (available > 0) IDopplerToken(token).releaseFor(recipient, 0, 0);
+        }
 
         (, uint256 allowance, uint256 pullable) = vestingCover(token, recipient);
         // More than the whole allocation was never committed; refuse rather than
         // reach into the account's other holdings.
-        (uint256 total,) = t.vestingOf(recipient, 0);
+        (uint256 total,,) = vestingOf(token, recipient);
         require(allowance <= total, AllowanceTooLarge());
 
         amount = pullable;
@@ -247,13 +278,117 @@ contract BnkrFeeProxy is ReentrancyGuard {
         view
         returns (uint256 locked, uint256 allowance, uint256 pullable)
     {
-        (uint256 total, uint256 released) = IDopplerToken(token).vestingOf(recipient, 0);
+        (uint256 total, uint256 released,) = vestingOf(token, recipient);
         locked = total - released;
         allowance = IERC20(token).allowance(recipient, address(this));
         if (allowance > locked) {
             pullable = allowance - locked;
             uint256 held = IERC20(token).balanceOf(recipient);
             if (held < pullable) pullable = held;
+        }
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                        WHICH LAUNCH A TOKEN IS OF
+    //////////////////////////////////////////////////////////////*/
+
+    /// Launch kinds, as `launchOf` reports them.
+    uint8 public constant LAUNCH_NONE = 0;
+    uint8 public constant LAUNCH_DOPPLER = 1;
+    uint8 public constant LAUNCH_BANKR = 2;
+
+    /// @notice Where `token` was launched: Doppler or Bankr's own contracts,
+    ///         and its pool.
+    function launchOf(address token) public view returns (uint8 kind, bytes32 poolId, PoolKey memory key) {
+        (,,,,, key,) = FEES.getState(token);
+        if (key.hooks != address(0)) return (LAUNCH_DOPPLER, DopplerPool.id(key), key);
+        if (address(LAUNCHES) != address(0)) {
+            (poolId, key) = LAUNCHES.poolOf(token);
+            if (key.hooks != address(0)) return (LAUNCH_BANKR, poolId, key);
+        }
+        return (LAUNCH_NONE, bytes32(0), key);
+    }
+
+    /// @notice The share of `token`'s creator fees this proxy holds; 1e18 is all
+    ///         of them. On Doppler that is the share of the pool fee (a Bankr
+    ///         creator's was 0.95e18); on Bankr's ledger it is the share of the
+    ///         creators' bucket, which the launch splits between its fee
+    ///         recipients, its launchpad's payees, its holders and auto-LP.
+    function feeShareOf(address token) external view returns (uint256) {
+        (uint8 kind, bytes32 poolId,) = launchOf(token);
+        if (kind == LAUNCH_DOPPLER) return FEES.getShares(poolId, address(this));
+        if (kind == LAUNCH_BANKR) return LEDGER.getShares(BankrBuckets.creatorId(poolId), address(this));
+        return 0;
+    }
+
+    /// @notice A holder's vested allocation of `token`, wherever the launch keeps it.
+    /// @return total all of it
+    /// @return released what has left the vesting already
+    /// @return available what has vested and could be released now
+    function vestingOf(address token, address holder)
+        public
+        view
+        returns (uint256 total, uint256 released, uint256 available)
+    {
+        IBankrVestingEscrow escrow = _escrowOf(token);
+        if (address(escrow) != address(0)) {
+            uint256[] memory ids = escrow.getScheduleIdsOf(holder);
+            for (uint256 i = 0; i < ids.length; i++) {
+                (, uint256 t, uint256 r,,, bool push) = escrow.scheduleOf(ids[i]);
+                // A push schedule pays out by itself, at anybody's call: never a creator's.
+                if (push) continue;
+                total += t;
+                released += r;
+            }
+            available = escrow.computeAvailableVestedAmount(holder);
+            return (total, released, available);
+        }
+        // A Doppler token keeps its one schedule (id 0) itself. A token that
+        // knows nothing of vesting has none, and cannot fail the call.
+        (bool ok, bytes memory answer) =
+            token.staticcall{gas: VESTING_PROBE_GAS}(abi.encodeWithSelector(AVAILABLE_VESTED, holder, uint256(0)));
+        if (!ok || answer.length != 32) return (0, 0, 0);
+        available = abi.decode(answer, (uint256));
+        (total, released) = IDopplerToken(token).vestingOf(holder, 0);
+    }
+
+    function _escrowOf(address token) internal view returns (IBankrVestingEscrow) {
+        if (address(LAUNCHES) == address(0)) return IBankrVestingEscrow(address(0));
+        return IBankrVestingEscrow(LAUNCHES.vestingEscrowOf(token));
+    }
+
+    /// @dev Has the launch pay this proxy its fees. Returns the pool's other
+    ///      currency, and whether anything was asked for and paid.
+    function _collectFees(address token) internal returns (address quote, bool collected) {
+        (uint8 kind, bytes32 poolId, PoolKey memory key) = launchOf(token);
+        require(kind != LAUNCH_NONE, UnknownToken());
+        quote = key.currency0 == token ? key.currency1 : key.currency0;
+
+        if (kind == LAUNCH_DOPPLER) {
+            try FEES.collectFees(poolId) {
+                collected = true;
+            } catch {}
+            return (quote, collected);
+        }
+
+        // The creators' bucket, and the early-trading surplus where the
+        // launchpad splits it: each only if this proxy has a share in it.
+        collected = _collectBucket(BankrBuckets.creatorId(poolId));
+        _collectBucket(BankrBuckets.decayId(poolId));
+        // What the ledger credited outside a bucket waits as a balance.
+        address[] memory currencies = new address[](2);
+        (currencies[0], currencies[1]) = (key.currency0, key.currency1);
+        if (LEDGER.balances(address(this), currencies[0]) | LEDGER.balances(address(this), currencies[1]) != 0) {
+            try LEDGER.withdraw(new bytes32[](0), currencies) {} catch {}
+        }
+    }
+
+    function _collectBucket(bytes32 bucketId) internal returns (bool) {
+        if (LEDGER.getShares(bucketId, address(this)) == 0) return false;
+        try LEDGER.collectFees(bucketId) {
+            return true;
+        } catch {
+            return false;
         }
     }
 
@@ -272,20 +407,20 @@ contract BnkrFeeProxy is ReentrancyGuard {
         other = sent - vested;
     }
 
-    /// @dev Anybody can make a token release to this proxy at any moment, so
-    ///      "vested" is read from the token's own ledger, never from what
-    ///      happens to be releasable during this call. Bankr launches have one
-    ///      vesting schedule, with id 0.
+    /// @dev Anybody can make a Doppler token release to this proxy at any
+    ///      moment, so "vested" is read from the launch's own ledger, never from
+    ///      what happens to be releasable during this call.
     function _releaseVested(address token) internal returns (uint256 vested) {
-        // A quote can be any token, and most know nothing of vesting. Asked
-        // this way, a token that has no answer cannot fail the collection.
-        (bool ok, bytes memory answer) =
-            token.staticcall(abi.encodeWithSelector(AVAILABLE_VESTED, address(this), uint256(0)));
-        if (!ok || answer.length != 32) return 0;
-
-        IDopplerToken t = IDopplerToken(token);
-        if (abi.decode(answer, (uint256)) > 0) t.releaseFor(address(this), 0, 0);
-        (, uint256 released) = t.vestingOf(address(this), 0);
+        // A quote can be any token, and most know nothing of vesting: it has
+        // none here, and cannot fail the collection.
+        (uint256 total, uint256 released, uint256 available) = vestingOf(token, address(this));
+        if (total == 0) return 0;
+        if (available > 0) {
+            IBankrVestingEscrow escrow = _escrowOf(token);
+            if (address(escrow) != address(0)) escrow.release(available);
+            else IDopplerToken(token).releaseFor(address(this), 0, 0);
+            released += available;
+        }
         uint256 forwarded = vestedForwarded[token];
         if (released > forwarded) {
             vested = released - forwarded;

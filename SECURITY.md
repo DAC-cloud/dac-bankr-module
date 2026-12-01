@@ -3,7 +3,8 @@
 ## Status
 
 This code has not been audited. It has unit tests, fork tests against the live
-Bankr and Doppler contracts on Base, and two end-to-end runs on a local fork.
+Bankr and Doppler contracts on Base (Bankr's Launch v4 contracts among them), and
+end-to-end runs on a local fork.
 Treat it accordingly.
 
 ## Reporting a vulnerability
@@ -28,7 +29,11 @@ contracts are bound at deployment to fixed addresses and trust them as deployed:
 - **Bankr's index contracts** (factory, rebalancer, fee splitter, hook, lens)
   and **Uniswap's** Universal Router and Permit2.
 - **Doppler's** pool initializer and token implementation, through which Bankr
-  launches tokens.
+  launched tokens until the end of November 2026.
+- **Bankr's Launch v4 contracts** (launch factory, fee ledger, vesting escrow),
+  through which it launches them since. Bankr's owner keys over these can
+  change fees and settings for future launches; the module reads the ones a
+  launch was bound to.
 
 If one of these is upgraded or misbehaves, the deals built on it are affected.
 
@@ -147,7 +152,18 @@ If one of these is upgraded or misbehaves, the deals built on it are affected.
   reach the DAC only while that account keeps its allowance in place and does
   not move released tokens away first. Whatever it does, the deal's fees keep
   flowing; only the vested tokens can stop.
-- **The token deal checks the pool, not the launch.** It requires a locked
+- **A Launch v4 token's vesting comes by allowance only once released.** For
+  a token launched to somebody's own account through Launch v4, Bankr's escrow
+  lets only that account release its vest. The proxy passes on what was
+  released and is still covered by the allowance: the account decides when,
+  and whether, the vested tokens reach the DAC. Launching to a proxy avoids it.
+- **A takeover-eligible launch is refused, as Bankr reports it.** A Launch v4
+  launch can allow a community takeover, by which Bankr's takeover authority
+  moves the creators' fees elsewhere. The v4 token deal reads the ledger's
+  `ctoEligible` for the token's creators' bucket when it is proposed and when it
+  is approved, and refuses the token if it is set. The ledger sets it when the
+  launch is made and has no function that changes it; the deal trusts that.
+- **The Doppler token deal checks the pool, not the launch.** It requires a locked
   Doppler pool quoted in a Bankr index, and one vesting schedule (id 0), as
   Bankr's launches have. A token launched some other way can be configured so
   that its pool leaves the locked state later; Doppler then stops paying fees.

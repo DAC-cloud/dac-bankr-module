@@ -139,6 +139,7 @@ export const knownErrorsAbi = parseAbi([
   "error SafeCastOverflowedUintDowncast(uint8 bits, uint256 value)",
   "error SafeERC20FailedOperation(address token)",
   "error SponsorshipNotAuthorized()",
+  "error TakeoverAllowed()",
   "error TrancheAlreadySettled()",
   "error TrancheNotExists()",
   "error TransferFailed()",
@@ -174,6 +175,10 @@ const HINTS: Record<string, string> = {
   DealIsClosed:
     "the deal is closed. A deal of this module takes no new proposal after that, until the DAC appoints a liquidator for it; the DAC runs it by message meanwhile",
   InvalidToken: "the token cannot be used here. A deal that manages an index never takes a tranche in the index's own token",
+  TakeoverAllowed:
+    "the token's launch allows a community takeover: Bankr can move its creators' fees to somebody else, so no token deal takes it. The DAC can still hold the token itself, as its wrapped main token",
+  PairMismatch:
+    "the token's pool is not what the deal's terms say: a token deal wants a Doppler launch paired with the named index, a Launch v4 deal a token Bankr's factory launched, quoted in the named token (or any, with zero)",
 };
 
 /** The revert data somewhere inside an error a client library threw. */

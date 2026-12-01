@@ -8,6 +8,9 @@ import {
   computeWeights,
   DAC_CLOUD_BUILDER_CODE,
   DAC_MESSAGE,
+  bankrBuckets,
+  bankrEscrowAbi,
+  bankrLedgerAbi,
   dopplerFeesAbi,
   holderScope,
   DELAYED_PROPOSALS,
@@ -16,6 +19,9 @@ import {
   PROPOSAL,
   proposals,
   readBuilderCodes,
+  readTokenPool,
+  readVesting,
+  releaseTransaction,
   recomputeEpoch,
   tokenExclusions,
   type Transfer,
@@ -279,5 +285,93 @@ describe("commitTransactions", () => {
   it("asks for nothing the account does not have", async () => {
     const { transactions } = await commitTransactions(client(0n, 0n, 0n), { token: TOKEN, proxy: PROXY, recipient: RECIPIENT });
     expect(transactions).toHaveLength(0);
+  });
+});
+
+describe("a token Bankr launched through its own contracts (Launch v4)", () => {
+  const RECIPIENT = getAddress("0xa384b2Eb96e10ada169291cD04Ee6A157781146a");
+  const WETH = getAddress(BASE_MAINNET.weth);
+  const V4 = getAddress("0x939e05d51fc836778f670a8aa9c66b70c250dead");
+  const ESCROW = getAddress("0x00000000000000000000000000000000000e5c70");
+  const POOL_ID = "0x2b12abb66d224ef9093e0264264ce58b6557ee41ce381c40a5db2c79c5c42e0b" as const;
+  const KEY = { currency0: WETH, currency1: V4, fee: 8388608, tickSpacing: 200, hooks: getAddress(BASE_MAINNET.bankrLaunchHook) };
+  const { creator, decay } = bankrBuckets(POOL_ID);
+
+  function client(o: { takeover?: boolean; creatorShare?: bigint; decayShare?: bigint; available?: bigint } = {}): PublicClient {
+    return {
+      getChainId: async () => 8453,
+      getCode: async () => "0x60",
+      readContract: async ({ functionName, args }: { functionName: string; args?: unknown[] }) => {
+        switch (functionName) {
+          case "getState": // Doppler does not know it
+            return [ZERO, 0n, ZERO, "0x", 0, { currency0: ZERO, currency1: ZERO, fee: 0, tickSpacing: 0, hooks: ZERO }, 0];
+          case "poolOf":
+            return [POOL_ID, KEY];
+          case "vestingEscrowOf":
+            return ESCROW;
+          case "ctoEligible":
+            return o.takeover ?? false;
+          case "getShares":
+            return args![0] === creator ? (o.creatorShare ?? 5_833n * 10n ** 14n) : (o.decayShare ?? 0n);
+          case "getScheduleIdsOf":
+            return [0n, 1n];
+          case "scheduleOf":
+            // The creator's pull schedule, and a push schedule to the holders that is no part of it.
+            return args![0] === 0n ? [RECIPIENT, 15_000n, 1_000n, 2_592_000n, 31_536_000n, false] : [RECIPIENT, 7_000n, 0n, 0n, 1n, true];
+          case "computeAvailableVestedAmount":
+            return o.available ?? 0n;
+          case "vestingStart":
+            return 1_796_000_000n;
+          default:
+            throw new Error(`unexpected read ${functionName}`);
+        }
+      },
+    } as unknown as PublicClient;
+  }
+
+  it("is read from Bankr's factory when Doppler does not know it", async () => {
+    const pool = await readTokenPool(client(), V4);
+    expect(pool.kind).toBe("bankr");
+    expect(pool.quote).toBe(WETH);
+    expect(pool.feeBucket).toBe(creator);
+    expect(pool.escrow).toBe(ESCROW);
+    expect(pool.locked).toBe(true);
+    expect(pool.takeover).toBe(false);
+  });
+
+  it("counts the creator's pull schedules in the escrow, not the holders' push ones", async () => {
+    const c = client({ available: 300n });
+    const v = await readVesting(c, await readTokenPool(c, V4), RECIPIENT);
+    expect([v.total, v.released, v.locked, v.available]).toEqual([15_000n, 1_000n, 14_000n, 300n]);
+    expect(v.cliffAt).toBe(1_796_000_000 + 2_592_000);
+  });
+
+  it("moves both fee buckets on the ledger and approves what is still locked", async () => {
+    const { transactions, kind } = await commitTransactions(client({ decayShare: 10n ** 17n }), { token: V4, proxy: PROXY, recipient: RECIPIENT });
+    expect(kind).toBe("bankr");
+    expect(transactions).toHaveLength(3);
+    for (const [n, bucket] of [creator, decay].entries()) {
+      expect(transactions[n]!.to).toBe(BASE_MAINNET.bankrLedger);
+      const move = decodeFunctionData({ abi: bankrLedgerAbi, data: transactions[n]!.data });
+      expect(move.functionName).toBe("updateBeneficiary");
+      expect(move.args).toEqual([bucket, getAddress(PROXY)]);
+    }
+    const approve = decodeFunctionData({ abi: erc20Abi, data: transactions[2]!.data });
+    expect(approve.args).toEqual([getAddress(PROXY), 14_000n]);
+    expect(transactions[2]!.description).toMatch(/only this account can release/);
+  });
+
+  it("commits nothing of a token whose launch allows a community takeover", async () => {
+    await expect(commitTransactions(client({ takeover: true }), { token: V4, proxy: PROXY, recipient: RECIPIENT })).rejects.toThrow(/community takeover/);
+  });
+
+  it("releases what has vested from the escrow, for the account to send", async () => {
+    const { transaction, available } = await releaseTransaction(client({ available: 300n }), { token: V4, recipient: RECIPIENT });
+    expect(available).toBe(300n);
+    expect(transaction!.to).toBe(ESCROW);
+    const call = decodeFunctionData({ abi: bankrEscrowAbi, data: transaction!.data });
+    expect(call.functionName).toBe("release");
+    expect(call.args).toEqual([300n]);
+    expect((await releaseTransaction(client(), { token: V4, recipient: RECIPIENT })).transaction).toBeUndefined();
   });
 });

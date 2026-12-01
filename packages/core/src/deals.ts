@@ -16,6 +16,8 @@ export const DEAL_KIND = {
   manager: toFunctionSelector("createBnkrIndexManagerDeal()"),
   /** Takes over a Bankr token's creator income through a fee proxy. */
   token: toFunctionSelector("createBnkrTokenDeal()"),
+  /** The same for a token Bankr launched through its own contracts (Launch v4). */
+  tokenV4: toFunctionSelector("createBnkrTokenV4Deal()"),
 } as const;
 export type DealKind = keyof typeof DEAL_KIND;
 
@@ -47,6 +49,21 @@ export interface TokenDealConfig {
   proxy: Address;
   index: Address;
   /** Least share of the pool fee the proxy must hold (1e18 = all). */
+  feeShare: bigint;
+  vestingRecipient: Address;
+  vestingLocked: bigint;
+  holderFeeShareBps: number;
+  claimDelay: bigint;
+  governance: GovernanceTerms;
+}
+
+/** A token deal for a Launch v4 token: its quote instead of an index. */
+export interface TokenV4DealConfig {
+  token: Address;
+  proxy: Address;
+  /** What the token's pool must be quoted in; zero takes whatever it is. */
+  quote: Address;
+  /** Least share of the creators' fee bucket the proxy must hold (1e18 = all). */
   feeShare: bigint;
   vestingRecipient: Address;
   vestingLocked: bigint;
@@ -154,6 +171,12 @@ const tokenDealParameters = parseAbiParameters([
   "struct TokenDealConfig { address token; address proxy; address index; uint256 feeShare; address vestingRecipient; uint256 vestingLocked; uint16 holderFeeShareBps; uint64 claimDelay; GovernanceTerms governance; }",
   GOVERNANCE,
 ]);
+
+const tokenV4DealParameters = parseAbiParameters([
+  "TokenV4DealConfig config",
+  "struct TokenV4DealConfig { address token; address proxy; address quote; uint256 feeShare; address vestingRecipient; uint256 vestingLocked; uint16 holderFeeShareBps; uint64 claimDelay; GovernanceTerms governance; }",
+  GOVERNANCE,
+]);
 const attachParameters = parseAbiParameters([
   "AttachConfig config",
   "struct AttachConfig { address vault; address currentRebalancer; bool requireFeeRecipient; uint16 expectedFeeBps; uint16 expectedCreatorShareBps; address[] expectedComponents; RewardsConfig rewards; GovernanceTerms governance; }",
@@ -190,6 +213,11 @@ export function encodeIndexPerformanceConfig(config: IndexPerformanceConfig): He
 /** `DealParams.dealConfig` of a BNKR_TOKEN deal. */
 export function encodeTokenDealConfig(config: TokenDealConfig): Hex {
   return encodeAbiParameters(tokenDealParameters, [config]);
+}
+
+/** `DealParams.dealConfig` of a BNKR_TOKEN_V4 deal. */
+export function encodeTokenV4DealConfig(config: TokenV4DealConfig): Hex {
+  return encodeAbiParameters(tokenV4DealParameters, [config]);
 }
 
 /** `DealParams.dealConfig` of a BNKR_INDEX_MANAGER deal. */

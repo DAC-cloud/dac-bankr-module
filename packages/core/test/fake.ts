@@ -44,6 +44,8 @@ export class FakeChain {
   pools = new Map<Address, [Address, Address]>();
   /** Accounts the DAC's asset controller calls its own. */
   controlled = new Set<Address>();
+  /** Accounts Bankr's launch factory calls its own (a launch's escrow, its distributor). */
+  bankrSuite = new Set<Address>();
   /** Accounts that are contracts of some other kind (a wallet, a vault). */
   contracts = new Set<Address>();
   /** Accounts with a key that have delegated to some code (EIP-7702). */
@@ -163,6 +165,8 @@ export class FakeChain {
         }
         case "isControlledAddress":
           return this.controlled.has(getAddress(args[0] as Address));
+        case "isSuite":
+          return this.bankrSuite.has(getAddress(args[0] as Address));
         default:
           throw new Error(`unexpected read ${functionName}`);
       }
@@ -173,7 +177,7 @@ export class FakeChain {
       getCode: async ({ address }: { address: Address }) =>
         this.delegated.has(getAddress(address))
           ? (`0xef0100${"ab".repeat(20)}` as Hex)
-          : this.pools.has(getAddress(address)) || this.contracts.has(getAddress(address)) || this.controlled.has(getAddress(address))
+          : this.pools.has(getAddress(address)) || this.contracts.has(getAddress(address)) || this.controlled.has(getAddress(address)) || this.bankrSuite.has(getAddress(address))
             ? ("0x60" as Hex)
             : undefined,
       getLogs: async ({ address, fromBlock, toBlock }: { address: Address; fromBlock: bigint; toBlock: bigint }) =>

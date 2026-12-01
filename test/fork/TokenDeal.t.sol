@@ -16,6 +16,7 @@ import {BnkrEvaluatorType, TimeUnlockConfig} from "../../src/BnkrIndexTypes.sol"
 import {BnkrRewardsDealBase} from "../../src/deals/BnkrRewardsDealBase.sol";
 import {TokenDealConfig, BnkrDealType, BnkrProposalType, BnkrDealMessage} from "../../src/BnkrIndexTypes.sol";
 import {BnkrTokenDeal} from "../../src/deals/BnkrTokenDeal.sol";
+import {BnkrTokenDealBase} from "../../src/deals/BnkrTokenDealBase.sol";
 import {BnkrFeeProxy} from "../../src/token/BnkrFeeProxy.sol";
 import {IndexHolderRewards} from "../../src/rewards/IndexHolderRewards.sol";
 import {IDopplerToken, BankrLaunch} from "../../script/common/BankrLaunch.sol";
@@ -124,7 +125,7 @@ contract TokenDealTest is TokenFixture {
         // 2. An agent proposes the deal. The creator has not named this DAC, so
         //    the DAC cannot activate it, and nothing has changed hands.
         _createDeal(proxyLaunchConfig(tokenAddr, address(proxy)));
-        assertEq(uint8(deal_.status()), uint8(BnkrTokenDeal.Status.PENDING));
+        assertEq(uint8(deal_.status()), uint8(BnkrTokenDealBase.Status.PENDING));
         assertEq(rewards.index(), tokenAddr);
         assertFalse(deal_.mainTokenWrapsToken());
         _expectActivationRevert(BnkrFeeProxy.NotADealOfTheAllowedDac.selector);
@@ -133,7 +134,7 @@ contract TokenDealTest is TokenFixture {
         // 3. The creator names the DAC; the same approval now takes the proxy over.
         _allow();
         dac.executeDACProposal(h.approvalProposalId);
-        assertEq(uint8(deal_.status()), uint8(BnkrTokenDeal.Status.ACTIVE));
+        assertEq(uint8(deal_.status()), uint8(BnkrTokenDealBase.Status.ACTIVE));
         assertEq(proxy.owner(), address(deal_));
         assertTrue(proxy.attached());
 
@@ -222,17 +223,17 @@ contract TokenDealTest is TokenFixture {
 
     function test_create_refusesAnAddressThatIsNotAModuleProxy() public {
         TokenDealConfig memory c = proxyLaunchConfig(tokenAddr, creator);
-        _expectCreateRevert(c, BnkrTokenDeal.NotAFeeProxy.selector);
+        _expectCreateRevert(c, BnkrTokenDealBase.NotAFeeProxy.selector);
     }
 
     function test_create_refusesATokenNotPairedWithTheIndex() public {
         TokenDealConfig memory c = proxyLaunchConfig(tokenAddr, address(proxy));
         c.index = BSTACK;
-        _expectCreateRevert(c, BnkrTokenDeal.PairMismatch.selector);
+        _expectCreateRevert(c, BnkrTokenDealBase.PairMismatch.selector);
 
         // A token Doppler has no pool for.
         c = proxyLaunchConfig(address(USDC), address(proxy));
-        _expectCreateRevert(c, BnkrTokenDeal.PairMismatch.selector);
+        _expectCreateRevert(c, BnkrTokenDealBase.PairMismatch.selector);
     }
 
     function test_create_refusesBadTerms() public {
@@ -269,7 +270,7 @@ contract TokenDealTest is TokenFixture {
         _createDeal(c);
         _allow();
 
-        _expectActivationRevert(BnkrTokenDeal.FeeShareMissing.selector);
+        _expectActivationRevert(BnkrTokenDealBase.FeeShareMissing.selector);
         // The whole approval rolled back, the takeover included.
         assertEq(proxy.owner(), creator);
         assertFalse(proxy.attached());
@@ -283,7 +284,7 @@ contract TokenDealTest is TokenFixture {
         vm.prank(creator);
         FEES.updateBeneficiary(id, address(proxy));
 
-        _expectCreateRevert(proxyLaunchConfig(address(own), address(proxy)), BnkrTokenDeal.VestingMissing.selector);
+        _expectCreateRevert(proxyLaunchConfig(address(own), address(proxy)), BnkrTokenDealBase.VestingMissing.selector);
     }
 
     function test_activate_feesOnlyWhenTheTermsAskForNoVesting() public {
@@ -297,7 +298,7 @@ contract TokenDealTest is TokenFixture {
         _allow();
 
         _activate();
-        assertEq(uint8(deal_.status()), uint8(BnkrTokenDeal.Status.ACTIVE));
+        assertEq(uint8(deal_.status()), uint8(BnkrTokenDealBase.Status.ACTIVE));
     }
 
     function test_activate_countsWhatHasNotVested_soNobodyCanFailItByReleasingEarly() public {
@@ -315,7 +316,7 @@ contract TokenDealTest is TokenFixture {
         assertEq(releasedEarly, BankrLaunch.VESTED * 45 / 365);
 
         _activate();
-        assertEq(uint8(deal_.status()), uint8(BnkrTokenDeal.Status.ACTIVE));
+        assertEq(uint8(deal_.status()), uint8(BnkrTokenDealBase.Status.ACTIVE));
 
         // What was released ahead of the takeover still reaches the treasury as vested tokens.
         deal_.claim();
@@ -326,12 +327,12 @@ contract TokenDealTest is TokenFixture {
     function test_create_refusesTermsThatPromiseMoreThanIsLeft() public {
         vm.warp(token.vestingStart() + 45 days);
         // The whole allocation, when part of it has vested already.
-        _expectCreateRevert(proxyLaunchConfig(tokenAddr, address(proxy)), BnkrTokenDeal.VestingMissing.selector);
+        _expectCreateRevert(proxyLaunchConfig(tokenAddr, address(proxy)), BnkrTokenDealBase.VestingMissing.selector);
     }
 
     function test_activate_onlyOnce() public {
         _activeDeal();
-        assertEq(uint8(deal_.status()), uint8(BnkrTokenDeal.Status.ACTIVE));
+        assertEq(uint8(deal_.status()), uint8(BnkrTokenDealBase.Status.ACTIVE));
         // The kernel never repeats the approval; the proxy would refuse a second takeover anyway.
         vm.expectRevert(BnkrFeeProxy.AlreadyAttached.selector);
         vm.prank(address(deal_));
@@ -346,7 +347,7 @@ contract TokenDealTest is TokenFixture {
         vm.prank(creator);
         proxy.transferOwnership(address(deal_));
 
-        _expectActivationRevert(BnkrTokenDeal.ProxyNotAttached.selector);
+        _expectActivationRevert(BnkrTokenDealBase.ProxyNotAttached.selector);
 
         // The proxy does not stay in a deal nobody approved: whoever handed it
         // over takes it back. Nobody else can, before the approval deadline.
@@ -360,7 +361,7 @@ contract TokenDealTest is TokenFixture {
         assertFalse(proxy.attached());
 
         // A deal that gave the proxy back never activates, even with the proxy offered again.
-        assertEq(uint8(deal_.status()), uint8(BnkrTokenDeal.Status.RECLAIMED));
+        assertEq(uint8(deal_.status()), uint8(BnkrTokenDealBase.Status.RECLAIMED));
         _allow();
         vm.expectRevert(DACErrorsLib.NotAllowed.selector);
         dac.executeDACProposal(h.approvalProposalId);
@@ -379,7 +380,7 @@ contract TokenDealTest is TokenFixture {
 
     function test_reclaim_onlyADealThatHoldsTheProxy() public {
         _createDeal(proxyLaunchConfig(tokenAddr, address(proxy)));
-        vm.expectRevert(BnkrTokenDeal.ProxyNotOwned.selector);
+        vm.expectRevert(BnkrTokenDealBase.ProxyNotOwned.selector);
         vm.prank(creator);
         deal_.reclaim();
     }
@@ -428,18 +429,18 @@ contract TokenDealTest is TokenFixture {
         _createDeal(_allowanceConfig(ownAddr));
         _allow();
 
-        _expectActivationRevert(BnkrTokenDeal.VestingNotCovered.selector);
+        _expectActivationRevert(BnkrTokenDealBase.VestingNotCovered.selector);
 
         // An unlimited approval is not accepted either: the pull would refuse it later.
         vm.prank(creator);
         IERC20(ownAddr).approve(address(proxy), type(uint256).max);
-        vm.expectRevert(BnkrTokenDeal.VestingNotCovered.selector);
+        vm.expectRevert(BnkrTokenDealBase.VestingNotCovered.selector);
         dac.executeDACProposal(h.approvalProposalId);
 
         vm.prank(creator);
         IERC20(ownAddr).approve(address(proxy), BankrLaunch.VESTED);
         dac.executeDACProposal(h.approvalProposalId);
-        assertEq(uint8(deal_.status()), uint8(BnkrTokenDeal.Status.ACTIVE));
+        assertEq(uint8(deal_.status()), uint8(BnkrTokenDealBase.Status.ACTIVE));
     }
 
     function test_allowance_withdrawnLaterTheFeesStillCome() public {
@@ -489,7 +490,7 @@ contract TokenDealTest is TokenFixture {
         vm.warp(own.vestingStart() + 30 days);
 
         vm.expectEmit(address(deal_));
-        emit BnkrTokenDeal.VestedPullFailed(creator);
+        emit BnkrTokenDealBase.VestedPullFailed(creator);
         deal_.claim();
 
         uint256 toHolders = own.balanceOf(address(rewards));
@@ -589,7 +590,7 @@ contract TokenDealTest is TokenFixture {
         );
         assertEq(proxy.owner(), successor);
 
-        vm.expectRevert(BnkrTokenDeal.ProxyNotOwned.selector);
+        vm.expectRevert(BnkrTokenDealBase.ProxyNotOwned.selector);
         deal_.claim();
 
         // The new owner is paid from now on.
@@ -851,7 +852,7 @@ contract TokenDealTest is TokenFixture {
         deal_.reclaim();
 
         assertEq(proxy.owner(), creator);
-        assertEq(uint8(deal_.status()), uint8(BnkrTokenDeal.Status.ENDED));
+        assertEq(uint8(deal_.status()), uint8(BnkrTokenDealBase.Status.ENDED));
         // What the token earned while the deal ran went to the DAC first.
         assertGt(bal(BBULL, treasury), treasuryBefore);
         assertGt(token.balanceOf(treasury), BankrLaunch.VESTED * 30 / 365);
@@ -860,7 +861,7 @@ contract TokenDealTest is TokenFixture {
         // From here on the income is the creator's again, and the deal's is over.
         vm.expectRevert(DACErrorsLib.NotAllowed.selector);
         deal_.claim();
-        vm.expectRevert(BnkrTokenDeal.ProxyNotOwned.selector);
+        vm.expectRevert(BnkrTokenDealBase.ProxyNotOwned.selector);
         deal_.reclaim();
 
         // The proxy came back as good as new: anyone can trigger a payout to its
@@ -948,7 +949,7 @@ contract TokenDealTest is TokenFixture {
         sendDacMessage(first.dealId, BnkrDealMessage.TRANSFER_PROXY, abi.encode(h.dealAddr));
         assertEq(proxy.owner(), h.dealAddr);
         dac.executeDACProposal(h.approvalProposalId);
-        assertEq(uint8(deal_.status()), uint8(BnkrTokenDeal.Status.ACTIVE));
+        assertEq(uint8(deal_.status()), uint8(BnkrTokenDealBase.Status.ACTIVE));
 
         _trade();
         deal_.claim();

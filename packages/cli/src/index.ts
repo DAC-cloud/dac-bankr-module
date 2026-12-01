@@ -42,6 +42,7 @@ import {
   encodeIndexPerformanceConfig,
   encodeTimeUnlockConfig,
   encodeTokenDealConfig,
+  encodeTokenV4DealConfig,
   EVALUATOR_KIND,
   agentStake,
   dealProposalAbi,
@@ -69,6 +70,7 @@ import {
   readProxy,
   readTokenPool,
   readVesting,
+  releaseTransaction,
   rawProposalFile,
   rebalancerAbi,
   rebuildEpoch,
@@ -176,6 +178,24 @@ async function createdAt(client: PublicClient, token: Address): Promise<bigint |
   return undefined;
 }
 
+/**
+ * The first block at which `account` has code, found by bisection over
+ * historical state (an archive node, as the logs need anyway). Undefined if it
+ * has none at `atBlock`.
+ */
+async function deployedIn(client: PublicClient, account: Address, atBlock: bigint): Promise<bigint | undefined> {
+  const hasCode = async (blockNumber: bigint) => ((await client.getCode({ address: account, blockNumber })) ?? "0x") !== "0x";
+  if (!(await hasCode(atBlock))) return undefined;
+  let lo = 0n;
+  let hi = atBlock;
+  while (lo < hi) {
+    const mid = (lo + hi) / 2n;
+    if (await hasCode(mid)) hi = mid;
+    else lo = mid + 1n;
+  }
+  return lo;
+}
+
 /** A token's transfer history up to a block, from Alchemy or from plain logs. */
 function transferLoader(client: PublicClient) {
   const opts = program.opts();
@@ -193,6 +213,8 @@ function transferLoader(client: PublicClient) {
       const created = await createdAt(client, token);
       fromBlock = created !== undefined ? await findBlockByTimestamp(client, created) : lastStart;
     }
+    // Neither (a Launch v4 token, say): the block its contract was deployed in, where a launch also mints.
+    if (fromBlock === undefined) fromBlock = await deployedIn(client, token, toBlock);
     if (fromBlock === undefined) throw new Error(`cannot tell when ${token} was created: pass --from-block`);
     lastStart = fromBlock;
     return fetchTransfersLogs(client, token, fromBlock, toBlock);
@@ -295,11 +317,10 @@ async function printRewards(client: PublicClient, rewards: Address, tokens: Addr
 
 async function printTokenDeal(client: PublicClient, deal: Address, extraTokens: Address[], expectedDac?: string): Promise<void> {
   const read = { address: deal, abi: tokenDealAbi } as const;
-  const [status, token, proxy, index, feeShare, recipient, wrapped, dac, rewards, holderShare, pendingPool] = await Promise.all([
+  const [status, token, proxy, feeShare, recipient, wrapped, dac, rewards, holderShare, pendingPool] = await Promise.all([
     client.readContract({ ...read, functionName: "status" }),
     client.readContract({ ...read, functionName: "token" }),
     client.readContract({ ...read, functionName: "proxy" }),
-    client.readContract({ ...read, functionName: "index" }),
     client.readContract({ ...read, functionName: "feeShare" }),
     client.readContract({ ...read, functionName: "vestingRecipient" }),
     client.readContract({ ...read, functionName: "wrappedToken" }),
@@ -313,16 +334,26 @@ async function printTokenDeal(client: PublicClient, deal: Address, extraTokens: 
     tokenLabel(client, token),
     readTokenPool(client, token),
   ]);
-  const held = await readFeeShare(client, pool, proxy);
+  const v4 = pool.kind === "bankr";
+  // A Doppler deal names the index its token is paired with; a Launch v4 deal the quote it asked for, or zero for any.
+  const [held, paired] = await Promise.all([
+    readFeeShare(client, pool, proxy),
+    client.readContract({ ...read, functionName: v4 ? "quote" : "index" }),
+  ]);
 
   console.log(`token deal ${deal}  ${STATUSES[status] ?? status}`);
   await printListing(client, deal, expectedDac);
-  console.log(`  token             ${label.symbol}  ${token}`);
-  console.log(`  paired index      ${index}`);
+  console.log(`  token             ${label.symbol}  ${token}  (${v4 ? "launched through Bankr's own contracts, Launch v4" : "launched through Doppler"})`);
+  if (v4) {
+    console.log(`  quoted in         ${pool.quote}${paired === ZERO ? "  (the deal takes any quote)" : ""}`);
+    if (pool.takeover) console.log("  TAKEOVER          the launch allows a community takeover of its fees: the deal cannot be approved");
+  } else {
+    console.log(`  paired index      ${paired}`);
+  }
   console.log(`  fee proxy         ${proxy}  (${owner === deal ? "owned by this deal" : `owned by ${owner}`})`);
-  console.log(`  fee share         ${percent(held)} at the proxy, ${percent(feeShare)} promised`);
+  console.log(`  fee share         ${percent(held)} ${v4 ? "of the creators' fees" : ""} at the proxy, ${percent(feeShare)} promised`);
   if (recipient === ZERO) {
-    const v = await readVesting(client, token, proxy);
+    const v = await readVesting(client, pool, proxy);
     console.log(`  vesting           ${formatUnits(v.locked, label.decimals)} locked at the proxy, ${formatUnits(v.available, label.decimals)} claimable now`);
   } else {
     const [locked, allowance, pullable] = await client.readContract({
@@ -332,7 +363,7 @@ async function printTokenDeal(client: PublicClient, deal: Address, extraTokens: 
       args: [token, recipient],
     });
     const gap = locked > allowance ? `  NOT COVERED: ${formatUnits(locked - allowance, label.decimals)} of it has no allowance` : "";
-    console.log(`  vesting           by allowance from ${recipient}`);
+    console.log(`  vesting           by allowance from ${recipient}${v4 ? ", once it has released its vest from Bankr's escrow" : ""}`);
     console.log(`                    ${formatUnits(locked, label.decimals)} locked, ${formatUnits(pullable, label.decimals)} ready to pull${gap}`);
   }
   console.log(`  holder fee share  ${holderShare} bps`);
@@ -340,7 +371,7 @@ async function printTokenDeal(client: PublicClient, deal: Address, extraTokens: 
   console.log(`  reward pool       ${formatUnits(pendingPool, 18)} MAIN unlocked, not yet moved to the budget`);
   await printGovernance(client, deal, "fee proxy");
 
-  await printRewards(client, rewards, [...new Set([token, index, ...(wrapped === ZERO ? [] : [wrapped]), ...extraTokens])]);
+  await printRewards(client, rewards, [...new Set([token, pool.quote, ...(wrapped === ZERO ? [] : [wrapped]), ...extraTokens])]);
 }
 
 /*//////////////////////////////////////////////////////////////
@@ -708,7 +739,7 @@ function writeDealFile(
     evaluator = { selector: opts.evaluator as Hex, config: opts.evaluatorConfig as Hex, module: getAddress(opts.evaluatorModule) };
   } else if (opts.unlockOn) {
     if (opts.unlockDays || opts.unlockSchedule) throw new Error("--unlock-days, --unlock-schedule and --unlock-on are three ways to unlock the rewards: choose one");
-    if (kind === "token") throw new Error("--unlock-on reads an index's price: it is for the two index deal kinds, not for a token deal");
+    if (kind === "token" || kind === "tokenV4") throw new Error("--unlock-on reads an index's price: it is for the two index deal kinds, not for a token deal");
     if (opts.unlockOn !== "price" && opts.unlockOn !== "basket") throw new Error("--unlock-on wants price or basket");
     if (!opts.hurdle || !opts.target) throw new Error("say between which gains the rewards unlock: --hurdle <percent> --target <percent>");
     if (opts.closeWhenDone) throw new Error("--close-when-done is for a schedule; a deal that unlocks on the index ends with --close-after-days <days>");
@@ -764,12 +795,12 @@ function writeDealFile(
   if (context.governance.lockRoles && closeAfter === 0n) {
     if (!opts.evaluator) {
       throw new Error(
-        `with --lock-roles the ${kind === "token" ? "proxy" : "index"} goes back only once the deal is closed: say when, with --close-after-days <days>` +
+        `with --lock-roles the ${kind === "token" || kind === "tokenV4" ? "proxy" : "index"} goes back only once the deal is closed: say when, with --close-after-days <days>` +
           (opts.unlockOn ? "" : " or --close-when-done"),
       );
     }
     console.error(
-      `note: with --lock-roles the ${kind === "token" ? "proxy" : "index"} goes back only once the deal is closed. Make sure this evaluator closes it: nothing here can check that.`,
+      `note: with --lock-roles the ${kind === "token" || kind === "tokenV4" ? "proxy" : "index"} goes back only once the deal is closed. Make sure this evaluator closes it: nothing here can check that.`,
     );
   }
 
@@ -817,7 +848,8 @@ withDealTerms(dealFileCommand.command("token").description("a token deal: a Bank
   .requiredOption("--proxy <address>", "the fee proxy that holds, or will hold, the token's income")
   .requiredOption("--vesting-locked <amount>", "least amount of the token still unvested when the DAC approves, in whole tokens (0 if none is promised)")
   .option("--vesting-recipient <address>", "the launch's vesting recipient, if it is not the proxy itself")
-  .option("--fee-share <percent>", "least share of the pool fee the proxy must hold (default: what it holds now)")
+  .option("--fee-share <percent>", "least share of the creator fees the proxy must hold (default: what it holds now)")
+  .option("--any-quote", "a Launch v4 token: take its pool whatever it is quoted in (default: the quote it has now)")
   .option("--holder-fee-share <bps>", "share of the trading fees that goes to the token's holders", "0")
   .option("--claim-delay <seconds>", "challenge window of a holder-rewards epoch", "86400")
   .action(
@@ -828,6 +860,7 @@ withDealTerms(dealFileCommand.command("token").description("a token deal: a Bank
         vestingLocked: string;
         vestingRecipient?: string;
         feeShare?: string;
+        anyQuote?: boolean;
         holderFeeShare: string;
         claimDelay: string;
       },
@@ -852,19 +885,32 @@ withDealTerms(dealFileCommand.command("token").description("a token deal: a Bank
         console.error(`note: the proxy's owner has not named this DAC yet (bnkr-index token proxy allow ${proxy} ${context.dac}); the DAC cannot approve the deal before`);
       }
 
-      const config = encodeTokenDealConfig({
+      const terms = {
         token: tokenAddress,
         proxy,
-        index: pool.quote,
         feeShare,
-        vestingRecipient: opts.vestingRecipient ? getAddress(opts.vestingRecipient) : "0x0000000000000000000000000000000000000000",
+        vestingRecipient: opts.vestingRecipient ? getAddress(opts.vestingRecipient) : ZERO,
         vestingLocked: amountOf(opts.vestingLocked, label.decimals, "--vesting-locked"),
         holderFeeShareBps: bpsOf(opts.holderFeeShare, "--holder-fee-share", 5_000),
         claimDelay: claimDelay(opts.claimDelay),
         governance: context.governance,
-      });
+      };
+      // Which deal kind is the launch's: Doppler's paired launches, or Bankr's own contracts (Launch v4).
+      if (pool.kind === "bankr") {
+        if (pool.takeover) {
+          throw new Error(
+            `${tokenAddress}'s launch allows a community takeover: Bankr can move its creators' fees to somebody else, so no token deal takes it. ` +
+              "The DAC can still hold the token itself, as its wrapped main token",
+          );
+        }
+        const quote = opts.anyQuote ? ZERO : pool.quote;
+        console.log(`token deal (Launch v4) for ${label.symbol}: ${percent(feeShare)} of the creators' fees, quoted in ${opts.anyQuote ? "any token (now " + pool.quote + ")" : pool.quote}`);
+        writeDealFile("tokenV4", encodeTokenV4DealConfig({ ...terms, quote }), 0n, opts, context);
+        return;
+      }
+      if (opts.anyQuote) throw new Error("--any-quote is for a Launch v4 token; a Doppler token's deal is always for the index it is paired with");
       console.log(`token deal for ${label.symbol}: ${percent(feeShare)} of the pool fee, quoted in the index ${pool.quote}`);
-      writeDealFile("token", config, 0n, opts, context);
+      writeDealFile("token", encodeTokenDealConfig({ ...terms, index: pool.quote }), 0n, opts, context);
     },
   );
 
@@ -1001,16 +1047,22 @@ token
     const [pool, label] = await Promise.all([readTokenPool(client, address), tokenLabel(client, address)]);
     const quote = await tokenLabel(client, pool.quote);
 
+    const v4 = pool.kind === "bankr";
     console.log(`${label.symbol}  ${address}`);
+    console.log(`  launched through  ${v4 ? "Bankr's own contracts (Launch v4): a token-v4 deal" : "Doppler: a token deal"}`);
     console.log(`  quoted in         ${quote.symbol}  ${pool.quote}`);
     console.log(`  liquidity         ${pool.locked ? "locked for good" : "NOT locked"}`);
     console.log(`  pool id           ${pool.poolId}`);
+    if (v4) {
+      console.log(`  vesting escrow    ${pool.escrow === ZERO ? "none" : pool.escrow}`);
+      console.log(`  takeover          ${pool.takeover ? "ALLOWED: Bankr can move the creators' fees to somebody else; no token deal takes this token" : "not allowed"}`);
+    }
     if (!opts.account) return;
 
     const account = getAddress(opts.account);
-    const [share, v] = await Promise.all([readFeeShare(client, pool, account), readVesting(client, address, account)]);
+    const [share, v] = await Promise.all([readFeeShare(client, pool, account), readVesting(client, pool, account)]);
     console.log(`account ${account}`);
-    console.log(`  fee share         ${percent(share)} of the pool fee`);
+    console.log(`  fee share         ${percent(share)} of ${v4 ? "the creators' fees" : "the pool fee"}`);
     console.log(`  vesting           ${formatUnits(v.total, label.decimals)} in all, ${formatUnits(v.released, label.decimals)} released, ${formatUnits(v.available, label.decimals)} claimable now`);
     console.log(`                    cliff ${date(v.cliffAt)}, fully vested ${date(v.endsAt)}`);
   });
@@ -1054,9 +1106,9 @@ proxyCommand
 
     const address = getAddress(opts.token);
     const [pool, label] = await Promise.all([readTokenPool(client, address), tokenLabel(client, address)]);
-    const [share, v] = await Promise.all([readFeeShare(client, pool, proxy), readVesting(client, address, proxy)]);
+    const [share, v] = await Promise.all([readFeeShare(client, pool, proxy), readVesting(client, pool, proxy)]);
     console.log(`${label.symbol}  ${address}`);
-    console.log(`  fee share         ${percent(share)} of the pool fee`);
+    console.log(`  fee share         ${percent(share)} of ${pool.kind === "bankr" ? "the creators' fees" : "the pool fee"}`);
     console.log(`  vesting           ${formatUnits(v.locked, label.decimals)} locked, ${formatUnits(v.available, label.decimals)} claimable now (cliff ${date(v.cliffAt)})`);
     if (opts.recipient) {
       const recipient = getAddress(opts.recipient);
@@ -1136,8 +1188,14 @@ token
       );
     }
 
-    const { transactions, feeShare, locked } = await commitTransactions(client, { token: getAddress(tokenArg), proxy, recipient });
+    const { transactions, feeShare, locked, kind } = await commitTransactions(client, { token: getAddress(tokenArg), proxy, recipient });
     console.error(`fee share at the recipient: ${percent(feeShare)}; vested tokens still locked: ${locked}`);
+    if (kind === "bankr" && locked > 0n) {
+      console.error(
+        "note: Bankr's escrow lets only this account release its vest. The proxy passes on what was released: " +
+          `release it as it unlocks, with bnkr-index token release ${getAddress(tokenArg)} --recipient ${recipient}`,
+      );
+    }
     if (transactions.length === 0) {
       console.error("nothing to commit: this account has no fee share and no locked vesting in the token");
       return;
@@ -1150,6 +1208,28 @@ token
     const signer = wallet().account.address;
     if (signer !== recipient) throw new Error(`PRIVATE_KEY is for ${signer}; these transactions must come from ${recipient}`);
     for (const t of transactions) await send(t.to, t.data, t.description);
+  });
+
+token
+  .command("release <token>")
+  .description("for a Launch v4 token committed by allowance: release what has vested from Bankr's escrow, for the proxy to pass on")
+  .requiredOption("--recipient <address>", "the account the token was launched to")
+  .option("--send", "send it now with PRIVATE_KEY, which must be the recipient's")
+  .action(async (tokenArg: string, opts: { recipient: string; send?: boolean }) => {
+    const recipient = getAddress(opts.recipient);
+    const { transaction, available } = await releaseTransaction(publicClient(), { token: getAddress(tokenArg), recipient });
+    if (!transaction) {
+      console.error("nothing to release: no Launch v4 vest of this account has unlocked since it last released");
+      return;
+    }
+    console.error(`releasable now: ${available}`);
+    if (!opts.send) {
+      console.log(JSON.stringify({ transactions: [transaction] }, null, 2));
+      return;
+    }
+    const signer = wallet().account.address;
+    if (signer !== recipient) throw new Error(`PRIVATE_KEY is for ${signer}; only ${recipient} can release its vest`);
+    await send(transaction.to, transaction.data, transaction.description);
   });
 
 token

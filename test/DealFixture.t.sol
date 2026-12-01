@@ -6,6 +6,7 @@ import {
     AttachConfig,
     CreateConfig,
     TokenDealConfig,
+    TokenV4DealConfig,
     TimeUnlockConfig,
     IndexPerformanceConfig,
     BnkrDealType,
@@ -44,6 +45,7 @@ contract DealFixtureTest is Test {
         assertEq(bytes4(vm.parseJsonBytes(json, ".kinds.index")), BnkrDealType.BNKR_INDEX);
         assertEq(bytes4(vm.parseJsonBytes(json, ".kinds.manager")), BnkrDealType.BNKR_INDEX_MANAGER);
         assertEq(bytes4(vm.parseJsonBytes(json, ".kinds.token")), BnkrDealType.BNKR_TOKEN);
+        assertEq(bytes4(vm.parseJsonBytes(json, ".kinds.tokenV4")), BnkrDealType.BNKR_TOKEN_V4);
         assertEq(bytes4(vm.parseJsonBytes(json, ".evaluators.timeUnlock")), BnkrEvaluatorType.TIME_UNLOCK);
         assertEq(bytes4(vm.parseJsonBytes(json, ".evaluators.indexPrice")), BnkrEvaluatorType.INDEX_PRICE);
         assertEq(bytes4(vm.parseJsonBytes(json, ".evaluators.indexBasket")), BnkrEvaluatorType.INDEX_BASKET);
@@ -95,6 +97,23 @@ contract DealFixtureTest is Test {
 
         // And nothing is left over: the encoding is exactly the struct's.
         assertEq(abi.encode(c), vm.parseJsonBytes(json, ".token.encoded"));
+    }
+
+    function test_aLaunchV4TokenDealsTermsDecode() public view {
+        TokenV4DealConfig memory c = abi.decode(vm.parseJsonBytes(json, ".tokenV4.encoded"), (TokenV4DealConfig));
+
+        assertEq(c.token, vm.parseJsonAddress(json, ".tokenV4.config.token"));
+        assertEq(c.proxy, vm.parseJsonAddress(json, ".tokenV4.config.proxy"));
+        assertEq(c.quote, vm.parseJsonAddress(json, ".tokenV4.config.quote"));
+        assertEq(c.feeShare, _uint(".tokenV4.config.feeShare"));
+        assertEq(c.vestingRecipient, vm.parseJsonAddress(json, ".tokenV4.config.vestingRecipient"));
+        assertEq(c.vestingLocked, _uint(".tokenV4.config.vestingLocked"));
+        assertEq(c.holderFeeShareBps, _uint(".tokenV4.config.holderFeeShareBps"));
+        assertEq(c.claimDelay, _uint(".tokenV4.config.claimDelay"));
+        assertEq(c.governance.executionDelay, _uint(".tokenV4.config.governance.executionDelay"));
+        assertEq(c.governance.lockRoles, vm.parseJsonBool(json, ".tokenV4.config.governance.lockRoles"));
+
+        assertEq(abi.encode(c), vm.parseJsonBytes(json, ".tokenV4.encoded"));
     }
 
     function test_aManagerDealsTermsDecode() public view {

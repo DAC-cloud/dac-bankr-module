@@ -10,6 +10,7 @@ import {
   encodeIndexPerformanceConfig,
   encodeTimeUnlockConfig,
   encodeTokenDealConfig,
+  encodeTokenV4DealConfig,
   proposals,
   rawProposalFile,
   type AttachConfig,
@@ -17,6 +18,7 @@ import {
   type IndexPerformanceConfig,
   type TimeUnlockConfig,
   type TokenDealConfig,
+  type TokenV4DealConfig,
 } from "../src/index.ts";
 import { fixture } from "./fixture.ts";
 
@@ -33,6 +35,18 @@ const token: TokenDealConfig = {
   holderFeeShareBps: 2_000,
   claimDelay: 3_600n,
   governance: { executionDelay: 21_600n, lockRoles: false },
+};
+
+const tokenV4: TokenV4DealConfig = {
+  token: address(0xc1),
+  proxy: address(0xc2),
+  quote: address(0xc3),
+  feeShare: 583_300_000_000_000_000n,
+  vestingRecipient: address(0xc4),
+  vestingLocked: 14_000_000_000n * 10n ** 18n,
+  holderFeeShareBps: 1_500,
+  claimDelay: 7_200n,
+  governance: { executionDelay: 43_200n, lockRoles: true },
 };
 
 const attach: AttachConfig = {
@@ -100,6 +114,7 @@ describe("deal terms for the DAC core CLI", () => {
       kinds: DEAL_KIND,
       evaluators: EVALUATOR_KIND,
       token: { config: strings(token), encoded: encodeTokenDealConfig(token) },
+      tokenV4: { config: strings(tokenV4), encoded: encodeTokenV4DealConfig(tokenV4) },
       attach: { config: strings(attach), encoded: encodeAttachConfig(attach) },
       create: { config: strings(create), encoded: encodeCreateConfig(create) },
       unlock: { config: strings(unlock), encoded: encodeTimeUnlockConfig(unlock) },

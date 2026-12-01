@@ -72,7 +72,13 @@ abstract contract BaseFork is Test {
     address internal constant BSTACK_OWNER = 0x812DB9B2691A457b67Eb72f6B76A7fb4413D33F7;
 
     function forkBase() internal {
-        vm.createSelectFork(vm.rpcUrl("base"), FORK_BLOCK);
+        vm.createSelectFork(vm.rpcUrl("base"), forkBlock());
+    }
+
+    /// @dev The block a suite forks. Bankr's own launch contracts (Launch v4)
+    ///      exist from the end of November 2026: their suites fork later.
+    function forkBlock() internal view virtual returns (uint256) {
+        return FORK_BLOCK;
     }
 
     /// @dev The v4 PoolManager holds millions of USDC; pull test funds from it.

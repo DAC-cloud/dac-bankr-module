@@ -3,7 +3,7 @@
 A [DAC.cloud](https://dac.cloud) module that puts a Bankr index, and the tokens paired with it, under DAC governance.
 
 - **An index.** A deal contract holds the index's two control roles, its rebalancer and its fee recipient, and uses them only through governance. Index holders are paid rewards without ever moving their index token.
-- **A token paired with an index.** A deal takes over what the token's creator earns: the trading fees and the vested allocation. This is what lets a token's community form a DAC on the token itself and run the index it is paired with.
+- **A Bankr token.** A deal takes over what the token's creator earns: the trading fees and the vested allocation. This is what lets a token's community form a DAC on the token itself, and run the index it is paired with if it is paired with one.
 
 ## What is here
 
@@ -20,12 +20,12 @@ A [DAC.cloud](https://dac.cloud) module that puts a Bankr index, and the tokens 
 
 - `BnkrIndexManagerDeal` takes over an existing index. The owner offers the rebalancer role at Bankr; the deal accepts it inside the DAC's approval, and only if the live index matches the terms the DAC voted on. Before offering anything to a deal, check that it is what it says: `bnkr-index deal <deal> --dac <the DAC you mean>` shows whether that DAC lists it.
 - `BnkrIndexDeal` creates the index inside `createDealProposal`, paid by a sponsor who authorized `(dac, proposer, amount)` on the module factory.
-- `BnkrTokenDeal` takes over a Bankr token's creator income through a `BnkrFeeProxy`. It attaches inside the DAC's approval, and only if the proxy then holds what the terms promise. Trading fees are split between the token's holders and the DAC treasury; vested tokens go to the treasury whole.
-- `BnkrFeeProxy` is the address a token is launched to before any DAC exists. It passes everything it earns to its owner: the creator at first, later the deal of the DAC the creator named.
+- `BnkrTokenDeal` and `BnkrTokenV4Deal` take over a Bankr token's creator income through a `BnkrFeeProxy`: the first for a token Bankr launched through Doppler (paired with an index), the second for one launched through Bankr's own contracts (Launch v4, the Launch SDK). They share everything but how they read a launch (`BnkrTokenDealBase`). A deal attaches inside the DAC's approval, and only if the proxy then holds what the terms promise. Trading fees are split between the token's holders and the DAC treasury; vested tokens go to the treasury whole.
+- `BnkrFeeProxy` is the address a token is launched to before any DAC exists, through either launch path. It passes everything it earns to its owner: the creator at first, later the deal of the DAC the creator named.
 - `IndexHolderRewards` holds the holders' budget and pays it out by Merkle epochs. Anything sent to it is budget. Each epoch covers the blocks since the previous one and names them, so a proposal made for other blocks is refused; it sets its amounts aside, and can never pay more than that. Claims open after a challenge window and pay the holder whoever sends the transaction; a claim that was paid already is passed over, so a batch does not fail because somebody else sent one of its claims first.
 - `TimeUnlockEvaluator` unlocks a deal's rewards with time alone: evenly over so many days, or by a schedule of milestones, after a cliff if there is one. Its clock starts when the DAC approves the deal, not when the deal is proposed: the days a deal is voted on earn nothing. It closes the deal from a time its terms name, or never; with no schedule at all it does nothing but close the deal.
 - `IndexPriceEvaluator` and `IndexBasketEvaluator`, for the two index deal kinds, unlock rewards with the index itself: the first as its price rises above where it stood at the DAC's approval, the second as it beats the basket it held then. See [Paying the agents for the index](#paying-the-agents-for-the-index).
-- `BnkrIndexModuleFactory`, `BnkrIndexProposalFactory`, `BnkrIndexEvaluatorFactory` wire the three deal kinds, the evaluators and the quorum rules into the kernel. The module factory also creates the fee proxies, so a deal can tell a genuine one.
+- `BnkrIndexModuleFactory`, `BnkrIndexProposalFactory`, `BnkrIndexEvaluatorFactory` wire the four deal kinds, the evaluators and the quorum rules into the kernel. The module factory also creates the fee proxies, so a deal can tell a genuine one.
 
 Staked agents act through typed proposals (`BnkrProposalType`). The DAC itself can cancel a plan or an epoch, publish an epoch, or move the roles or the proxy out, with `DEAL_MESSAGE` kinds (`BnkrDealMessage`): none of that depends on a deal still having agents.
 
@@ -74,18 +74,32 @@ Bankr's indexes trade only while every asset in them has a fresh price; for an i
 
 ## Deploying
 
-The module is deployed once per kernel, on Base mainnet: Bankr's and Doppler's addresses are fixed in `script/common/Deployers.sol`.
+The module is deployed once per kernel, on Base mainnet: the addresses of Bankr's contracts (its indexes, its Launch v4 factory) and Doppler's are fixed in `script/common/Deployers.sol`.
 
 ```bash
 CORE_MODULE=<the kernel's core module factory> \
   forge script script/Deploy.s.sol --rpc-url base --broadcast --private-key <deployer key>
 ```
 
-It deploys the three deal implementations, the proposal factory, the rewards factory and the module factory, prints the addresses and writes them to `deployments/base.json` (`DEPLOYMENT_FILE` names another file, for a run against a fork). Build with the kernel's compiler settings, which `foundry.toml` follows: the deals inherit the kernel's contracts. Nothing it deploys has an owner or can be upgraded. A DAC starts using the module by approving the module factory with an `ADD_MODULE` proposal.
+It deploys the four deal implementations, the proposal factory, the rewards factory and the module factory, prints the addresses and writes them to `deployments/base.json` (`DEPLOYMENT_FILE` names another file, for a run against a fork). Build with the kernel's compiler settings, which `foundry.toml` follows: the deals inherit the kernel's contracts. Nothing it deploys has an owner or can be upgraded. A DAC starts using the module by approving the module factory with an `ADD_MODULE` proposal.
 
-## A token paired with an index
+## A Bankr token
 
-A Bankr launch names one fee recipient. That address earns the creator's share of the trading fees (95% of the 0.7% pool fee, paid in the token and in the index it is paired with) and receives the vested 15% of the supply. The fee rights can be moved later; the vesting recipient can never be changed. A community's DAC, though, is created on a token that is already live. The fee proxy bridges the two.
+A Bankr launch names a fee recipient. That address earns the creator's share of the trading fees and receives the vested part of the supply. The fee rights can be moved later; the vesting recipient can never be changed. A community's DAC, though, is created on a token that is already live. The fee proxy bridges the two.
+
+Bankr has launched tokens two ways, and each has its deal kind. The CLI tells them apart by itself (`bnkr-index token show <token>`) and writes the right one:
+
+| | Doppler (until the end of November 2026) | Launch v4: Bankr's own contracts, the Launch SDK |
+| --- | --- | --- |
+| Deal kind | `BNKR_TOKEN` | `BNKR_TOKEN_V4` |
+| Quoted in | a Bankr index | WETH, USDC, or whatever else Bankr lists; a deal may name the quote or take any (`--any-quote`) |
+| Creator's fees | 95% of the 0.7% pool fee, in the token and the index | the fee recipients' part of the creators' bucket on Bankr's fee ledger, in the quote |
+| Vesting | inside the token contract | in an escrow of the launch's own |
+| Not taken | a pool that is not locked, or not quoted in the index | a launch that allows a community takeover |
+
+A Launch v4 launch can allow a *community takeover*: Bankr's takeover authority can then move the creators' fees to somebody else after a public notice. A deal would promise the DAC an income a third party can take away, so no token deal takes such a token: it is refused when proposed and again when approved. The community can still form a DAC on the token itself, with the token as the wrapped main token; only the creator's income stays out of it.
+
+A launch made to a contract has to say so on Launch v4: name the proxy as fee recipient and as vesting recipient with `allowCodeVestingRecipient` set. Bankr takes a contract as fee recipient only once it has restricted claims on its fees to itself, which every proxy does when it is made.
 
 ```bash
 # 1. The creator makes a proxy, then launches on Bankr with the proxy as fee recipient.
@@ -98,7 +112,8 @@ PRIVATE_KEY=... pnpm bnkr-index token proxy collect <proxy> <token>
 # 2. The DAC is created on the token (the kernel's existing-token flow). The creator names it.
 PRIVATE_KEY=... pnpm bnkr-index token proxy allow <proxy> <dac>
 
-# 3. An agent proposes a BNKR_TOKEN deal: this CLI writes its terms, the DAC core CLI creates it.
+# 3. An agent proposes a token deal (BNKR_TOKEN or BNKR_TOKEN_V4, from how the token was launched):
+#    this CLI writes its terms, the DAC core CLI creates it.
 pnpm bnkr-index deal-file token --module <module factory> --dac <dac> --name "..." \
   --token <token> --proxy <proxy> --vesting-locked <tokens> --holder-fee-share 2000 \
   --execution-delay 21600 --rewards-limit <main tokens> --unlock-days 60 --out deal.json
@@ -114,18 +129,20 @@ Where the income goes:
 
 | Income | To the token's holders | To the DAC treasury |
 | --- | --- | --- |
-| Trading fees, in the token and in the index | the governed share (`holderFeeShareBps`, at most half) | the rest |
+| Trading fees: in the token and the index (Doppler), in the quote (Launch v4) | the governed share (`holderFeeShareBps`, at most half) | the rest |
 | Vested tokens | nothing | all of it |
 
 In a DAC created on the token, the treasury's part of the token arrives wrapped as the DAC's main token. Such a DAC cannot mint: its agents' rewards are paid from the treasury, so this income is what funds them.
 
-A token that was launched to somebody's own account can be committed too, with two ordinary transactions from that account:
+A token that was launched to somebody's own account can be committed too, with ordinary transactions from that account:
 
 ```bash
 pnpm bnkr-index token commit <token> --proxy <proxy> --recipient <account> --module <module factory>   # prints them; --send sends them
 ```
 
 The module factory the proxy must come from has to be named, and the proxy has to be owned by the account committing (or by whoever `--owner` names, if that is meant): a contract can call itself a fee proxy of any factory, and the income goes to whoever owns the proxy. The first transaction moves the fee rights to the proxy, for good. The second lets the proxy move the vested tokens as they unlock, and stays in that account's hands: it can withdraw the allowance, and `bnkr-index deal` then shows what is no longer covered. A deal on such terms activates only while the allowance covers everything still locked. Whatever that account does afterwards can hold back the vested tokens only; the fees keep reaching the deal.
+
+For a Launch v4 token that route is weaker still. Bankr's escrow lets only the beneficiary release its vest, so the proxy can pass on only what the account has released itself (`bnkr-index token release <token> --recipient <account>` prepares that transaction). Launching to a proxy in the first place avoids all of this. Its fee rights may also be in two buckets, the creators' and, on a launchpad that shares it, the early-trading surplus: `token commit` moves both.
 
 Things to know before using a proxy:
 
@@ -134,7 +151,7 @@ Things to know before using a proxy:
 - **Before a DAC attaches, anyone can trigger a payout** to the owner. Afterwards only the owning deal can: it splits what arrives during its own `claim`.
 - **Who can move the proxy on is a term of the deal.** Without `lockRoles`, the DAC can with a `DEAL_MESSAGE` proposal (`TRANSFER_PROXY`), and so can the deal's agents, whose proposal waits the deal's execution delay first: to a deal that follows, or to any address. With `lockRoles` nobody can; the proxy goes back to whoever held it before, once the kernel has closed the deal: free of the takeover if that is its creator, still taken over if it is an earlier deal, which then collects and splits its income as before.
 - **Write the vesting term for the day of the approval.** `vestingLocked` is what must not have vested yet when the deal activates. Vesting runs with time, so name what will be left once the vote is over; terms that already cannot be met are refused when the deal is proposed.
-- **The deal checks the pool, not the launch.** It requires a locked pool quoted in a Bankr index. A token launched outside Bankr's standard configuration can be built so that its pool leaves the locked state later, which ends the fee income (vested tokens keep coming). Look at how a token was launched before voting on it.
+- **The deal checks the pool, not the launch.** A Doppler token's deal requires a locked pool quoted in the index. A token launched outside Bankr's standard configuration can be built so that its pool leaves the locked state later, which ends the fee income (vested tokens keep coming). A Launch v4 token's deal requires a pool of Bankr's launch factory, quoted in the token the terms name (or any), whose launch allows no takeover; the factory's locker has no way to take the liquidity out. Look at how a token was launched before voting on it.
 
 ## With the DAC core CLI
 
@@ -237,13 +254,13 @@ How an allocation is computed: for the epoch's block range, every account's bala
 
 Who is not a holder:
 
-- **By name.** The zero and dead addresses, the index itself, the deal, the rewards contract, Uniswap's PoolManager, Bankr's hook and Doppler's contracts.
-- **Found on the chain, at the epoch's last block.** A liquidity pool of the token, of the kind that names its two tokens (`token0`, `token1`: Uniswap V2 and V3, Aerodrome and their forks): what it holds belongs to its liquidity providers, and a payout sent to it is lost to everybody. And any contract the DAC's own treasury calls the DAC's: its deals, their rewards contracts. Every account with at least a ten-thousandth of the epoch's weight is asked, by the build and by whoever verifies alike, so both find the same accounts.
+- **By name.** The zero and dead addresses, the index itself, the deal, the rewards contract, Uniswap's PoolManager, Bankr's hook, Doppler's contracts and Bankr's Launch v4 contracts (factory, fee ledger, hook, locker).
+- **Found on the chain, at the epoch's last block.** A liquidity pool of the token, of the kind that names its two tokens (`token0`, `token1`: Uniswap V2 and V3, Aerodrome and their forks): what it holds belongs to its liquidity providers, and a payout sent to it is lost to everybody. Any contract the DAC's own treasury calls the DAC's: its deals, their rewards contracts. And any contract Bankr's launch factory calls its own (`isSuite`): a launch's vesting escrow, its holder rewards distributor, the tokens it launched. Every account with at least a ten-thousandth of the epoch's weight is asked, by the build and by whoever verifies alike, so both find the same accounts.
 - **Named by whoever builds the epoch** (`--exclude <address>`): a contract that pools the token some other way, such as a lending market or a vault, which no rule finds. `epoch build` will not write a file in which a contract takes a hundredth of the epoch or more until it is told what that contract is: `--exclude` for one that holds for others, `--pay` for a holder in its own right (a multisig, a smart wallet). Whoever verifies accepts each such exclusion by name.
 
 A smallest payout keeps dust out of a file: `--min-payout <token>=<amount>`. A share below it is not paid and not set aside either, so it stays in the budget for a later epoch. A file holds at most 200,000 allocations (holders times reward tokens); past that the build refuses and asks for one. `epoch verify` works the same split out from the file's own floors and says how much of the epoch's weight they leave unpaid; above one percent it has to be accepted (`--accept-unpaid <percent>`).
 
-The same steps pay the holders of a token under a token deal. There a balance of the DAC's wrapped main token counts as a balance of the token, so wrapping to vote costs a holder nothing. Beyond the addresses above, the token contract (it holds the unvested allocation), the fee proxy, the DAC treasury and the wrapper are never holders.
+The same steps pay the holders of a token under a token deal. There a balance of the DAC's wrapped main token counts as a balance of the token, so wrapping to vote costs a holder nothing. Beyond the addresses above, the token contract (a Doppler token holds its unvested allocation; a Launch v4 token's escrow is found by the rule above), the fee proxy, the DAC treasury and the wrapper are never holders.
 
 What keeps this honest:
 

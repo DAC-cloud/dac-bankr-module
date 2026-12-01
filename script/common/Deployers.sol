@@ -36,6 +36,7 @@ import {BnkrIndexProposalFactory} from "../../src/governance/BnkrIndexProposalFa
 import {BnkrIndexDeal} from "../../src/deals/BnkrIndexDeal.sol";
 import {BnkrIndexManagerDeal} from "../../src/deals/BnkrIndexManagerDeal.sol";
 import {BnkrTokenDeal} from "../../src/deals/BnkrTokenDeal.sol";
+import {BnkrTokenV4Deal} from "../../src/deals/BnkrTokenV4Deal.sol";
 import {IndexHolderRewardsFactory} from "../../src/rewards/IndexHolderRewards.sol";
 import {BnkrIndexEvaluatorFactory} from "../../src/evaluators/BnkrIndexEvaluatorFactory.sol";
 
@@ -46,6 +47,8 @@ library BaseMainnet {
     address internal constant USDC = 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913;
     address internal constant WETH = 0x4200000000000000000000000000000000000006;
     address internal constant DOPPLER_FEES = 0xBDF938149ac6a781F94FAa0ed45E6A0e984c6544;
+    /// Bankr's own launch factory (Launch v4): every Bankr launch since November 2026.
+    address internal constant BANKR_LAUNCH_FACTORY = 0x8cdE4Edb9A51909eef93F102f5Ce1b950769792E;
 
     function bankr(address rewardsFactory) internal pure returns (BankrAddresses memory) {
         return BankrAddresses({
@@ -59,7 +62,8 @@ library BaseMainnet {
             usdc: USDC,
             weth: WETH,
             rewardsFactory: rewardsFactory,
-            dopplerFees: DOPPLER_FEES
+            dopplerFees: DOPPLER_FEES,
+            bankrLaunchFactory: BANKR_LAUNCH_FACTORY
         });
     }
 }
@@ -82,6 +86,7 @@ abstract contract Deployers {
         address indexDealImpl;
         address managerDealImpl;
         address tokenDealImpl;
+        address tokenV4DealImpl;
     }
 
     /// @dev The DAC kernel and its core module. Not deployed on Base mainnet yet.
@@ -129,6 +134,7 @@ abstract contract Deployers {
         m.indexDealImpl = address(new BnkrIndexDeal(a));
         m.managerDealImpl = address(new BnkrIndexManagerDeal(a));
         m.tokenDealImpl = address(new BnkrTokenDeal(a));
+        m.tokenV4DealImpl = address(new BnkrTokenV4Deal(a));
         m.proposalFactory = new BnkrIndexProposalFactory();
         // The evaluators read an index's price through Bankr's lens, and take
         // the price module from the lens itself: the one the index is valued with.
@@ -137,11 +143,13 @@ abstract contract Deployers {
             m.indexDealImpl,
             m.managerDealImpl,
             m.tokenDealImpl,
+            m.tokenV4DealImpl,
             address(m.proposalFactory),
             address(m.evaluatorFactory),
             coreModule,
             BaseMainnet.USDC,
-            BaseMainnet.DOPPLER_FEES
+            BaseMainnet.DOPPLER_FEES,
+            BaseMainnet.BANKR_LAUNCH_FACTORY
         );
     }
 }
