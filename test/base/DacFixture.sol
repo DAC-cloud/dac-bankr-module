@@ -49,7 +49,7 @@ abstract contract DacFixture is Test, Deployers {
 
     /// @dev `treasuryToken` must already be funded to `founder` with FOUNDER_COMMITMENT.
     function deployDac(address treasuryToken, address permit2) internal {
-        Kernel memory k = deployKernel(permit2);
+        Kernel memory k = kernel(permit2);
         coreDealGovernanceFactory = k.coreDealGovernanceFactory;
         coreModule = k.coreModule;
         dacFactory = k.dacFactory;

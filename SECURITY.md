@@ -203,6 +203,12 @@ If one of these is upgraded or misbehaves, the deals built on it are affected.
   activation hook. Only if the index has no complete price in that block is
   the start the first complete reading afterwards, which anyone can take; the
   kernel then emits `EvaluatorActivationSkipped`.
+- **A manager deal inherits the index's running plan.** The terms the DAC votes
+  on fix the index's components, fee and roles, not its rebalancing plan. A
+  plan the previous rebalancer proposed (with Bankr's 48-hour notice and its
+  loss budget) goes on after the handover, in the deal's name, until the deal's
+  agents or the DAC cancel it; neither has to wait to do so. `bnkr-index index`
+  shows a running plan; look before approving.
 - **A gift to an index counts as its value.** Bankr values an index by what its
   vault holds of its components, however that got there. Whoever sends an index
   its own components, or buys shares and gives them up (`redeem` with every

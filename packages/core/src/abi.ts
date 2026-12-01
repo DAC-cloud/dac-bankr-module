@@ -79,6 +79,9 @@ export const rebalancerAbi = parseAbi([
   "function pendingRebalancerOf(address vault) view returns (address)",
   "function modeOf(address vault) view returns (ModeView)",
   "function nextProposalAt(address vault) view returns (uint64)",
+  "struct Target { address token; uint16 weightBps; }",
+  "struct PlanView { uint64 id; uint8 status; bool isAuto; uint64 proposedAt; uint64 startAt; uint64 expiresAt; bool usesSigned; uint16 lossBudgetBps; uint16 soldCapBps; uint128 navPerShareStartE18; uint128 lossPerShareE18; uint128 lossReservedPerShareE18; uint128 soldPerShareE18; uint128 signedSoldPerShareE18; uint128 bucketPerShareE18; uint64 bucketUpdatedAt; uint64 frozenAt; uint8 freezeReason; uint64 signerEpochAtStart; uint64 trancheCount; Target[] targets; }",
+  "function planOf(address vault) view returns (PlanView)",
 ]);
 
 export const feeSplitterAbi = parseAbi([

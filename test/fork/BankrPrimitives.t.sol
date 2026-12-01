@@ -214,6 +214,10 @@ contract BankrPrimitivesTest is BaseFork {
         deal_.exec(address(REBALANCER), abi.encodeWithSignature("acceptRebalancer(address)", BBULL));
         assertEq(REBALANCER.rebalancerOf(BBULL), address(deal_));
 
+        // At the fork block BBULL has a plan of its owner's in progress, which
+        // the new rebalancer inherits. A new plan waits until it is cancelled.
+        deal_.exec(address(REBALANCER), abi.encodeWithSignature("cancelPlan(address)", BBULL));
+
         // Shift 2% of weight between the first two components.
         address[] memory comps = IIndexVault(BBULL).components();
         Target[] memory targets = new Target[](comps.length);

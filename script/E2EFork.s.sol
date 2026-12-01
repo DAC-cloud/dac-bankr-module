@@ -144,7 +144,7 @@ contract E2EFork is Script, Deployers {
         address founder = vm.addr(FOUNDER_KEY);
         vm.startBroadcast(FOUNDER_KEY);
 
-        Kernel memory k = deployKernel(BaseMainnet.PERMIT2);
+        Kernel memory k = kernel(BaseMainnet.PERMIT2);
         BnkrModule memory m = deployBnkrModule(address(k.coreModule));
 
         (address dacAddr, address mainToken,) = k.dacFactory

@@ -147,7 +147,7 @@ contract E2ETokenFork is Script, Deployers {
     /// The DAC kernel and the module. No DAC yet: it comes after the token.
     function stage1() external {
         vm.startBroadcast(CREATOR_KEY);
-        Kernel memory k = deployKernel(BaseMainnet.PERMIT2);
+        Kernel memory k = kernel(BaseMainnet.PERMIT2);
         BnkrModule memory m = deployBnkrModule(address(k.coreModule));
         vm.stopBroadcast();
 

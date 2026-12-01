@@ -5,6 +5,7 @@ import "forge-std/Test.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {BaseFork, Trader} from "./BaseFork.sol";
 import {DacFixture} from "../base/DacFixture.sol";
+import {BaseMainnet} from "../../script/common/Deployers.sol";
 import {DealParams, ProposalParams} from "dac-cloud/interfaces/Structs.sol";
 import {MathLib} from "dac-cloud/kernel/libraries/MathLib.sol";
 import {CoreEvaluatorType} from "dac-cloud/modules/core/CoreModuleDeals.sol";
@@ -47,6 +48,8 @@ abstract contract BnkrFixture is BaseFork, DacFixture {
         forkBase();
         fundUsdc(founder, FOUNDER_COMMITMENT);
         deployDac(address(USDC), PERMIT2);
+        // Every fork suite runs on the kernel deployed on Base, never on one of its own.
+        require(address(dacFactory) == BaseMainnet.DAC_FACTORY, "not the deployed DAC kernel");
 
         BnkrModule memory m = deployBnkrModule(address(coreModule));
         module = m.module;

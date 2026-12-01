@@ -4,20 +4,19 @@ pragma solidity ^0.8.20;
 import {Script} from "forge-std/Script.sol";
 import {console2} from "forge-std/console2.sol";
 import {IModuleFactory} from "dac-cloud/interfaces/IModuleFactory.sol";
-import {Deployers} from "./common/Deployers.sol";
+import {Deployers, BaseMainnet} from "./common/Deployers.sol";
 
-/// @notice Deploys the module on Base mainnet, next to a DAC.cloud kernel that
-///         is already there.
+/// @notice Deploys the module on Base mainnet, next to the DAC.cloud kernel
+///         deployed there (BaseMainnet.CORE_MODULE).
 ///
-///           CORE_MODULE=<the kernel's core module factory> \
-///             forge script script/Deploy.s.sol --rpc-url base --broadcast --private-key <deployer key>
+///           forge script script/Deploy.s.sol --rpc-url base --broadcast --private-key <deployer key>
 ///
 ///         (or `--account <keystore>` in place of the key: without either,
 ///         forge refuses to broadcast from its default sender.)
 ///
 ///         Nothing deployed here has an owner or an admin key. The contracts are
 ///         bound at construction, for good, to Bankr's and Doppler's Base mainnet
-///         addresses (script/common/Deployers.sol) and to that core module, whose
+///         addresses (script/common/Deployers.sol) and to the kernel's core module, whose
 ///         revenue evaluator the deals accept. A DAC starts using the module by
 ///         approving the printed factory address with an ADD_MODULE proposal.
 contract Deploy is Script, Deployers {
@@ -28,8 +27,10 @@ contract Deploy is Script, Deployers {
 
     function run() external returns (BnkrModule memory m) {
         require(block.chainid == 8453, "Base mainnet only: the Bankr and Doppler addresses are fixed");
-        address coreModule = vm.envAddress("CORE_MODULE");
-        // A wrong address here cannot be corrected later, so check what answers.
+        // The kernel's own core module, at its fixed address. A wrong one here
+        // could never be corrected, so no address is taken from outside, and
+        // what answers there is checked as well.
+        address coreModule = BaseMainnet.CORE_MODULE;
         (bool ok, bytes memory id) = coreModule.staticcall(abi.encodeCall(IModuleFactory.moduleId, ()));
         require(
             ok && id.length == 32 && abi.decode(id, (bytes32)) == bytes32("dac.core"),

@@ -31,7 +31,10 @@ library BankrErrors {
 /// @notice Base mainnet addresses and a pinned fork for every fork test.
 abstract contract BaseFork is Test {
     // Pinned inside the US session on 2026-11-12 so every stock has a fresh price.
-    uint256 internal constant FORK_BLOCK = 56_526_757;
+    /// 2026-11-30, 18:25 UTC: the US stock market is open, so Bankr's stock
+    /// indexes have fresh prices. After the DAC kernel's deployment on Base
+    /// (block 64,324,990) and Bankr's Launch v4 contracts.
+    uint256 internal constant FORK_BLOCK = 64_363_830;
 
     // Bankr index stack (contracts commit 5bef984)
     IIndexFactory internal constant FACTORY = IIndexFactory(0x49a3A6D33110425099A9f070d22f576f592b46eB);
@@ -72,13 +75,7 @@ abstract contract BaseFork is Test {
     address internal constant BSTACK_OWNER = 0x812DB9B2691A457b67Eb72f6B76A7fb4413D33F7;
 
     function forkBase() internal {
-        vm.createSelectFork(vm.rpcUrl("base"), forkBlock());
-    }
-
-    /// @dev The block a suite forks. Bankr's own launch contracts (Launch v4)
-    ///      exist from the end of November 2026: their suites fork later.
-    function forkBlock() internal view virtual returns (uint256) {
-        return FORK_BLOCK;
+        vm.createSelectFork(vm.rpcUrl("base"), FORK_BLOCK);
     }
 
     /// @dev The v4 PoolManager holds millions of USDC; pull test funds from it.

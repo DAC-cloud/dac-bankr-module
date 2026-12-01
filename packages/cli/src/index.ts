@@ -236,6 +236,23 @@ async function tokenLabel(client: PublicClient, token: Address): Promise<{ symbo
 }
 
 const MODES = ["Off", "Manual", "Auto"];
+/** Bankr's PlanStatus. */
+const PLAN_STATUSES = ["none", "NOTICE", "ACTIVE", "FROZEN", "completed", "expired", "cancelled", "loss-stopped"];
+
+/**
+ * A plan still running on the index (in its notice period, active or frozen),
+ * whoever proposed it. A deal that takes the index over inherits it: it goes on
+ * in the deal's name until the deal's agents or the DAC cancel it.
+ */
+async function printPlan(client: PublicClient, vault: Address): Promise<void> {
+  const plan = await client.readContract({ address: BASE_MAINNET.rebalancer, abi: rebalancerAbi, functionName: "planOf", args: [vault] });
+  if (plan.status < 1 || plan.status > 3) return;
+  const at = (s: bigint) => new Date(Number(s) * 1000).toISOString().slice(0, 16) + "Z";
+  console.log(
+    `  plan              #${plan.id} ${PLAN_STATUSES[plan.status]}${plan.isAuto ? " (automatic)" : ""}, from ${at(plan.startAt)} until ${at(plan.expiresAt)}, ` +
+      `loss budget ${plan.lossBudgetBps} bps: it runs under whoever holds the index until cancelled`,
+  );
+}
 const STATUSES = ["PENDING", "ACTIVE", "RECLAIMED", "ENDED"];
 const ZERO = "0x0000000000000000000000000000000000000000";
 
@@ -404,6 +421,7 @@ program
     console.log(`  mode              ${MODES[mode.current.mode] ?? mode.current.mode}${mode.pendingEffectiveAt ? `  (-> ${MODES[mode.pending.mode]} at ${new Date(Number(mode.pendingEffectiveAt) * 1000).toISOString()})` : ""}`);
     console.log(`  index fee         ${feeBps} bps, creator share ${creatorShare} bps`);
     console.log(`  NAV               $${formatUnits(nav[0], 18)}  ($${formatUnits(nav[2], 18)} per share, ${formatUnits(nav[1], 18)} shares)`);
+    await printPlan(client, vault);
     console.log("  basket");
     for (const token of components) {
       const [weight, label] = await Promise.all([
@@ -440,6 +458,7 @@ program
     console.log(`deal ${deal}  ${STATUSES[status] ?? status}`);
     await printListing(client, deal, opts.dac);
     console.log(`  index             ${vault}`);
+    await printPlan(client, vault);
     console.log(`  handed over by    ${handoverFrom}`);
     // Bankr keeps the fee role apart from the index: it goes back to whoever held it, if that is somebody else.
     const feeFrom = await client.readContract({ ...read, functionName: "feeFrom" }).catch(() => ZERO as Address);

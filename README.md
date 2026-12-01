@@ -18,7 +18,7 @@ A [DAC.cloud](https://dac.cloud) module that puts a Bankr index, and the tokens 
 
 ### Contracts
 
-- `BnkrIndexManagerDeal` takes over an existing index. The owner offers the rebalancer role at Bankr; the deal accepts it inside the DAC's approval, and only if the live index matches the terms the DAC voted on. Before offering anything to a deal, check that it is what it says: `bnkr-index deal <deal> --dac <the DAC you mean>` shows whether that DAC lists it.
+- `BnkrIndexManagerDeal` takes over an existing index. The owner offers the rebalancer role at Bankr; the deal accepts it inside the DAC's approval, and only if the live index matches the terms the DAC voted on. Before offering anything to a deal, check that it is what it says: `bnkr-index deal <deal> --dac <the DAC you mean>` shows whether that DAC lists it. A plan the owner proposed before handing the index over keeps running under the deal until its agents (`CANCEL_PLAN`) or the DAC (by message) cancel it: `bnkr-index index <vault>` shows one, and the DAC should look before it approves.
 - `BnkrIndexDeal` creates the index inside `createDealProposal`, paid by a sponsor who authorized `(dac, proposer, amount)` on the module factory.
 - `BnkrTokenDeal` and `BnkrTokenV4Deal` take over a Bankr token's creator income through a `BnkrFeeProxy`: the first for a token Bankr launched through Doppler (paired with an index), the second for one launched through Bankr's own contracts (Launch v4, the Launch SDK). They share everything but how they read a launch (`BnkrTokenDealBase`). A deal attaches inside the DAC's approval, and only if the proxy then holds what the terms promise. Trading fees are split between the token's holders and the DAC treasury; vested tokens go to the treasury whole.
 - `BnkrFeeProxy` is the address a token is launched to before any DAC exists, through either launch path. It passes everything it earns to its owner: the creator at first, later the deal of the DAC the creator named.
@@ -74,11 +74,10 @@ Bankr's indexes trade only while every asset in them has a fresh price; for an i
 
 ## Deploying
 
-The module is deployed once per kernel, on Base mainnet: the addresses of Bankr's contracts (its indexes, its Launch v4 factory) and Doppler's are fixed in `script/common/Deployers.sol`.
+The module is deployed once per kernel, on Base mainnet: the addresses of the DAC.cloud kernel (deployed at block 64,324,990 from commit `18b3f57`, the one `lib/dac-cloud-contracts` pins), of Bankr's contracts (its indexes, its Launch v4 factory) and of Doppler are fixed in `script/common/Deployers.sol`.
 
 ```bash
-CORE_MODULE=<the kernel's core module factory> \
-  forge script script/Deploy.s.sol --rpc-url base --broadcast --private-key <deployer key>
+forge script script/Deploy.s.sol --rpc-url base --broadcast --private-key <deployer key>
 ```
 
 It deploys the four deal implementations, the proposal factory, the rewards factory and the module factory, prints the addresses and writes them to `deployments/base.json` (`DEPLOYMENT_FILE` names another file, for a run against a fork). Build with the kernel's compiler settings, which `foundry.toml` follows: the deals inherit the kernel's contracts. Nothing it deploys has an owner or can be upgraded. A DAC starts using the module by approving the module factory with an `ADD_MODULE` proposal.

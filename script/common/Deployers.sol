@@ -50,6 +50,12 @@ library BaseMainnet {
     /// Bankr's own launch factory (Launch v4): every Bankr launch since November 2026.
     address internal constant BANKR_LAUNCH_FACTORY = 0x8cdE4Edb9A51909eef93F102f5Ce1b950769792E;
 
+    /// The DAC.cloud kernel as deployed on Base (commit 18b3f57, block 64,324,990).
+    address internal constant DAC_FACTORY = 0x3471b2fc6014f8660238fE05c14b7504db500Ee2;
+    address internal constant CORE_MODULE = 0xEFDe33E4f400fA76301e5d1acEEE9b02a43Ee10b;
+    address internal constant CORE_DEAL_GOVERNANCE = 0xb3f8A9f29f240bEb19d2d268f12eD037508D6a11;
+    uint256 internal constant KERNEL_BLOCK = 64_324_990;
+
     function bankr(address rewardsFactory) internal pure returns (BankrAddresses memory) {
         return BankrAddresses({
             factory: 0x49a3A6D33110425099A9f070d22f576f592b46eB,
@@ -89,7 +95,22 @@ abstract contract Deployers {
         address tokenV4DealImpl;
     }
 
-    /// @dev The DAC kernel and its core module. Not deployed on Base mainnet yet.
+    /// @dev The DAC kernel as deployed on Base mainnet. Reverts where it is not
+    ///      (another chain, a block before its deployment).
+    function deployedKernel() internal view returns (Kernel memory k) {
+        require(BaseMainnet.DAC_FACTORY.code.length != 0, "the DAC kernel is not deployed here");
+        k.dacFactory = DACFactory(BaseMainnet.DAC_FACTORY);
+        k.coreModule = CoreModuleFactory(BaseMainnet.CORE_MODULE);
+        k.coreDealGovernanceFactory = CoreManagementProposalFactory(BaseMainnet.CORE_DEAL_GOVERNANCE);
+    }
+
+    /// @dev The kernel to build on: Base mainnet's own where it exists, a new one elsewhere.
+    function kernel(address permit2) internal returns (Kernel memory) {
+        if (BaseMainnet.DAC_FACTORY.code.length != 0) return deployedKernel();
+        return deployKernel(permit2);
+    }
+
+    /// @dev A new DAC kernel and core module, for a chain without one: a unit test's.
     function deployKernel(address permit2) internal returns (Kernel memory k) {
         k.coreDealGovernanceFactory = new CoreManagementProposalFactory();
         k.coreModule = new CoreModuleFactory(

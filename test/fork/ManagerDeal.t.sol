@@ -504,8 +504,10 @@ contract ManagerDealTest is BnkrFixture {
         assertEq(IDealCell(h.dealCell).getReturnedCapital(address(USDC)), 0);
     }
 
-    function test_manualCryptoIndex_attachAndRebalance() public {
-        // BBULL: a Manual crypto index with a Bankr-native holder share.
+    function test_cryptoIndex_attachCancelTheRunningPlanAndRebalance() public {
+        // BBULL: a crypto index with a Bankr-native holder share, and at the
+        // fork block a plan of its owner's still in progress, which a new plan
+        // waits for.
         AttachConfig memory c = AttachConfig({
             vault: BBULL,
             currentRebalancer: BBULL_OWNER,
@@ -532,6 +534,12 @@ contract ManagerDealTest is BnkrFixture {
         targets[0].weightBps += 200;
         targets[1].weightBps -= 200;
 
+        // The plan the deal inherited goes on under it until the agents stop it.
+        uint8 inherited = REBALANCER.planOf(BBULL).status;
+        assertTrue(inherited != 0 && inherited != PLAN_CANCELLED, "a plan in progress");
+        passAgentProposal(
+            h.dealAddr, ProposalParams({typ: BnkrProposalType.CANCEL_PLAN, target: address(0), i: 0, data: ""})
+        );
         passAgentProposal(
             h.dealAddr,
             ProposalParams({

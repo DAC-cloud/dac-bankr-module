@@ -22,9 +22,6 @@ import {BankrLaunchV4, IBankrLauncher, LaunchParams, LaunchResult} from "../../s
 ///         launchpad of the tests' own, launches through it, and trades on a
 ///         token's pool.
 abstract contract TokenV4Fixture is BnkrFixture {
-    /// 2026-11-30, a few blocks before a live WETH-quoted launch whose terms the launches here copy.
-    uint256 internal constant V4_FORK_BLOCK = 64_363_830;
-
     IBankrLaunchFactory internal constant LAUNCHES = BankrLaunchV4.FACTORY;
     IBankrFeeLedger internal constant LEDGER = IBankrFeeLedger(0x7C836e937831Cd5931A1ACbB9117dF9714D7d1F7);
 
@@ -33,10 +30,6 @@ abstract contract TokenV4Fixture is BnkrFixture {
     address internal stranger = makeAddr("stranger");
     Trader internal trader;
     uint64 internal pad;
-
-    function forkBlock() internal pure override returns (uint256) {
-        return V4_FORK_BLOCK;
-    }
 
     function setUpV4() internal {
         setUpModule();
