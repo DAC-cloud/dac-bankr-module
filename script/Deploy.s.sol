@@ -7,7 +7,8 @@ import {IModuleFactory} from "dac-cloud/interfaces/IModuleFactory.sol";
 import {Deployers, BaseMainnet} from "./common/Deployers.sol";
 
 /// @notice Deploys the module on Base mainnet, next to the DAC.cloud kernel
-///         deployed there (BaseMainnet.CORE_MODULE).
+///         deployed there (BaseMainnet.CORE_MODULE; a fork run that writes to
+///         its own DEPLOYMENT_FILE may name another with CORE_MODULE).
 ///
 ///           forge script script/Deploy.s.sol --rpc-url base --broadcast --private-key <deployer key>
 ///
@@ -27,10 +28,14 @@ contract Deploy is Script, Deployers {
 
     function run() external returns (BnkrModule memory m) {
         require(block.chainid == 8453, "Base mainnet only: the Bankr and Doppler addresses are fixed");
-        // The kernel's own core module, at its fixed address. A wrong one here
-        // could never be corrected, so no address is taken from outside, and
-        // what answers there is checked as well.
+        // The kernel's own core module, at its fixed address: a wrong one here
+        // could never be corrected. Only a run against a fork, which writes its
+        // addresses to a file of its own (DEPLOYMENT_FILE), may name the core
+        // module of a kernel it deployed itself (CORE_MODULE). What answers is
+        // checked either way.
+        string memory file = vm.envOr("DEPLOYMENT_FILE", OUT);
         address coreModule = BaseMainnet.CORE_MODULE;
+        if (keccak256(bytes(file)) != keccak256(bytes(OUT))) coreModule = vm.envOr("CORE_MODULE", coreModule);
         (bool ok, bytes memory id) = coreModule.staticcall(abi.encodeCall(IModuleFactory.moduleId, ()));
         require(
             ok && id.length == 32 && abi.decode(id, (bytes32)) == bytes32("dac.core"),
@@ -59,6 +64,6 @@ contract Deploy is Script, Deployers {
         vm.serializeAddress(o, "indexDealImpl", m.indexDealImpl);
         vm.serializeAddress(o, "managerDealImpl", m.managerDealImpl);
         vm.serializeAddress(o, "tokenDealImpl", m.tokenDealImpl);
-        vm.writeJson(vm.serializeAddress(o, "tokenV4DealImpl", m.tokenV4DealImpl), vm.envOr("DEPLOYMENT_FILE", OUT));
+        vm.writeJson(vm.serializeAddress(o, "tokenV4DealImpl", m.tokenV4DealImpl), file);
     }
 }
