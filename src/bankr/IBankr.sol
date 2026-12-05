@@ -134,6 +134,10 @@ interface IIndexVault {
     function seedHolder() external view returns (address);
     function createdAt() external view returns (uint64);
     function isLocked() external view returns (bool);
+    /// Shares sold or redeemed in this transaction that have not settled yet. Zero in any other.
+    function pendingSold() external view returns (uint256);
+    /// Shares the index is still streaming to its holders (Bankr's own holder share of the fee).
+    function unvested() external view returns (uint256);
     function redeem(
         uint256 shares,
         address to,

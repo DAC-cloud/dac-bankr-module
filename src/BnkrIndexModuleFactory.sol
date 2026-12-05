@@ -17,7 +17,7 @@ import {BnkrIndexEvaluatorFactory} from "./evaluators/BnkrIndexEvaluatorFactory.
 
 /// @title BnkrIndexModuleFactory
 /// @notice DAC module for governing Bankr indexes and the tokens paired with
-///         them. Three deal kinds, one proposal factory, and three evaluators
+///         them. Four deal kinds, one proposal factory, and three evaluators
 ///         of its own: one that unlocks rewards with time, and two for index
 ///         deals that unlock them with the index's price, or with how much the
 ///         index beats the basket it started from. Deals can also use the core
@@ -53,6 +53,8 @@ contract BnkrIndexModuleFactory is IModuleFactory {
     /// True for the fee proxies this factory created. A token deal takes over
     /// nothing else: only this code is known to leave the previous owner no way back.
     mapping(address => bool) public isFeeProxy;
+    /// How many fee proxies an account has created: part of the next one's address.
+    mapping(address => uint256) public feeProxyCount;
     /// sponsor => DAC => proposing agent => USDC the sponsor agreed to pay
     mapping(address => mapping(address => mapping(address => uint256))) public sponsorship;
 
@@ -196,8 +198,13 @@ contract BnkrIndexModuleFactory is IModuleFactory {
     ///         fee recipient (and vesting recipient) when launching a token on
     ///         Bankr; later, allow a DAC on it and a token deal of that DAC can
     ///         take it over.
+    /// @dev A launch names its recipient for good. The proxy's address depends
+    ///      on its creator alone (and on how many it has made), never on what
+    ///      else was created around it: a reordered block cannot put somebody
+    ///      else's proxy at the address a creator was given.
     function createFeeProxy() external returns (address proxy) {
-        proxy = address(new BnkrFeeProxy(dopplerFees, bankrLaunchFactory, msg.sender));
+        bytes32 salt = keccak256(abi.encode(msg.sender, feeProxyCount[msg.sender]++));
+        proxy = address(new BnkrFeeProxy{salt: salt}(dopplerFees, bankrLaunchFactory, msg.sender));
         isFeeProxy[proxy] = true;
         emit FeeProxyCreated(proxy, msg.sender);
     }

@@ -15,6 +15,7 @@ import {
     PoolKey
 } from "../bankr/IBankr.sol";
 import {BankrTrade} from "../bankr/BankrTrade.sol";
+import {IDealCellAdapter} from "dac-cloud/kernel/interfaces/IDealCellAdapter.sol";
 
 /// @notice Deal logic kept in a linked library so the deal contracts stay under
 ///         the contract size limit. Every function runs in the deal's own context
@@ -24,9 +25,13 @@ library BnkrIndexLib {
 
     uint256 internal constant BPS = 10_000;
 
+    /// The deals' own event, emitted from here in a deal's name.
+    event FeesClaimed(address indexed token, uint256 amount, uint256 toHolders, uint256 toTreasury);
+
     error NavUnavailable();
     error IndexTermsMismatch();
     error ComponentsMismatch();
+    error IndexUnsettled();
 
     struct BuyContext {
         IUniversalRouter router;
@@ -59,14 +64,46 @@ library BnkrIndexLib {
         bought = IERC20(vault).balanceOf(address(this)) - before;
     }
 
+    /// @notice Collects the index fees owed to the deal in `token` and passes
+    ///         them on: the holders' share to their rewards contract, the rest
+    ///         to the DAC treasury through the DealCell.
+    /// @dev A deal calls this once for each currency, inside `try`: fees in a
+    ///      currency that cannot move just now (its issuer refuses the
+    ///      treasury, say) stay at Bankr, owed to the deal, and hold up
+    ///      neither the other currency nor the index's way back.
+    function claimFee(
+        IFeeSplitter feeSplitter,
+        address token,
+        address rewards,
+        uint256 holderShareBps,
+        address dealCell
+    ) public {
+        if (feeSplitter.claimable(address(this), token) == 0) return;
+
+        uint256 amount = feeSplitter.claim(token);
+        uint256 toHolders = amount * holderShareBps / BPS;
+        uint256 rest = amount - toHolders;
+        if (toHolders > 0) IERC20(token).safeTransfer(rewards, toHolders);
+        if (rest > 0) {
+            IERC20(token).forceApprove(dealCell, rest);
+            IDealCellAdapter(dealCell).transferCapital(token, rest);
+        }
+        emit FeesClaimed(token, amount, toHolders, rest);
+    }
+
     /// @notice Hands whatever control the deal holds over `vault` back: the
-    ///         rebalancer role to `to`, the fee-recipient role to `feeTo`, with
-    ///         the fees that accrued to the deal meanwhile. Bankr keeps the two
-    ///         roles apart, and so they may have come from two parties.
+    ///         rebalancer role to `to`, the fee-recipient role to `feeTo`.
+    ///         With `withFees`, the fees that accrued to the deal meanwhile go
+    ///         to `feeTo` too: a deal that never ran passes them on, one that
+    ///         ran keeps them for the DAC. Bankr keeps the two roles apart, and
+    ///         so they may have come from two parties.
     /// @dev Bankr's rebalancer handover is two-step: `to` still has to accept it.
     ///      Bankr refuses a fee recipient that could never claim (one of its own
     ///      contracts, an index). Should `feeTo` have become one, the fee role
-    ///      goes with the index instead: giving the index back must not fail on it.
+    ///      goes with the index instead; should Bankr refuse both, or a
+    ///      currency refuse both, the role or the fees stay with the deal and
+    ///      the call can be repeated. Giving the index back never fails on its
+    ///      fees.
     function releaseRoles(
         IRebalancer rebalancer,
         IFeeSplitter feeSplitter,
@@ -74,15 +111,17 @@ library BnkrIndexLib {
         address to,
         address feeTo,
         address usdc,
-        address weth
+        address weth,
+        bool withFees
     ) public {
         if (rebalancer.rebalancerOf(vault) == address(this)) rebalancer.transferRebalancer(vault, to);
         if (feeSplitter.creatorRecipientOf(vault) == address(this)) {
             try feeSplitter.setCreatorRecipient(vault, feeTo) {}
             catch {
-                feeSplitter.setCreatorRecipient(vault, to);
+                try feeSplitter.setCreatorRecipient(vault, to) {} catch {}
             }
         }
+        if (!withFees) return;
         _claimTo(feeSplitter, usdc, feeTo, to);
         _claimTo(feeSplitter, weth, feeTo, to);
     }
@@ -91,8 +130,16 @@ library BnkrIndexLib {
         if (feeSplitter.claimable(address(this), token) == 0) return;
         try feeSplitter.claimTo(token, feeTo) {}
         catch {
-            feeSplitter.claimTo(token, to);
+            try feeSplitter.claimTo(token, to) {} catch {}
         }
+    }
+
+    /// @notice Reverts while the index is in the middle of a trade of this very
+    ///         transaction: Bankr then reports no value for it, and whoever
+    ///         sends the transaction would decide that the deal's funding is
+    ///         not invested and that its evaluators take no start.
+    function requireSettled(address vault) public view {
+        require(!IIndexVault(vault).isLocked() && IIndexVault(vault).pendingSold() == 0, IndexUnsettled());
     }
 
     /// @notice Reverts unless the live index has the fee terms a deal's terms

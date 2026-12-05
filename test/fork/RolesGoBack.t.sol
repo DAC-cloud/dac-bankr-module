@@ -274,6 +274,40 @@ contract RolesGoBackTest is BnkrFixture {
         assertEq(REBALANCER.rebalancerOf(vault), manager, "the rebalancer never gave up its own role");
     }
 
+    /// A deal that was called off holds nothing, and can still be handed
+    /// something: Bankr moves the fee role in one step, to any address. It
+    /// goes back the same way, whoever asks, with what it earned meanwhile.
+    function test_calledOff_aRoleThatReachesTheDealAfterwards_goesBackToo() public {
+        _splitRolesIndex();
+        h = _deal(manager, false);
+        deal_ = BnkrIndexManagerDeal(h.dealAddr);
+
+        vm.prank(manager);
+        deal_.reclaim();
+        assertEq(uint8(deal_.status()), uint8(BnkrIndexDealBase.Status.RECLAIMED));
+
+        // The fee owner has not noticed, and hands its role over all the same.
+        vm.prank(feeOwner);
+        FEE_SPLITTER.setCreatorRecipient(vault, address(deal_));
+        Trader t = newTrader(2_000e6);
+        buy(t, vault, 2_000e6);
+        uint256 accrued = FEE_SPLITTER.claimable(address(deal_), address(USDC));
+        assertGt(accrued, 0);
+
+        // The deal still cannot run, or pay the DAC what was never the DAC's.
+        vm.expectRevert(DACErrorsLib.NotAllowed.selector);
+        deal_.claimFees();
+        voteDacProposal(h.approvalProposalId, true);
+        vm.expectRevert(DACErrorsLib.NotAllowed.selector);
+        dac.executeDACProposal(h.approvalProposalId);
+
+        vm.prank(makeAddr("anyone"));
+        deal_.reclaim();
+        assertEq(FEE_SPLITTER.creatorRecipientOf(vault), feeOwner, "the role is its owner's again");
+        assertEq(USDC.balanceOf(feeOwner), accrued, "with the fees");
+        assertEq(uint8(deal_.status()), uint8(BnkrIndexDealBase.Status.RECLAIMED));
+    }
+
     function test_pending_theFeeOwnerCallsTheDealOff_onceItHasHandedItsRoleOver() public {
         _splitRolesIndex();
         h = _deal(manager, false);

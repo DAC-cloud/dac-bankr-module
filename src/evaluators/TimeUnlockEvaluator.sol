@@ -44,7 +44,7 @@ contract TimeUnlockEvaluator is IEvaluator {
     uint256 public immutable dealId;
     address public immutable cell;
 
-    /// The start the terms name, or the evaluator's creation if they name none.
+    /// The start the terms name, or the evaluator's creation if they name none or an earlier one.
     uint64 public immutable configuredStart;
     uint64 public immutable cliff;
     /// True when the share grows evenly between points; false when it steps up at each.
@@ -85,7 +85,9 @@ contract TimeUnlockEvaluator is IEvaluator {
         dealId = dealId_;
         cell = cell_;
 
-        configuredStart = c.start == 0 ? uint64(block.timestamp) : c.start;
+        // Never before the evaluator itself: one added to a running deal with a
+        // start in the past would count the deal's whole life as already run.
+        configuredStart = c.start > block.timestamp ? c.start : uint64(block.timestamp);
         cliff = c.cliff;
         linear = c.linear;
         closeAfter = c.closeAfter;

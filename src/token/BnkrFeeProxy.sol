@@ -77,6 +77,8 @@ contract BnkrFeeProxy is ReentrancyGuard {
     event Attached(address indexed dac, uint256 indexed dealId, address indexed deal);
     event Released(address indexed to);
     event Collected(address indexed token, address indexed quote, uint256 quoteFees, uint256 tokenFees, uint256 vested);
+    event FeesCollected(address indexed token, address indexed quote, uint256 quoteFees);
+    event TokenCollected(address indexed token, uint256 tokenFees, uint256 vested);
     event VestedPulled(address indexed token, address indexed recipient, uint256 amount);
     event FeesNotCollected(address indexed token);
 
@@ -205,6 +207,9 @@ contract BnkrFeeProxy is ReentrancyGuard {
 
     /// @notice Claims this proxy's share of `token`'s trading fees and whatever
     ///         has vested to it, and forwards all of it to the owner.
+    /// @dev All or nothing. Where one of the two cannot be paid on (a quote
+    ///      whose issuer has stopped it, say), `collectFees` and `collectToken`
+    ///      do each alone.
     /// @return quote the token's pool is quoted in this currency (zero for ETH)
     /// @return quoteFees fees forwarded in the quote currency
     /// @return tokenFees fees forwarded in the token itself
@@ -215,22 +220,47 @@ contract BnkrFeeProxy is ReentrancyGuard {
         ownerOnceAttached
         returns (address quote, uint256 quoteFees, uint256 tokenFees, uint256 vested)
     {
-        // Pays this proxy its share of the fees. A collection that fails (Doppler
-        // stops paying a pool that has left the locked state) must not hold up
-        // what has vested.
-        bool collected;
-        (quote, collected) = _collectFees(token);
-        if (!collected) emit FeesNotCollected(token);
-
-        // Whatever the proxy holds of the token beyond the vested part is fees.
+        (quote, quoteFees) = _passOnFees(token);
         (tokenFees, vested) = _payOut(token);
+        emit Collected(token, quote, quoteFees, tokenFees, vested);
+    }
+
+    /// @notice The fees alone: has the launch pay this proxy its share, and
+    ///         forwards what it then holds of the quote currency to the owner.
+    ///         A Doppler pool pays the token's side of its fees too; that stays
+    ///         here until the token is passed on (`collectToken`).
+    function collectFees(address token)
+        external
+        nonReentrant
+        ownerOnceAttached
+        returns (address quote, uint256 quoteFees)
+    {
+        (quote, quoteFees) = _passOnFees(token);
+        emit FeesCollected(token, quote, quoteFees);
+    }
+
+    /// @notice The token alone: releases what has vested to this proxy and
+    ///         forwards all it holds of the token to the owner. Nothing here
+    ///         touches the quote currency or the launch's fee contracts.
+    /// @return tokenFees what was forwarded beyond the vested part
+    /// @return vested vested tokens released and forwarded
+    function collectToken(address token)
+        external
+        nonReentrant
+        ownerOnceAttached
+        returns (uint256 tokenFees, uint256 vested)
+    {
+        (tokenFees, vested) = _payOut(token);
+        emit TokenCollected(token, tokenFees, vested);
+    }
+
+    function _passOnFees(address token) internal returns (address quote, uint256 quoteFees) {
+        quote = _collectFees(token);
         // The quote can itself be a launched token with an allocation vesting
         // here. It leaves by the same door, so its own count stays right; the
         // caller is told about `token`'s vesting only.
         (uint256 quoteOther, uint256 quoteVested) = _payOut(quote);
         quoteFees = quoteOther + quoteVested;
-
-        emit Collected(token, quote, quoteFees, tokenFees, vested);
     }
 
     /// @notice For a token launched to somebody's own account. Releases that
@@ -344,12 +374,16 @@ contract BnkrFeeProxy is ReentrancyGuard {
             return (total, released, available);
         }
         // A Doppler token keeps its one schedule (id 0) itself. A token that
-        // knows nothing of vesting has none, and cannot fail the call.
+        // knows nothing of vesting has none, and cannot fail the call: neither
+        // by not answering, nor by answering the first question by accident
+        // (a fallback that returns a word) and not the second.
         (bool ok, bytes memory answer) =
             token.staticcall{gas: VESTING_PROBE_GAS}(abi.encodeWithSelector(AVAILABLE_VESTED, holder, uint256(0)));
         if (!ok || answer.length != 32) return (0, 0, 0);
         available = abi.decode(answer, (uint256));
-        (total, released) = IDopplerToken(token).vestingOf(holder, 0);
+        (ok, answer) = token.staticcall{gas: VESTING_PROBE_GAS}(abi.encodeCall(IDopplerToken.vestingOf, (holder, 0)));
+        if (!ok || answer.length != 64) return (0, 0, 0);
+        (total, released) = abi.decode(answer, (uint256, uint256));
     }
 
     function _escrowOf(address token) internal view returns (IBankrVestingEscrow) {
@@ -357,39 +391,40 @@ contract BnkrFeeProxy is ReentrancyGuard {
         return IBankrVestingEscrow(LAUNCHES.vestingEscrowOf(token));
     }
 
-    /// @dev Has the launch pay this proxy its fees. Returns the pool's other
-    ///      currency, and whether anything was asked for and paid.
-    function _collectFees(address token) internal returns (address quote, bool collected) {
+    /// @dev Has the launch pay this proxy its fees, and returns the pool's other
+    ///      currency. A payment that fails reverts: nothing is passed over in
+    ///      silence. Whoever sends a transaction can make any payment fail
+    ///      (Uniswap refuses one from inside an open unlock, for a start), and a
+    ///      collection that went on without its fees would leave them here for
+    ///      whoever owns the proxy next. The one thing that is no failure is a
+    ///      Doppler pool that has left the locked state: Doppler pays such a
+    ///      pool nothing more, for good, and there is nothing to ask for.
+    function _collectFees(address token) internal returns (address quote) {
         (uint8 kind, bytes32 poolId, PoolKey memory key) = launchOf(token);
         require(kind != LAUNCH_NONE, UnknownToken());
         quote = key.currency0 == token ? key.currency1 : key.currency0;
 
         if (kind == LAUNCH_DOPPLER) {
-            try FEES.collectFees(poolId) {
-                collected = true;
-            } catch {}
-            return (quote, collected);
+            (,,,, uint8 poolStatus,,) = FEES.getState(token);
+            if (poolStatus == DopplerPool.STATUS_LOCKED) FEES.collectFees(poolId);
+            else emit FeesNotCollected(token);
+            return quote;
         }
 
         // The creators' bucket, and the early-trading surplus where the
         // launchpad splits it: each only if this proxy has a share in it.
-        collected = _collectBucket(BankrBuckets.creatorId(poolId));
+        _collectBucket(BankrBuckets.creatorId(poolId));
         _collectBucket(BankrBuckets.decayId(poolId));
         // What the ledger credited outside a bucket waits as a balance.
         address[] memory currencies = new address[](2);
         (currencies[0], currencies[1]) = (key.currency0, key.currency1);
         if (LEDGER.balances(address(this), currencies[0]) | LEDGER.balances(address(this), currencies[1]) != 0) {
-            try LEDGER.withdraw(new bytes32[](0), currencies) {} catch {}
+            LEDGER.withdraw(new bytes32[](0), currencies);
         }
     }
 
-    function _collectBucket(bytes32 bucketId) internal returns (bool) {
-        if (LEDGER.getShares(bucketId, address(this)) == 0) return false;
-        try LEDGER.collectFees(bucketId) {
-            return true;
-        } catch {
-            return false;
-        }
+    function _collectBucket(bytes32 bucketId) internal {
+        if (LEDGER.getShares(bucketId, address(this)) != 0) LEDGER.collectFees(bucketId);
     }
 
     /// @dev The only way anything leaves this proxy: all it holds of `currency`

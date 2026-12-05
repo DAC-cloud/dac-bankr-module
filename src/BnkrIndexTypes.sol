@@ -82,7 +82,7 @@ library BnkrProposalType {
     bytes4 internal constant PROPOSE_REBALANCE = IBnkrIndexProposals.proposeRebalance.selector;
     // no fields                                                Default quorum, never challengeable (fast safety path)
     bytes4 internal constant CANCEL_PLAN = IBnkrIndexProposals.cancelPlan.selector;
-    // data = abi.encode(ModeConfig mode)                       High quorum
+    // data = abi.encode(ModeConfig mode)                       High quorum, DAC can challenge
     bytes4 internal constant SET_MODE = IBnkrIndexProposals.setMode.selector;
     // target = new recipient                                   High quorum, DAC can challenge
     bytes4 internal constant SET_FEE_RECIPIENT = IBnkrIndexProposals.setFeeRecipient.selector;
@@ -116,14 +116,15 @@ interface IBnkrIndexMessages {
     function dacCancelEpoch() external pure returns (bytes4);
     function dacTransferProxy() external pure returns (bytes4);
     function dacPublishEpoch() external pure returns (bytes4);
+    function dacReleaseProxy() external pure returns (bytes4);
 }
 
 /// Commands the DAC itself can send through the kernel's DEAL_MESSAGE proposal
 /// (`abi.encode(dealId, kind, data)`). They are the main-token holders' direct
 /// lever over the index: stop a plan the agents started, or move the roles out,
-/// without going through the deal's staked agents. A deal takes them only while
-/// it is active, and one created with `lockRoles` takes none that moves a role
-/// out.
+/// without going through the deal's staked agents. A deal takes them while it
+/// is active; one that has ended still takes the two about reward epochs. A
+/// deal created with `lockRoles` takes none that moves a role out.
 library BnkrDealMessage {
     // no data
     bytes4 internal constant CANCEL_PLAN = IBnkrIndexMessages.dacCancelPlan.selector;
@@ -140,6 +141,10 @@ library BnkrDealMessage {
     // data = the same as a PUBLISH_EPOCH proposal's: publish a holder-rewards epoch without the
     // deal's staked agents, who may all have left once the kernel closed the deal
     bytes4 internal constant PUBLISH_EPOCH = IBnkrIndexMessages.dacPublishEpoch.selector;
+    // no data: for a token deal with locked roles that the kernel has closed. Sends its fee proxy
+    // back where it came from without the last claim `reclaim` makes first, for the case where
+    // that claim cannot be made; what the proxy still holds then goes with it
+    bytes4 internal constant RELEASE_PROXY = IBnkrIndexMessages.dacReleaseProxy.selector;
 }
 
 /*//////////////////////////////////////////////////////////////
@@ -237,9 +242,9 @@ struct IndexPerformanceConfig {
 /// `DealParams.dealConfig` of a BNKR_INDEX_MANAGER deal. The deal activates only
 /// if the live index matches these terms.
 struct AttachConfig {
-    address vault; // may be a predicted address of an index not created yet
-    // Hands the roles over, and gets them back if the deal never activates. For an
-    // index that exists it must be the index's rebalancer when the deal is created.
+    address vault; // a Bankr index that exists
+    // Hands the roles over, and gets them back if the deal never activates: the
+    // index's rebalancer when the deal is created.
     address currentRebalancer;
     bool requireFeeRecipient; // the deal must already be the fee recipient at activation
     uint16 expectedFeeBps; // IndexHook.feeBpsOf(vault)

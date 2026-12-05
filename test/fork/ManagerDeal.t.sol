@@ -303,13 +303,6 @@ contract ManagerDealTest is BnkrFixture {
 
         c = _attachConfig();
         _expectActivationRevert(c, false, BnkrIndexManagerDeal.FeeRecipientMissing.selector);
-
-        c = _attachConfig();
-        c.vault = makeAddr("not-an-index");
-        _createDeal(c, 0);
-        voteDacProposal(h.approvalProposalId, true);
-        vm.expectRevert(BnkrIndexManagerDeal.NotAnIndex.selector);
-        dac.executeDACProposal(h.approvalProposalId);
     }
 
     function test_activation_componentOrderDoesNotMatter() public {
@@ -376,20 +369,33 @@ contract ManagerDealTest is BnkrFixture {
         vm.expectRevert(DACErrorsLib.NotAllowed.selector);
         dac.executeDACProposal(h.approvalProposalId);
 
-        vm.prank(indexOwner);
-        vm.expectRevert(DACErrorsLib.NotAllowed.selector);
-        deal_.reclaim();
-    }
-
-    function test_reclaim_worksEvenIfTheIndexNeverExisted() public {
-        // A deal opened for a predicted vault address that was never created.
-        AttachConfig memory c = _attachConfig();
-        c.vault = makeAddr("never-created");
-        _createDeal(c, 0);
-
-        vm.prank(indexOwner);
+        // Calling it off again changes nothing: there is nothing left here to give back.
+        vm.prank(makeAddr("anyone"));
         deal_.reclaim();
         assertEq(uint8(deal_.status()), uint8(BnkrIndexDealBase.Status.RECLAIMED));
+        assertEq(FEE_SPLITTER.creatorRecipientOf(vault), indexOwner);
+    }
+
+    /// A deal is for an index that exists. For one still to be created, the
+    /// party the index goes back to would be the proposer's word alone: the
+    /// creator who then made the index for the deal would find it the
+    /// proposer's to call off and keep.
+    function test_create_refusesAnIndexThatDoesNotExistYet() public {
+        address creator = makeAddr("creator");
+        AttachConfig memory c = _attachConfig();
+        c.vault = FACTORY.predictVault(creator, keccak256("DACXP"));
+        c.currentRebalancer = agent; // the proposer names itself
+        DealParams memory p = dealParams(BnkrDealType.BNKR_INDEX_MANAGER, abi.encode(c), 0);
+        vm.expectRevert(BnkrIndexManagerDeal.NotAnIndex.selector);
+        vm.prank(agent);
+        dealManager.createDealProposal(p);
+
+        c.vault = makeAddr("not-an-index");
+        c.currentRebalancer = indexOwner;
+        p = dealParams(BnkrDealType.BNKR_INDEX_MANAGER, abi.encode(c), 0);
+        vm.expectRevert(BnkrIndexManagerDeal.NotAnIndex.selector);
+        vm.prank(agent);
+        dealManager.createDealProposal(p);
     }
 
     function test_create_refusesAFalsePreviousOwner() public {
@@ -935,9 +941,10 @@ contract ManagerDealTest is BnkrFixture {
         assertEq(USDC.balanceOf(address(rewards)), accrued * 2_000 / 10_000);
         assertEq(IDealCell(h.dealCell).getReturnedCapital(address(USDC)), accrued - accrued * 2_000 / 10_000);
 
-        // The deal has ended: it claims no more fees and manages the index no more.
-        vm.expectRevert(DACErrorsLib.NotAllowed.selector);
+        // The deal has ended: it manages the index no more. It would still pass
+        // on fees it was owed and could not claim; here there are none left.
         deal_.claimFees();
+        assertEq(USDC.balanceOf(address(rewards)), accrued * 2_000 / 10_000);
         vm.expectRevert(DACErrorsLib.DealIsClosed.selector);
         vm.prank(agent);
         Deal(h.dealAddr)

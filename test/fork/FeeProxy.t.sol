@@ -7,6 +7,7 @@ import {TokenFixture} from "./TokenFixture.sol";
 import {AttachConfig, BnkrDealType} from "../../src/BnkrIndexTypes.sol";
 import {BnkrFeeProxy} from "../../src/token/BnkrFeeProxy.sol";
 import {IDopplerFees} from "../../src/bankr/IDoppler.sol";
+import {PoolKey} from "../../src/bankr/IBankr.sol";
 import {BnkrIndexModuleFactory} from "../../src/BnkrIndexModuleFactory.sol";
 import {IDopplerToken, BankrLaunch} from "../../script/common/BankrLaunch.sol";
 
@@ -163,12 +164,22 @@ contract FeeProxyTest is TokenFixture {
         assertEq(next, BankrLaunch.VESTED * 60 / 365 - vested);
     }
 
-    function test_Collect_VestedTokensGetThroughWhenFeesCannotBeCollected() public {
+    /// Doppler pays a pool that has left the locked state nothing more, for
+    /// good. Nothing is asked of it then, and what has vested gets through.
+    function test_Collect_APoolThatLeftTheLockedState_PassesTheVestedTokensOn() public {
         IDopplerToken token = launchFor(address(proxy), "COMM");
         vm.warp(token.vestingStart() + 30 days);
 
-        // Doppler refuses to pay, as it does for a pool that left the locked state.
+        (address numeraire, uint256 onCurve, address hook, bytes memory data,, PoolKey memory key, int24 farTick) =
+            FEES.getState(address(token));
+        vm.mockCall(
+            address(FEES),
+            abi.encodeCall(IDopplerFees.getState, (address(token))),
+            abi.encode(numeraire, onCurve, hook, data, uint8(3), key, farTick) // 3: exited
+        );
+        // Asked all the same, Doppler would refuse.
         vm.mockCallRevert(address(FEES), abi.encodeWithSelector(IDopplerFees.collectFees.selector), "");
+
         vm.expectEmit(address(proxy));
         emit BnkrFeeProxy.FeesNotCollected(address(token));
         (, uint256 quoteFees, uint256 tokenFees, uint256 vested) = proxy.collect(address(token));
@@ -177,6 +188,36 @@ contract FeeProxyTest is TokenFixture {
         assertEq(tokenFees, 0);
         assertEq(vested, BankrLaunch.VESTED * 30 / 365);
         assertEq(token.balanceOf(creator), vested);
+    }
+
+    /// Any other failure to collect is a failure of the whole call: fees that
+    /// were passed over in silence would be whoever owns the proxy next's.
+    /// The token has a way of its own, which asks nothing of the fees.
+    function test_Collect_AFailedCollectionIsNotPassedOver_TheTokenHasItsOwnWay() public {
+        IDopplerToken token = launchFor(address(proxy), "COMM");
+        tradeBothWays(address(token), buyIndex(300e6));
+        vm.warp(token.vestingStart() + 30 days);
+
+        vm.mockCallRevert(address(FEES), abi.encodeWithSelector(IDopplerFees.collectFees.selector), "");
+        vm.expectRevert();
+        proxy.collect(address(token));
+        vm.expectRevert();
+        proxy.collectFees(address(token));
+
+        (uint256 tokenFees, uint256 vested) = proxy.collectToken(address(token));
+        assertEq(tokenFees, 0, "the fees are still at Doppler");
+        assertEq(vested, BankrLaunch.VESTED * 30 / 365);
+        assertEq(token.balanceOf(creator), vested);
+
+        // Doppler pays again: the fees come, in both currencies, and nothing of the vesting twice.
+        vm.clearMockedCalls();
+        (address quote, uint256 quoteFees) = proxy.collectFees(address(token));
+        assertEq(quote, BBULL);
+        assertGt(quoteFees, 0);
+        assertEq(IERC20(BBULL).balanceOf(creator), quoteFees);
+        (tokenFees, vested) = proxy.collectToken(address(token));
+        assertGt(tokenFees, 0, "the token's side of the fees waited in the proxy");
+        assertEq(vested, 0);
     }
 
     function test_Collect_RefusesATokenDopplerDoesNotKnow() public {

@@ -7,9 +7,19 @@ import {DealParams, ProposalParams} from "dac-cloud/interfaces/Structs.sol";
 import {DACErrorsLib} from "dac-cloud/interfaces/DACErrorsLib.sol";
 import {Deal} from "dac-cloud/kernel/Deal.sol";
 import {IDealCell} from "dac-cloud/interfaces/IDealCell.sol";
+import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import {TokenV4Fixture} from "./TokenV4Fixture.sol";
+import {InsideUnlock} from "./BaseFork.sol";
+import {PoolKey} from "../../src/bankr/IBankr.sol";
+import {Merkle} from "../base/Merkle.sol";
 import {IBankrFeeLedger, IBankrVestingEscrow} from "../../src/bankr/IBankrLaunch.sol";
-import {TokenV4DealConfig, BnkrDealType, BnkrEvaluatorType, BnkrDealMessage} from "../../src/BnkrIndexTypes.sol";
+import {
+    TokenV4DealConfig,
+    BnkrDealType,
+    BnkrEvaluatorType,
+    BnkrDealMessage,
+    BnkrProposalType
+} from "../../src/BnkrIndexTypes.sol";
 import {BnkrFeeProxy} from "../../src/token/BnkrFeeProxy.sol";
 import {BnkrTokenDealBase} from "../../src/deals/BnkrTokenDealBase.sol";
 import {BnkrTokenV4Deal} from "../../src/deals/BnkrTokenV4Deal.sol";
@@ -318,6 +328,41 @@ contract TokenV4DealTest is TokenV4Fixture {
         assertEq(uint8(deal_.status()), uint8(BnkrTokenDealBase.Status.ENDED));
     }
 
+    /// Bankr's ledger pays nothing out from inside an open Uniswap unlock. A
+    /// `reclaim` sent from there does not go on without the fees: they would
+    /// be the creator's, who gets the proxy back.
+    function test_reclaim_fromInsideAnUnlock_passesNoFeesOver() public {
+        TokenV4DealConfig memory c = proxyLaunchConfig(token, address(proxy));
+        c.governance = lockedGovernance();
+        DealParams memory p = tokenDealParams(c);
+        p.evaluatorModuleFactory = address(module);
+        p.evaluatorSelector = BnkrEvaluatorType.TIME_UNLOCK;
+        p.evaluatorConfig = abi.encode(evenUnlock(0, 30 days, 1e18, true));
+        h = createDeal(p);
+        deal_ = BnkrTokenV4Deal(h.dealAddr);
+        stakeToDeal(agent, h.dealCell, 10_000);
+        _allow();
+        voteAndExecuteDacProposal(h.approvalProposalId);
+
+        _trade();
+        uint256 owed = _claimable();
+        assertGt(owed, 0);
+        vm.warp(block.timestamp + 30 days);
+        vm.prank(agent);
+        dealManager.evaluateDeal{gas: 7_000_000}(h.dealId, 0);
+
+        InsideUnlock x = new InsideUnlock(POOL_MANAGER);
+        vm.expectRevert();
+        x.run(address(0), address(deal_), abi.encodeCall(deal_.reclaim, ()));
+        assertEq(proxy.owner(), address(deal_), "the proxy has not moved");
+
+        uint256 treasuryBefore = IERC20(WETH).balanceOf(treasury);
+        deal_.reclaim();
+        assertEq(proxy.owner(), creator);
+        assertEq(IERC20(WETH).balanceOf(treasury) - treasuryBefore, owed - owed * 2_000 / 10_000);
+        assertEq(_claimable(), 0, "nothing is left at the ledger for the creator");
+    }
+
     function test_message_dacHandsTheProxyOn() public {
         _activeDeal();
         sendDacMessage(h.dealId, BnkrDealMessage.TRANSFER_PROXY, abi.encode(stranger));
@@ -327,3 +372,251 @@ contract TokenV4DealTest is TokenV4Fixture {
     }
 }
 
+/// A plain token whose issuer can stop every transfer, or refuse one holder,
+/// as the issuer of a stock token or of a stablecoin can.
+contract StoppableToken is ERC20 {
+    bool public stopped;
+    mapping(address => bool) public refused;
+
+    constructor() ERC20("Stoppable Quote", "STOP") {}
+
+    function mint(address to, uint256 amount) external {
+        _mint(to, amount);
+    }
+
+    function stop(bool on) external {
+        stopped = on;
+    }
+
+    function refuse(address holder, bool on) external {
+        refused[holder] = on;
+    }
+
+    function _update(address from, address to, uint256 value) internal override {
+        require(!stopped && !refused[from] && !refused[to], "cannot move");
+        super._update(from, to, value);
+    }
+}
+
+/// @notice A Launch v4 token quoted in a token Bankr has not listed. Every
+///         registered launchpad allows that, so the quote can be any token at
+///         all: one of its launcher's own making, or one whose issuer can
+///         stop it. The fees come in the quote; the vested tokens do not, and
+///         must not be held by it.
+contract TokenV4OddQuoteTest is TokenV4Fixture {
+    StoppableToken quote_;
+    BnkrFeeProxy proxy;
+    address token;
+    address treasury;
+    DealHandle h;
+    BnkrTokenV4Deal deal_;
+
+    function setUp() public {
+        setUpV4();
+        treasury = dac.getAssetController();
+        quote_ = new StoppableToken();
+        quote_.mint(address(trader), 1_000_000e18);
+        trader.approveRouter(address(quote_), PERMIT2, address(ROUTER));
+
+        proxy = createProxy(creator);
+        LaunchParams memory p = BankrLaunchV4.params("Odd Quote", "ODDQ", pad, address(proxy), keccak256("ODDQ"));
+        p.quote = address(quote_);
+        // Auto-LP compounds at amounts only a listed quote has; a launch against any other goes without.
+        p.econ.autoLpBps = 0;
+        token = launch(p);
+    }
+
+    /// @dev A deal with locked roles that ends after forty days, for whatever the pool is quoted in.
+    function _lockedDeal() internal {
+        TokenV4DealConfig memory c = proxyLaunchConfig(token, address(proxy));
+        c.quote = address(0);
+        c.governance = lockedGovernance();
+        DealParams memory p = tokenDealParams(c);
+        p.evaluatorModuleFactory = address(module);
+        p.evaluatorSelector = BnkrEvaluatorType.TIME_UNLOCK;
+        p.evaluatorConfig = abi.encode(evenUnlock(0, 40 days, 1e18, true));
+        h = createDeal(p);
+        deal_ = BnkrTokenV4Deal(h.dealAddr);
+        stakeToDeal(agent, h.dealCell, 10_000);
+        vm.prank(creator);
+        proxy.allow(address(dac));
+        voteAndExecuteDacProposal(h.approvalProposalId);
+    }
+
+    function _trade() internal {
+        PoolKey memory key = poolKey(token);
+        for (uint256 i = 0; i < 5; i++) {
+            uint256 before = bal(token, address(trader));
+            trader.swap(ROUTER, key, address(quote_), 0.02e18, 0);
+            trader.swap(ROUTER, key, token, uint128((bal(token, address(trader)) - before) / 2), 0);
+        }
+    }
+
+    function _end() internal {
+        vm.prank(agent);
+        dealManager.evaluateDeal{gas: 7_000_000}(h.dealId, 0);
+        assertTrue(IDealCell(h.dealCell).isClosed());
+    }
+
+    function test_aDealTakesAQuoteNobodyListed_whenItsTermsTakeAny() public {
+        _lockedDeal();
+        assertEq(deal_.quote(), address(quote_));
+        _trade();
+        deal_.claim();
+        assertGt(bal(address(quote_), treasury), 0, "its fees reach the treasury");
+        assertGt(bal(address(quote_), address(deal_.rewards())), 0, "and the holders");
+
+        // Terms that name another quote are refused when the deal is proposed.
+        TokenV4DealConfig memory c = proxyLaunchConfig(token, address(proxy));
+        DealParams memory p = tokenDealParams(c); // names WETH
+        vm.expectRevert(BnkrTokenDealBase.PairMismatch.selector);
+        vm.prank(agent);
+        dealManager.createDealProposal(p);
+    }
+
+    /// The issuer stops every transfer of the quote: its fees stay at Bankr's
+    /// ledger, owed to the proxy. The claim of everything fails; the token's
+    /// own claim passes the vested tokens on.
+    function test_aQuoteThatIsStopped_doesNotHoldTheVestedTokens() public {
+        _lockedDeal();
+        _trade();
+        vm.warp(block.timestamp + 41 days);
+        quote_.stop(true);
+
+        vm.expectRevert();
+        deal_.claim();
+        vm.expectRevert();
+        deal_.claimFees();
+        deal_.claimToken();
+        assertGt(bal(token, treasury), 0, "the vested tokens reached the treasury");
+
+        quote_.stop(false);
+        deal_.claimFees();
+        assertGt(bal(address(quote_), treasury), 0, "and the fees, once the quote moves again");
+    }
+
+    /// The issuer refuses one holder, here the DAC's treasury. The deal ends,
+    /// and its last claim can never be made: `reclaim` does not go on without
+    /// it, and the DAC releases the proxy by message.
+    function test_aQuoteTheTreasuryCannotReceive_theDacReleasesTheEndedDealsProxy() public {
+        _lockedDeal();
+        _trade();
+        vm.warp(block.timestamp + 41 days);
+        quote_.refuse(treasury, true);
+
+        deal_.claimToken();
+        uint256 vested = bal(token, treasury);
+        assertGt(vested, 0, "the vested tokens are not held");
+
+        _end();
+        vm.expectRevert();
+        deal_.reclaim();
+        assertEq(proxy.owner(), address(deal_));
+
+        sendDacMessage(h.dealId, BnkrDealMessage.RELEASE_PROXY, "");
+        assertEq(proxy.owner(), creator);
+        assertFalse(proxy.attached());
+        assertEq(uint8(deal_.status()), uint8(BnkrTokenDealBase.Status.ENDED));
+    }
+}
+
+/// @notice A Launch v4 token quoted in a stock token (AAPLc, a B20 precompile),
+///         which Bankr lists as a quote since December 2026: after the block
+///         the other suites are pinned to, so this one forks a later one.
+contract TokenV4StockQuoteTest is TokenV4Fixture {
+    /// 2026-12-04, 19:13 UTC: the US session is open.
+    uint256 constant STOCK_QUOTE_BLOCK = 66_106_000;
+
+    BnkrFeeProxy proxy;
+    address token;
+    address treasury;
+    DealHandle h;
+    BnkrTokenV4Deal deal_;
+    IndexHolderRewards rewards;
+
+    function setUp() public {
+        vm.createSelectFork(vm.rpcUrl("base"), STOCK_QUOTE_BLOCK);
+        fundUsdc(founder, FOUNDER_COMMITMENT);
+        deployDac(address(USDC), PERMIT2);
+        BnkrModule memory m = deployBnkrModule(address(coreModule));
+        module = m.module;
+        proposalFactory = m.proposalFactory;
+        approveModule(address(module));
+        onboardAgent(agent, 100_000);
+
+        vm.deal(launcher, 1 ether);
+        vm.prank(launcher);
+        pad = BankrLaunchV4.registerOpenPad();
+        trader = newTrader(0);
+        // Twenty AAPLc out of the PoolManager's holdings.
+        vm.prank(POOL_MANAGER);
+        IERC20(AAPL).transfer(address(trader), 20e8);
+        trader.approveRouter(AAPL, PERMIT2, address(ROUTER));
+
+        treasury = dac.getAssetController();
+        proxy = createProxy(creator);
+        LaunchParams memory p = BankrLaunchV4.params("Stock Quoted", "STQ", pad, address(proxy), keccak256("STQ"));
+        p.quote = AAPL;
+        p.expectedStartTick = -400_000; // inside Bankr's window for AAPLc at this block
+        token = launch(p);
+    }
+
+    function test_feesInAStockToken_areSplitAndClaimedLikeAnyOther() public {
+        TokenV4DealConfig memory c = proxyLaunchConfig(token, address(proxy));
+        c.quote = AAPL;
+        h = createDeal(tokenDealParams(c));
+        deal_ = BnkrTokenV4Deal(h.dealAddr);
+        rewards = deal_.rewards();
+        stakeToDeal(agent, h.dealCell, 10_000);
+        vm.prank(creator);
+        proxy.allow(address(dac));
+        voteAndExecuteDacProposal(h.approvalProposalId);
+        assertEq(deal_.quote(), AAPL);
+
+        PoolKey memory key = poolKey(token);
+        for (uint256 i = 0; i < 5; i++) {
+            uint256 before = bal(token, address(trader));
+            trader.swap(ROUTER, key, AAPL, 0.05e8, 0);
+            trader.swap(ROUTER, key, token, uint128((bal(token, address(trader)) - before) / 2), 0);
+        }
+
+        uint256 treasuryBefore = bal(AAPL, treasury);
+        deal_.claim();
+        uint256 toHolders = bal(AAPL, address(rewards));
+        uint256 toTreasury = bal(AAPL, treasury) - treasuryBefore;
+        assertGt(toHolders, 0);
+        assertApproxEqAbs(toHolders * 4, toTreasury, 4, "a fifth to the holders, the rest to the treasury");
+        assertEq(bal(AAPL, address(deal_)) + bal(AAPL, address(proxy)), 0, "nothing stays on the way");
+
+        // A holder is paid the stock token by Merkle claim.
+        address holder = makeAddr("holder");
+        address[] memory tokens = new address[](1);
+        tokens[0] = AAPL;
+        uint256[] memory totals = new uint256[](1);
+        totals[0] = toHolders;
+        vm.roll(block.number + 10);
+        passAgentProposal(
+            address(deal_),
+            ProposalParams({
+                typ: BnkrProposalType.PUBLISH_EPOCH,
+                target: address(0),
+                i: 0,
+                data: abi.encode(
+                    Merkle.leaf(holder, AAPL, toHolders),
+                    rewards.nextFromBlock(),
+                    uint64(block.number - 1),
+                    tokens,
+                    totals,
+                    ""
+                )
+            })
+        );
+        skip(1 days + 1);
+        IndexHolderRewards.Claim[] memory claims = new IndexHolderRewards.Claim[](1);
+        claims[0] = IndexHolderRewards.Claim({
+            epochId: 1, account: holder, token: AAPL, amount: toHolders, proof: new bytes32[](0)
+        });
+        rewards.claim(claims);
+        assertEq(bal(AAPL, holder), toHolders);
+    }
+}

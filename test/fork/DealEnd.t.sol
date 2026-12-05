@@ -4,6 +4,7 @@ pragma solidity ^0.8.20;
 import "forge-std/Test.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {BnkrFixture} from "./BnkrFixture.sol";
+import {Trader} from "./BaseFork.sol";
 import {Merkle} from "../base/Merkle.sol";
 import {Deal} from "dac-cloud/kernel/Deal.sol";
 import {DealCell} from "dac-cloud/kernel/DealCell.sol";
@@ -454,4 +455,80 @@ contract DealEndTest is BnkrFixture {
         Deal(h.dealAddr).executeStakedAgentProposal(id);
         assertEq(rewards.epochCount(), 1);
     }
+
+    /*//////////////////////////////////////////////////////////////
+                     FEES THAT CANNOT MOVE JUST NOW
+    //////////////////////////////////////////////////////////////*/
+
+    /// USDC's issuer can refuse a holder. Should it refuse the DAC's treasury,
+    /// the deal's USDC fees cannot be passed on: they stay at Bankr, owed to
+    /// the deal. They hold up neither the fees in the other currency nor,
+    /// when a deal with locked roles ends, the index's way back.
+    function test_feesThatCannotMove_holdNeitherTheOtherCurrencyNorTheIndex() public {
+        _timeDeal(true, true);
+        Trader t = newTrader(5_000e6);
+        buy(t, vault, 5_000e6);
+        uint256 owed = FEE_SPLITTER.claimable(address(deal_), address(USDC));
+        assertGt(owed, 0);
+
+        address treasury = dac.getAssetController();
+        IUsdcBlacklist usdc = IUsdcBlacklist(address(USDC));
+        vm.prank(usdc.blacklister());
+        usdc.blacklist(treasury);
+
+        // The claim goes through for what can move, and says what could not.
+        vm.expectEmit(address(deal_));
+        emit BnkrIndexDealBase.FeesNotClaimed(address(USDC));
+        deal_.claimFees();
+        assertEq(FEE_SPLITTER.claimable(address(deal_), address(USDC)), owed, "still owed to the deal");
+        assertEq(USDC.balanceOf(address(rewards)), 0, "nothing was half-paid");
+
+        // The deal ends, and the index goes back to its owner all the same.
+        uint256 ownersOwn = FEE_SPLITTER.claimable(indexOwner, address(USDC)); // from before the handover
+        vm.warp(block.timestamp + 30 days);
+        vm.prank(agent);
+        dealManager.evaluateDeal{gas: 7_000_000}(h.dealId, 0);
+        assertTrue(_closed());
+        deal_.reclaim();
+        assertEq(uint8(deal_.status()), uint8(BnkrIndexDealBase.Status.ENDED));
+        assertEq(REBALANCER.pendingRebalancerOf(vault), indexOwner, "offered back");
+        assertEq(FEE_SPLITTER.creatorRecipientOf(vault), indexOwner);
+        // What the deal earned is not the owner's: it waits for the DAC.
+        assertEq(FEE_SPLITTER.claimable(address(deal_), address(USDC)), owed);
+        assertEq(FEE_SPLITTER.claimable(indexOwner, address(USDC)), ownersOwn);
+
+        // Once the treasury can receive USDC again, anybody passes it on, split as ever.
+        vm.prank(usdc.blacklister());
+        usdc.unBlacklist(treasury);
+        uint256 treasuryBefore = USDC.balanceOf(treasury);
+        deal_.claimFees();
+        assertEq(USDC.balanceOf(address(rewards)), owed * 2_000 / 10_000);
+        assertEq(USDC.balanceOf(treasury) - treasuryBefore, owed - owed * 2_000 / 10_000);
+        assertEq(FEE_SPLITTER.claimable(address(deal_), address(USDC)), 0);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                    A TRANCHE BEFORE THE FIRST EVALUATION
+    //////////////////////////////////////////////////////////////*/
+
+    /// What an evaluator had not yet handed to the kernel when a tranche adds
+    /// rewards unlocks on the larger total. Only what was evaluated before
+    /// stays what it was: here nothing was, so the time already passed counts
+    /// for the tranche's rewards too. Evaluate first, then grant the tranche.
+    function test_aTrancheGrantedBeforeAnyEvaluation_unlocksForTheTimeAlreadyPassedToo() public {
+        _timeDeal(false, false);
+        vm.warp(vm.getBlockTimestamp() + 15 days); // half of the schedule has run, nothing handed over yet
+        _tranche(1_000e6, 100_000e18);
+        assertEq(_converted(), 0);
+
+        vm.warp(vm.getBlockTimestamp() + 15 days);
+        _evaluate();
+        assertEq(_converted(), 1e18, "every reward, the tranche's included");
+    }
+}
+
+interface IUsdcBlacklist {
+    function blacklister() external view returns (address);
+    function blacklist(address account) external;
+    function unBlacklist(address account) external;
 }

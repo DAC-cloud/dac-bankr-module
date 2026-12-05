@@ -13,7 +13,8 @@ import {
     IComponentRegistry,
     IUniversalRouter,
     IPermit2Allowance,
-    PoolKey
+    PoolKey,
+    IIndexVault
 } from "../../src/bankr/IBankr.sol";
 import {BankrTrade} from "../../src/bankr/BankrTrade.sol";
 
@@ -120,5 +121,40 @@ contract Trader {
                 revert(add(ret, 0x20), mload(ret))
             }
         }
+    }
+}
+
+interface IPoolManagerUnlock {
+    function unlock(bytes calldata data) external returns (bytes memory);
+}
+
+/// @notice Makes a call from inside a Uniswap PoolManager unlock, as any
+///         contract can. Given an index it holds a unit of, it redeems that
+///         unit first: for the rest of the unlock Bankr then takes the index
+///         for unsettled and reports no value for it.
+contract InsideUnlock {
+    address internal immutable poolManager;
+
+    constructor(address poolManager_) {
+        poolManager = poolManager_;
+    }
+
+    function run(address index, address target, bytes calldata data) external {
+        IPoolManagerUnlock(poolManager).unlock(abi.encode(index, target, data));
+    }
+
+    function unlockCallback(bytes calldata raw) external returns (bytes memory) {
+        require(msg.sender == poolManager);
+        (address index, address target, bytes memory data) = abi.decode(raw, (address, address, bytes));
+        if (index != address(0)) {
+            IIndexVault(index).redeem(1, address(this), new address[](0), new uint256[](0), new address[](0));
+        }
+        (bool ok, bytes memory ret) = target.call(data);
+        if (!ok) {
+            assembly {
+                revert(add(ret, 0x20), mload(ret))
+            }
+        }
+        return "";
     }
 }

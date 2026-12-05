@@ -2,11 +2,14 @@
 pragma solidity ^0.8.20;
 
 import "forge-std/Test.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {BnkrFixture} from "./BnkrFixture.sol";
+import {Trader, InsideUnlock} from "./BaseFork.sol";
 import {DealParams} from "dac-cloud/interfaces/Structs.sol";
 import {IDealCell} from "dac-cloud/interfaces/IDealCell.sol";
 import {DACErrorsLib} from "dac-cloud/interfaces/DACErrorsLib.sol";
-import {IIndexLens, IIndexVault} from "../../src/bankr/IBankr.sol";
+import {IIndexLens, IIndexVault, CreateParams, ModeConfig} from "../../src/bankr/IBankr.sol";
+import {BnkrIndexLib} from "../../src/libraries/BnkrIndexLib.sol";
 import {AttachConfig, BnkrDealType, BnkrEvaluatorType, IndexPerformanceConfig} from "../../src/BnkrIndexTypes.sol";
 import {BnkrIndexManagerDeal} from "../../src/deals/BnkrIndexManagerDeal.sol";
 import {IndexPerformanceEvaluator} from "../../src/evaluators/IndexPerformanceEvaluator.sol";
@@ -254,5 +257,76 @@ contract IndexEvaluatorsForkTest is BnkrFixture {
         assertFalse(measured, "the starting basket cannot be priced");
         _evaluateAs(agent);
         assertEq(IDealCell(h.dealCell).rewardsConvertedPct(), 0);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                    AN APPROVAL WHILE THE INDEX IS MID-TRADE
+    //////////////////////////////////////////////////////////////*/
+
+    /// Anyone may execute the DAC's approval. From inside a Uniswap unlock in
+    /// which it has redeemed one unit of the index, the executor would have
+    /// Bankr report no value for the index: the approval would go through with
+    /// the evaluator's start left open, for whoever takes it at a moment that
+    /// suits them. The approval does not run there.
+    function test_theApproval_isNotExecutedWhileTheIndexIsMidTrade() public {
+        IndexPriceEvaluator e = IndexPriceEvaluator(address(_stockDeal(BnkrEvaluatorType.INDEX_PRICE, _terms(0))));
+
+        Trader t = newTrader(10e6);
+        buy(t, stocks, 10e6);
+        InsideUnlock x = new InsideUnlock(POOL_MANAGER);
+        t.exec(stocks, abi.encodeCall(IERC20.transfer, (address(x), 1)));
+        voteDacProposal(h.approvalProposalId, true);
+
+        vm.expectRevert(BnkrIndexLib.IndexUnsettled.selector);
+        x.run(stocks, address(dac), abi.encodeCall(dac.executeDACProposal, (h.approvalProposalId)));
+        assertFalse(IDealCell(h.dealCell).isApproved());
+
+        // Sent plainly it goes through, and the start is taken in it.
+        uint256 fair = _priceOf(stocks);
+        dac.executeDACProposal(h.approvalProposalId);
+        assertEq(e.startedAt(), block.timestamp);
+        assertEq(e.startPrice(), fair);
+        vm.expectRevert(IndexPerformanceEvaluator.CannotStartNow.selector);
+        e.start();
+    }
+
+    /// The basket is written down for every share that could be redeemed, so
+    /// an index with less than one whole share out beside the burned one has
+    /// its start taken at the approval like any other.
+    function test_basket_startsAtTheApproval_withLessThanAShareOut() public {
+        (address[] memory components, uint16[] memory weights) = stockBasket();
+        address owner = makeAddr("small-index-owner");
+        fundUsdc(owner, 350e6);
+        vm.startPrank(owner);
+        USDC.approve(address(FACTORY), 350e6);
+        address small = FACTORY.createIndex(
+            CreateParams({
+                name: "Small",
+                symbol: "DACXS",
+                components: components,
+                weightsBps: weights,
+                rebalance: ModeConfig({mode: 1, rule: 0, driftBps: 0}),
+                rebalancer: address(0),
+                feeRecipient: address(0),
+                payToken: address(USDC),
+                deadMintAmount: 200e6,
+                creatorBuyAmount: 150e6,
+                creatorBuyMinShares: 0.7e18,
+                salt: keccak256("DACXS"),
+                feeBps: 50,
+                holderShareBps: 0
+            })
+        );
+        vm.stopPrank();
+
+        IndexBasketEvaluator e =
+            IndexBasketEvaluator(address(_deal(small, owner, 6000, BnkrEvaluatorType.INDEX_BASKET, _terms(0))));
+        _approve();
+        assertEq(e.startedAt(), IDealCell(h.dealCell).approvedAt(), "taken at the approval");
+        assertLt(e.basketShares(), 1e18, "for the three quarters of a share that are out");
+        assertEq(e.basket().length, 5);
+        (bool measured, uint256 level) = e.level();
+        assertTrue(measured);
+        assertApproxEqAbs(level, 1e18, 1e13, "where it started, to the stocks' eight decimals");
     }
 }

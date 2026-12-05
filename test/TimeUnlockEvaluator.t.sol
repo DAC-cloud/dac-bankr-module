@@ -299,6 +299,19 @@ contract TimeUnlockEvaluatorTest is Test {
         assertEq(e.vested(), 0.5e18);
     }
 
+    /// Nor do its terms get it there: a start they name in the past is the
+    /// evaluator's own creation, or the whole schedule would be due at once.
+    function test_anEvaluatorAddedToALiveDeal_cannotNameAStartBeforeItself() public {
+        kernel.approve();
+        vm.warp(t0 + 200 days);
+        TimeUnlockEvaluator e = _make(_config(uint64(t0 + 1), 0, _even(10 days, 1e18), true, 0));
+
+        assertEq(e.start(), t0 + 200 days, "its creation, not the start it named");
+        assertEq(e.vested(), 0, "nothing is due for the deal's life so far");
+        vm.warp(t0 + 210 days);
+        assertEq(e.vested(), 1e18);
+    }
+
     /*//////////////////////////////////////////////////////////////
                            CLOSING THE DEAL
     //////////////////////////////////////////////////////////////*/

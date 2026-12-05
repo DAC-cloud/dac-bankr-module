@@ -7,6 +7,7 @@ import {Deal} from "dac-cloud/kernel/Deal.sol";
 import {DealManagementProposal} from "dac-cloud/kernel/governance/DealManagementProposal.sol";
 import {IDealCell} from "dac-cloud/interfaces/IDealCell.sol";
 import {IDealCellAdapter} from "dac-cloud/kernel/interfaces/IDealCellAdapter.sol";
+import {IVoting} from "dac-cloud/interfaces/IVoting.sol";
 import {ProposalParams, VotingConfig} from "dac-cloud/interfaces/Structs.sol";
 import {DACErrorsLib} from "dac-cloud/interfaces/DACErrorsLib.sol";
 import {IndexHolderRewards, IndexHolderRewardsFactory} from "../rewards/IndexHolderRewards.sol";
@@ -76,6 +77,7 @@ abstract contract BnkrRewardsDealBase is Deal {
     error VetoRequired();
     error ExecutionWindowTooShort();
     error ExecutionDelayNotPassed(uint256 executableAt);
+    error Vetoed();
 
     constructor(address rewardsFactory) {
         REWARDS_FACTORY = IndexHolderRewardsFactory(rewardsFactory);
@@ -160,6 +162,22 @@ abstract contract BnkrRewardsDealBase is Deal {
     // deal: from here on there is somebody to answer for its proposals again.
     function _beforeRecovery(address, uint256) internal override {
         recovering = true;
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                              THE DAC'S VETO
+    //////////////////////////////////////////////////////////////*/
+
+    // A challenge the DAC voted through stops the proposal for good. The kernel
+    // holds a challenged proposal only until the challenge is executed, or
+    // until the time to execute it has run out: left unexecuted for that long,
+    // an approved veto would lapse and the proposal go through after all, with
+    // its one challenge spent. Here the DAC's vote is what counts, whether or
+    // not anybody went on to execute it. The kernel runs this for a proposal
+    // of any kind, its own included, once it has found it executable.
+    function _beforeExecuteProposal(uint256 proposalId) internal override {
+        address challenge = DealManagementProposal(getProposal(proposalId)).dacChallengeProposal();
+        require(challenge == address(0) || !IVoting(challenge).outcome(), Vetoed());
     }
 
     /*//////////////////////////////////////////////////////////////

@@ -7,7 +7,8 @@ import {Merkle} from "../base/Merkle.sol";
 import {Deal} from "dac-cloud/kernel/Deal.sol";
 import {DealManagementProposal} from "dac-cloud/kernel/governance/DealManagementProposal.sol";
 import {IVoting} from "dac-cloud/interfaces/IVoting.sol";
-import {ProposalParams} from "dac-cloud/interfaces/Structs.sol";
+import {ProposalParams, VotingConfig} from "dac-cloud/interfaces/Structs.sol";
+import {AbstractDealManagementType} from "dac-cloud/kernel/governance/AbstractDealManagementProposals.sol";
 import {DACErrorsLib} from "dac-cloud/interfaces/DACErrorsLib.sol";
 import {DACManagementProposalType} from "dac-cloud/kernel/governance/DACManagementProposals.sol";
 import {AttachConfig, BnkrDealType, BnkrProposalType, BnkrDealMessage} from "../../src/BnkrIndexTypes.sol";
@@ -23,8 +24,10 @@ import {IndexHolderRewards} from "../../src/rewards/IndexHolderRewards.sol";
 ///         vote, and the DAC can challenge it. The kernel gives a proposal one
 ///         challenge, which can be opened from the moment the proposal exists.
 ///         That challenge is the DAC's vote on the proposal: approved, it stops
-///         the proposal for good, whatever the agents vote afterwards; let run
-///         out, it does not come again.
+///         the proposal for good, whatever the agents vote afterwards and
+///         whether or not anybody goes on to execute the challenge (the kernel
+///         alone would let an approved one lapse unexecuted; the module does
+///         not); let run out, it does not come again.
 ///
 ///         The holders' rewards. Either side can publish an epoch and either
 ///         side can cancel the other's inside its challenge window, and no veto
@@ -122,6 +125,64 @@ contract DacAndAgentsTest is BnkrFixture {
         vm.expectRevert();
         Deal(h.dealAddr).executeStakedAgentProposal(proposalId);
         assertEq(REBALANCER.rebalancerOf(vault), address(deal_), "the index stays with the DAC's deal");
+    }
+
+    /// The DAC votes the challenge through and nobody executes it. The kernel
+    /// holds the proposal only while the challenge can still be executed, a day
+    /// by default; after that it would let the handover through, its one
+    /// challenge spent. The DAC's vote is what counts here: the proposal stays
+    /// stopped.
+    function test_veto_votedThroughButNeverExecuted_stillStopsTheProposalForGood() public {
+        (uint256 proposalId, DealManagementProposal proposal) = _handoverToTheThief();
+        uint256 challengeId = _veto(accomplice, proposalId);
+
+        voteDacProposal(challengeId, true); // approved; nobody executes it
+        vm.prank(agent);
+        IVoting(address(proposal)).vote(true);
+
+        // Held by the kernel while the challenge can still be executed...
+        vm.warp(vm.getBlockTimestamp() + deal_.executionDelay() + 1);
+        vm.expectRevert(DACErrorsLib.ProposalNotExecutable.selector);
+        Deal(h.dealAddr).executeStakedAgentProposal(proposalId);
+
+        // ...and by the deal once it no longer can.
+        vm.warp(vm.getBlockTimestamp() + dac.getVotingConfig().executionValidityDuration);
+        vm.expectRevert();
+        dac.executeDACProposal(challengeId);
+        vm.expectRevert(BnkrRewardsDealBase.Vetoed.selector);
+        Deal(h.dealAddr).executeStakedAgentProposal(proposalId);
+
+        assertEq(REBALANCER.pendingRebalancerOf(vault), address(0), "nothing was offered to anybody");
+        assertEq(REBALANCER.rebalancerOf(vault), address(deal_));
+    }
+
+    /// The same for a proposal of the kernel's own kinds: here, the agents
+    /// changing how long their proposals stay executable.
+    function test_veto_votedThroughButNeverExecuted_stopsAKernelProposalToo() public {
+        VotingConfig memory config = Deal(h.dealAddr).votingConfig();
+        config.executionValidityDuration = 30 days;
+        vm.prank(agent);
+        uint256 proposalId = Deal(h.dealAddr)
+            .createStakedAgentProposal(
+                ProposalParams({
+                    typ: AbstractDealManagementType.UPDATE_VOTING_CONFIG,
+                    target: address(0),
+                    i: 0,
+                    data: abi.encode(config)
+                })
+            );
+        DealManagementProposal proposal = DealManagementProposal(Deal(h.dealAddr).getProposal(proposalId));
+        uint256 challengeId = _veto(accomplice, proposalId);
+        voteDacProposal(challengeId, true);
+        vm.prank(agent);
+        IVoting(address(proposal)).vote(true);
+
+        vm.warp(vm.getBlockTimestamp() + dac.getVotingConfig().executionValidityDuration + 1);
+        vm.expectRevert(BnkrRewardsDealBase.Vetoed.selector);
+        Deal(h.dealAddr).executeStakedAgentProposal(proposalId);
+        assertEq(
+            Deal(h.dealAddr).votingConfig().executionValidityDuration, dac.getVotingConfig().executionValidityDuration
+        );
     }
 
     function test_veto_thereIsOnePerProposal_ifTheDacLetsItRunOutNothingButTheWaitIsLeft() public {

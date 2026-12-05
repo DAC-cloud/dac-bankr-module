@@ -7,6 +7,17 @@ import {TimeUnlockEvaluator} from "./TimeUnlockEvaluator.sol";
 import {IndexPriceEvaluator} from "./IndexPriceEvaluator.sol";
 import {IndexBasketEvaluator} from "./IndexBasketEvaluator.sol";
 
+/// @notice Makes the time unlock, for BnkrIndexEvaluatorFactory: the three
+///         evaluators' code does not fit into one contract.
+contract TimeUnlockEvaluatorFactory {
+    function deploy(address dac, uint256 dealId, address cell, TimeUnlockConfig calldata config)
+        external
+        returns (address)
+    {
+        return address(new TimeUnlockEvaluator(dac, dealId, cell, config));
+    }
+}
+
 /// @title BnkrIndexEvaluatorFactory
 /// @notice Makes the module's evaluators. A contract of its own because their
 ///         code would not fit into the module factory beside everything else.
@@ -19,12 +30,14 @@ contract BnkrIndexEvaluatorFactory {
     /// Bankr's lens, and the price module that lens itself values an index with.
     IIndexLens public immutable lens;
     IPriceModule public immutable priceModule;
+    TimeUnlockEvaluatorFactory public immutable timeUnlockFactory;
 
     error EvaluatorKindNotSupported(bytes4 evaluatorKind);
 
     constructor(address lens_) {
         lens = IIndexLens(lens_);
         priceModule = IPriceModule(IIndexLens(lens_).priceModule());
+        timeUnlockFactory = new TimeUnlockEvaluatorFactory();
     }
 
     function deploy(bytes4 kind, address dac, uint256 dealId, address cell, bytes calldata config)
@@ -32,7 +45,7 @@ contract BnkrIndexEvaluatorFactory {
         returns (address)
     {
         if (kind == BnkrEvaluatorType.TIME_UNLOCK) {
-            return address(new TimeUnlockEvaluator(dac, dealId, cell, abi.decode(config, (TimeUnlockConfig))));
+            return timeUnlockFactory.deploy(dac, dealId, cell, abi.decode(config, (TimeUnlockConfig)));
         }
         if (kind == BnkrEvaluatorType.INDEX_PRICE) {
             return

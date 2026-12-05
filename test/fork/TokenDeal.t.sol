@@ -4,6 +4,7 @@ pragma solidity ^0.8.20;
 import "forge-std/Test.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {TokenFixture} from "./TokenFixture.sol";
+import {InsideUnlock} from "./BaseFork.sol";
 import {DealParams, ProposalParams} from "dac-cloud/interfaces/Structs.sol";
 import {IDealCell} from "dac-cloud/interfaces/IDealCell.sol";
 import {Deal} from "dac-cloud/kernel/Deal.sol";
@@ -1007,6 +1008,103 @@ contract TokenDealTest is TokenFixture {
         _activate();
         // A kind this deal does not know, such as one meant for an index deal.
         _expectMessageRejected(BnkrDealMessage.CANCEL_PLAN, "");
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                    EACH CURRENCY HAS A WAY OF ITS OWN
+    //////////////////////////////////////////////////////////////*/
+
+    /// The fees come in the index and in the token, the vested tokens in the
+    /// token alone. A currency that cannot be passed on (its issuer refuses a
+    /// holder, say) fails the claim of everything at once, and has no hold on
+    /// the other: each can be claimed alone.
+    function test_claim_aCurrencyThatCannotMove_doesNotHoldTheOther() public {
+        _activeDeal();
+        _trade();
+        vm.warp(token.vestingStart() + 30 days);
+
+        // The index cannot reach the holders' rewards contract.
+        vm.mockCallRevert(BBULL, abi.encodeWithSelector(IERC20.transfer.selector, address(rewards)), "refused");
+        vm.expectRevert();
+        deal_.claim();
+        vm.expectRevert();
+        deal_.claimFees();
+
+        // The vested tokens are passed on all the same.
+        deal_.claimToken();
+        assertEq(token.balanceOf(treasury), BankrLaunch.VESTED * 30 / 365, "the vested tokens, whole");
+        assertEq(bal(BBULL, treasury), 0);
+
+        // Once the index moves again its fees follow; the token's side of them
+        // came into the proxy with that claim, and goes on with the next.
+        vm.clearMockedCalls();
+        deal_.claimFees();
+        assertGt(bal(BBULL, treasury), 0);
+        assertGt(bal(BBULL, address(rewards)), 0);
+        deal_.claimToken();
+        assertGt(token.balanceOf(address(rewards)), 0, "the holders' share of the fees paid in the token");
+    }
+
+    /// Whoever sends a transaction decides what it runs inside. Uniswap pays
+    /// nothing out from inside an open unlock, so a `reclaim` sent from there
+    /// would find no fees to claim. It does not go on without them: they would
+    /// be the creator's, who gets the proxy back.
+    function test_reclaim_fromInsideAnUnlock_passesNoFeesOver() public {
+        _activeDealThatCloses(true);
+        _trade(); // fees accrue; nobody claims
+        _close();
+
+        InsideUnlock x = new InsideUnlock(POOL_MANAGER);
+        vm.expectRevert();
+        x.run(address(0), address(deal_), abi.encodeCall(deal_.reclaim, ()));
+        assertEq(proxy.owner(), address(deal_), "the proxy has not moved");
+        assertEq(uint8(deal_.status()), uint8(BnkrTokenDealBase.Status.ACTIVE));
+
+        uint256 treasuryBefore = bal(BBULL, treasury);
+        deal_.reclaim();
+        assertGt(bal(BBULL, treasury), treasuryBefore, "the last fees went to the DAC");
+        assertGt(bal(BBULL, address(rewards)), 0, "and to the holders");
+        assertEq(proxy.owner(), creator);
+        proxy.collect(tokenAddr);
+        assertEq(bal(BBULL, creator), 0, "nothing was left for the creator to collect");
+    }
+
+    /// `reclaim` does not go on without its last claim. Where that claim can
+    /// never be made, the deal would keep the proxy for good: the DAC releases
+    /// it by message, and gives up what the proxy still holds.
+    function test_locked_whereTheLastClaimCannotBeMade_theDacReleasesTheProxy() public {
+        _activeDealThatCloses(true);
+        _trade();
+
+        // Only a deal with locked roles that has ended takes this message.
+        _expectMessageRejected(BnkrDealMessage.RELEASE_PROXY, "");
+        _close();
+
+        vm.mockCallRevert(BBULL, abi.encodeWithSelector(IERC20.transfer.selector, address(rewards)), "refused");
+        vm.expectRevert();
+        deal_.reclaim();
+        assertEq(proxy.owner(), address(deal_));
+
+        // What can be claimed still is: here, the token.
+        deal_.claimToken();
+        assertGt(token.balanceOf(treasury), 0);
+
+        sendDacMessage(h.dealId, BnkrDealMessage.RELEASE_PROXY, "");
+        assertEq(proxy.owner(), creator, "back with its creator");
+        assertFalse(proxy.attached(), "as good as new");
+        assertEq(uint8(deal_.status()), uint8(BnkrTokenDealBase.Status.ENDED));
+
+        // Once only: the deal has ended.
+        _expectMessageRejected(BnkrDealMessage.RELEASE_PROXY, "");
+    }
+
+    function test_message_releaseProxy_notForADealThatCanHandItsProxyOn() public {
+        _activeDealThatCloses(false);
+        _close();
+        _expectMessageRejected(BnkrDealMessage.RELEASE_PROXY, "");
+        // Such a deal's proxy leaves by the DAC's handover.
+        sendDacMessage(h.dealId, BnkrDealMessage.TRANSFER_PROXY, abi.encode(stranger));
+        assertEq(proxy.owner(), stranger);
     }
 
     function _expectMessageRejected(bytes4 kind, bytes memory data) internal {

@@ -41,6 +41,28 @@ contract KernelStub {
     }
 }
 
+/// @dev The index itself, as far as an evaluator asks it: whether it is in the
+///      middle of a trade, and how many of its shares could be redeemed.
+contract VaultStub {
+    bool public isLocked;
+    uint256 public pendingSold;
+    /// Two shares out, one of them the share Bankr burns: one could be redeemed.
+    uint256 public circulatingSupply = 2e18;
+    uint256 public unvested;
+
+    function setLocked(bool yes) external {
+        isLocked = yes;
+    }
+
+    function setPendingSold(uint256 shares) external {
+        pendingSold = shares;
+    }
+
+    function setSupply(uint256 circulating, uint256 streaming) external {
+        (circulatingSupply, unvested) = (circulating, streaming);
+    }
+}
+
 /// @dev Bankr's lens and price module, with prices a test sets by hand.
 contract BankrStub {
     uint256 public indexPrice = 2e18;
@@ -132,7 +154,8 @@ contract IndexEvaluatorsTest is Test {
     KernelStub kernel;
     BankrStub bankr;
     address manager = makeAddr("deal-manager");
-    address vault = makeAddr("index");
+    address vault;
+    VaultStub index;
     address stockA = makeAddr("stock-a");
     address stockB = makeAddr("stock-b");
     uint256 t0;
@@ -140,6 +163,8 @@ contract IndexEvaluatorsTest is Test {
     function setUp() public {
         vm.warp(1_800_000_000);
         t0 = block.timestamp;
+        index = new VaultStub();
+        vault = address(index);
         kernel = new KernelStub(manager, vault);
         bankr = new BankrStub();
 
@@ -786,6 +811,131 @@ contract IndexEvaluatorsTest is Test {
     function callEvaluate(IndexPerformanceEvaluator e) external returns (EvaluationResult[] memory) {
         vm.prank(manager);
         return e.evaluateDeal(1, address(kernel), address(0), manager);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                       AN INDEX IN THE MIDDLE OF A TRADE
+    //////////////////////////////////////////////////////////////*/
+
+    /// Bankr reports no value for an index that the same transaction has sold
+    /// or redeemed inside a Uniswap unlock that is still open. Whoever sends a
+    /// transaction can put the index there, so that is never read as "no
+    /// price": the transaction reverts.
+    function test_unsettled_theStartIsNotLeftOpen() public {
+        IndexPriceEvaluator e = _price(_terms());
+        kernel.approve();
+
+        index.setPendingSold(1);
+        bankr.setComplete(false); // what Bankr's lens says of such an index
+        vm.expectRevert(IndexPerformanceEvaluator.IndexUnsettled.selector);
+        e.start();
+        vm.expectRevert(IndexPerformanceEvaluator.IndexUnsettled.selector);
+        vm.prank(manager);
+        e.onDealActivated();
+        vm.expectRevert(IndexPerformanceEvaluator.IndexUnsettled.selector);
+        vm.prank(manager);
+        e.evaluateDeal(1, address(kernel), address(0), manager);
+        assertEq(e.startedAt(), 0);
+
+        index.setPendingSold(0);
+        index.setLocked(true);
+        vm.expectRevert(IndexPerformanceEvaluator.IndexUnsettled.selector);
+        e.start();
+
+        // Settled, with a price: the start is taken as ever.
+        index.setLocked(false);
+        bankr.setComplete(true);
+        e.start();
+        assertEq(e.startPrice(), 2e18);
+    }
+
+    function test_unsettled_aDealIsNotClosedWithoutItsLastReading() public {
+        IndexPerformanceConfig memory c = _terms();
+        c.closeAfter = 180 days;
+        IndexPriceEvaluator e = _price(c);
+        assertTrue(_approve(e));
+
+        // The last day, the index above its target. Whoever asks for the
+        // evaluation has put the index in the middle of a trade: no reading.
+        vm.warp(t0 + 180 days);
+        bankr.setIndexPrice(4e18);
+        index.setPendingSold(1);
+        bankr.setComplete(false);
+        vm.expectRevert(IndexPerformanceEvaluator.IndexUnsettled.selector);
+        vm.prank(manager);
+        e.evaluateDeal(1, address(kernel), address(0), manager);
+
+        // An index that really has no price still closes the deal at its end.
+        index.setPendingSold(0);
+        EvaluationResult[] memory results = _evaluate(e);
+        assertEq(results.length, 1);
+        assertEq(results[0].action, 3, "close");
+    }
+
+    /// An evaluator added to a deal that is already running takes its start
+    /// when it is made, or is not made at all.
+    function test_unsettled_anEvaluatorIsNotAddedWithoutItsStart() public {
+        kernel.approve();
+        index.setPendingSold(1);
+        IndexPerformanceConfig memory c = _terms();
+        vm.expectRevert(IndexPerformanceEvaluator.IndexUnsettled.selector);
+        new IndexPriceEvaluator(address(kernel), 1, address(kernel), IIndexLens(address(bankr)), c);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                      THE BASKET, SHARE FOR SHARE
+    //////////////////////////////////////////////////////////////*/
+
+    /// The basket is written down for every share that could be redeemed,
+    /// not for one: nothing is lost to rounding, whatever a share is worth.
+    function test_basket_isWrittenDownForEveryShareThatCouldBeRedeemed() public {
+        // 1,000 shares out beside the burned one, 100 of them still streaming to the holders.
+        index.setSupply(1_001e18, 100e18);
+        address[] memory tokens = new address[](2);
+        uint256[] memory amounts = new uint256[](2);
+        (tokens[0], amounts[0]) = (stockA, 0.01e18 * 900);
+        (tokens[1], amounts[1]) = (stockB, 0.02e18 * 900);
+        bankr.setBasket(tokens, amounts);
+
+        IndexBasketEvaluator e = _basket(_terms());
+        assertTrue(_approve(e));
+        assertEq(e.basketShares(), 900e18);
+        (bool measured, uint256 level) = e.level();
+        assertTrue(measured);
+        assertEq(level, 1e18, "where it started");
+
+        // The index beats its starting basket by a fifth.
+        bankr.setIndexPrice(2.4e18);
+        (, level) = e.level();
+        assertEq(level, 1.2e18);
+    }
+
+    /// With less than one share out beside the burned one, the basket of a
+    /// whole share could not be read. The start is taken all the same.
+    function test_basket_startsWithLessThanAShareOut() public {
+        index.setSupply(1.75e18, 0);
+        address[] memory tokens = new address[](2);
+        uint256[] memory amounts = new uint256[](2);
+        (tokens[0], amounts[0]) = (stockA, 0.0075e18);
+        (tokens[1], amounts[1]) = (stockB, 0.015e18);
+        bankr.setBasket(tokens, amounts);
+
+        IndexBasketEvaluator e = _basket(_terms());
+        assertTrue(_approve(e));
+        assertEq(e.basketShares(), 0.75e18);
+        (bool measured, uint256 level) = e.level();
+        assertTrue(measured);
+        assertEq(level, 1e18);
+    }
+
+    /// Nobody holds a share that could be redeemed: there is no basket yet.
+    function test_basket_noStartWhileNothingCouldBeRedeemed() public {
+        index.setSupply(1e18, 0);
+        IndexBasketEvaluator e = _basket(_terms());
+        assertFalse(_approve(e));
+        index.setSupply(1.2e18, 0.2e18);
+        vm.expectRevert(IndexPerformanceEvaluator.CannotStartNow.selector);
+        e.start();
     }
 
     function test_gas_aPriceThatIsMissing_isStillOnlyMissing() public {

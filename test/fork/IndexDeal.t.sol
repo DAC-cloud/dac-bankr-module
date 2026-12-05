@@ -4,7 +4,7 @@ pragma solidity ^0.8.20;
 import "forge-std/Test.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {BnkrFixture} from "./BnkrFixture.sol";
-import {Trader, BankrErrors} from "./BaseFork.sol";
+import {Trader, BankrErrors, InsideUnlock} from "./BaseFork.sol";
 import {DealParams, ProposalParams, VotingConfig} from "dac-cloud/interfaces/Structs.sol";
 import {IDealCell} from "dac-cloud/interfaces/IDealCell.sol";
 import {DACErrorsLib} from "dac-cloud/interfaces/DACErrorsLib.sol";
@@ -17,6 +17,7 @@ import {BnkrIndexModuleFactory} from "../../src/BnkrIndexModuleFactory.sol";
 import {BnkrIndexDealBase} from "../../src/deals/BnkrIndexDealBase.sol";
 import {BnkrRewardsDealBase} from "../../src/deals/BnkrRewardsDealBase.sol";
 import {BnkrIndexDeal} from "../../src/deals/BnkrIndexDeal.sol";
+import {BnkrIndexLib} from "../../src/libraries/BnkrIndexLib.sol";
 import {IndexHolderRewards} from "../../src/rewards/IndexHolderRewards.sol";
 
 /// @notice The creation deal against live Bankr contracts: a sponsor pays, and the
@@ -414,5 +415,26 @@ contract IndexDealTest is BnkrFixture {
         assertEq(IERC20(vault).balanceOf(address(deal_)), SEED_SHARES);
         deal_.claimSeed();
         assertEq(IERC20(vault).balanceOf(sponsor), SEED_SHARES);
+    }
+
+    /// The DAC's funding is invested inside the approval, at the index's value.
+    /// Whoever executes the approval cannot have Bankr report none: not from
+    /// inside a Uniswap unlock in which the index is being redeemed.
+    function test_approve_notWhileTheIndexIsMidTrade() public {
+        _createDeal(500e6);
+        Trader t = newTrader(10e6);
+        buy(t, vault, 10e6);
+        InsideUnlock x = new InsideUnlock(POOL_MANAGER);
+        t.exec(vault, abi.encodeCall(IERC20.transfer, (address(x), 1)));
+        voteDacProposal(h.approvalProposalId, true);
+
+        vm.expectRevert(BnkrIndexLib.IndexUnsettled.selector);
+        x.run(vault, address(dac), abi.encodeCall(dac.executeDACProposal, (h.approvalProposalId)));
+        assertEq(uint8(deal_.status()), uint8(BnkrIndexDealBase.Status.PENDING));
+
+        dac.executeDACProposal(h.approvalProposalId);
+        assertEq(uint8(deal_.status()), uint8(BnkrIndexDealBase.Status.ACTIVE));
+        assertEq(deal_.pendingInvestment(), 0, "invested in the approval");
+        assertGt(deal_.investedShares(), 0);
     }
 }

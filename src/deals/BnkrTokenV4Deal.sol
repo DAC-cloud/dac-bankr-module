@@ -12,9 +12,11 @@ import {BnkrTokenDealBase} from "./BnkrTokenDealBase.sol";
 ///         end of November 2026. See BnkrTokenDealBase for what a token deal
 ///         does.
 ///
-///         The pool is quoted in whatever the launch chose: WETH and USDC to
-///         begin with, a Bankr index or any other token Bankr allows later.
-///         The terms can require one (`quote`), or take whatever it is. Its
+///         The pool is quoted in whatever the launch chose: one of the tokens
+///         Bankr lists (WETH, USDC, a stock token), or, on a launchpad that
+///         allows it, any token at all, a Bankr index or one of the
+///         launcher's own making. The terms can require one (`quote`), or
+///         take whatever it is: the fees come in it, so look at it. Its
 ///         liquidity sits in Bankr's locker, which has no way to remove it.
 ///
 ///         A launch can allow a "community takeover": Bankr's takeover
@@ -61,6 +63,10 @@ contract BnkrTokenV4Deal is BnkrTokenDealBase {
         (bytes32 poolId, PoolKey memory key) = LAUNCHES.poolOf(token_);
         require(key.hooks != address(0), PairMismatch());
         require(!IBankrFeeLedger(LAUNCHES.ledger()).ctoEligible(BankrBuckets.creatorId(poolId)), TakeoverAllowed());
-        return key.currency0 == token_ ? key.currency1 : key.currency0;
+        address q = key.currency0 == token_ ? key.currency1 : key.currency0;
+        // Plain ETH is no quote a deal can take: it could neither receive it nor
+        // pass it to the treasury. Bankr quotes its launches in tokens.
+        require(q != address(0), PairMismatch());
+        return q;
     }
 }

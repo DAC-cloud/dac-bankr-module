@@ -45,12 +45,12 @@ contract BnkrIndexManagerDeal is BnkrIndexDealBase {
     {
         AttachConfig memory c = abi.decode(params.dealConfig, (AttachConfig));
 
-        // Whoever proposes the deal writes this field, and `reclaim` pays the
-        // index's fees to it. For an index that exists it has to be the party
-        // that really holds the index.
-        require(
-            !FACTORY.isVault(c.vault) || REBALANCER.rebalancerOf(c.vault) == c.currentRebalancer, NotTheRebalancer()
-        );
+        // The index has to exist, and whoever proposes the deal has to name the
+        // party that really holds it: `reclaim` gives the index back there. For
+        // an index still to be created that name would be the proposer's word
+        // alone, and the index its creator made for this deal would be theirs.
+        require(FACTORY.isVault(c.vault), NotAnIndex());
+        require(REBALANCER.rebalancerOf(c.vault) == c.currentRebalancer, NotTheRebalancer());
 
         vault = c.vault;
         handoverFrom = c.currentRebalancer;
@@ -65,8 +65,7 @@ contract BnkrIndexManagerDeal is BnkrIndexDealBase {
 
     // This deal takes the rebalancer role only when it activates. Until then
     // whoever holds that role holds the index, and is the one to give the rest
-    // back to. The terms' `currentRebalancer` stands in only for an index that
-    // does not exist, or one created with this deal as its rebalancer.
+    // back to. Once the deal holds the role, that is whoever handed it over.
     function _reclaimTo() internal view override returns (address) {
         address live = REBALANCER.rebalancerOf(vault);
         return live == address(0) || live == address(this) ? handoverFrom : live;
@@ -80,16 +79,13 @@ contract BnkrIndexManagerDeal is BnkrIndexDealBase {
     ///      holds it. It reads the holder when the deal is made and when it
     ///      activates, and here for anybody who asks: a holder that took the
     ///      role over in between has this called before passing it on. Nothing
-    ///      but Bankr's own record is ever noted. Zero for an index that does
-    ///      not exist yet: the role then goes with the index.
+    ///      but Bankr's own record is ever noted.
     function noteFeeRecipient() public returns (address recipient) {
         recipient = FEE_SPLITTER.creatorRecipientOf(vault);
         if (recipient != address(this)) feeFrom = recipient;
     }
 
     function _takeRoles() internal override {
-        require(FACTORY.isVault(vault), NotAnIndex());
-
         address live = REBALANCER.rebalancerOf(vault);
         if (live != address(this)) {
             // Whoever holds the index now is the one handing it over, and the one

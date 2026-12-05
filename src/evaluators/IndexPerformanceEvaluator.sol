@@ -8,7 +8,7 @@ import {IDACCell} from "dac-cloud/interfaces/IDACCell.sol";
 import {EvaluationResult} from "dac-cloud/interfaces/Structs.sol";
 import {MathLib} from "dac-cloud/kernel/libraries/MathLib.sol";
 import {DACErrorsLib} from "dac-cloud/interfaces/DACErrorsLib.sol";
-import {IIndexLens} from "../bankr/IBankr.sol";
+import {IIndexLens, IIndexVault} from "../bankr/IBankr.sol";
 import {IndexPerformanceConfig} from "../BnkrIndexTypes.sol";
 
 /// The one thing these evaluators ask of the deal: which index it manages.
@@ -69,6 +69,7 @@ abstract contract IndexPerformanceEvaluator is IEvaluator, IEvaluatorActivation 
 
     error InvalidConfig();
     error CannotStartNow();
+    error IndexUnsettled();
 
     constructor(address dac_, uint256 dealId_, address cell_, IIndexLens lens_, IndexPerformanceConfig memory c) {
         require(
@@ -123,6 +124,7 @@ abstract contract IndexPerformanceEvaluator is IEvaluator, IEvaluatorActivation 
         // Read now, not when the evaluator is made: the kernel makes it before
         // the deal has finished setting itself up.
         address v = IIndexDeal(address(IDealCell(cell).deal())).vault();
+        _requireSettled(v);
         uint256 inHand = gasleft();
         if (!_takeStart(v)) {
             _enoughGas(inHand);
@@ -146,6 +148,16 @@ abstract contract IndexPerformanceEvaluator is IEvaluator, IEvaluatorActivation 
     ///      activation hook.
     function _enoughGas(uint256 inHand) internal view {
         require(gasleft() > inHand / 8, DACErrorsLib.InsufficientGas());
+    }
+
+    /// @dev Bankr reports no value for an index that this very transaction is
+    ///      in the middle of trading: sold or redeemed inside a Uniswap unlock
+    ///      that is still open. Whoever sends a transaction can put it there
+    ///      for the price of one unit of the index, so that is never read as
+    ///      "no price": the start is not left open by it, and a deal is not
+    ///      closed without its last reading. The transaction reverts instead.
+    function _requireSettled(address v) internal view {
+        require(!IIndexVault(v).isLocked() && IIndexVault(v).pendingSold() == 0, IndexUnsettled());
     }
 
     /// @dev Records what the level is measured against. False if it cannot be read now.
@@ -223,7 +235,10 @@ abstract contract IndexPerformanceEvaluator is IEvaluator, IEvaluatorActivation 
         } else {
             uint256 inHand = gasleft();
             (bool measured, uint256 value) = _level(vault);
-            if (!measured) _enoughGas(inHand);
+            if (!measured) {
+                _enoughGas(inHand);
+                _requireSettled(vault);
+            }
             uint256 due = measured ? unlockedAt(value) : 0;
             if (due > unlocked) {
                 delta = due - unlocked;

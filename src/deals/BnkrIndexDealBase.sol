@@ -37,7 +37,8 @@ import {BankrAddresses, RewardsConfig, GovernanceTerms, BnkrProposalType, BnkrDe
 ///                      deal that controls nothing.
 ///           RECLAIMED  given back before activation. The party that handed the
 ///                      index over (`handoverFrom`) takes the roles back, and the
-///                      deal can never activate.
+///                      deal can never activate. Should a role reach it all the
+///                      same afterwards, `reclaim` sends that back too.
 ///           ENDED      a deal created with `lockRoles`, once the kernel has
 ///                      closed it and the roles have gone back the same way. It
 ///                      manages the index no more, but still answers for the
@@ -114,6 +115,7 @@ abstract contract BnkrIndexDealBase is BnkrRewardsDealBase {
     event ModeRequested(ModeConfig mode);
     event FeeRecipientSet(address indexed to);
     event RebalancerTransferStarted(address indexed to);
+    event FeesNotClaimed(address indexed token);
 
     error RebalancerRoleMissing();
     error DryRunOk();
@@ -181,6 +183,11 @@ abstract contract BnkrIndexDealBase is BnkrRewardsDealBase {
     function _beforeApprove(uint256 trancheId) internal override {
         if (trancheId != 0) return;
         require(status == Status.PENDING, DACErrorsLib.NotAllowed());
+        // Anyone may execute the DAC's approval, and Bankr reports no value for
+        // an index that the same transaction is in the middle of trading. The
+        // approval invests the DAC's funding and starts the evaluators at that
+        // value: it does not run in such a transaction.
+        BnkrIndexLib.requireSettled(vault);
 
         _takeRoles();
         require(REBALANCER.rebalancerOf(vault) == address(this), RebalancerRoleMissing());
@@ -219,7 +226,9 @@ abstract contract BnkrIndexDealBase is BnkrRewardsDealBase {
     ///
     ///         While the deal is not active: whoever holds the index, or whoever
     ///         made the deal its fee recipient, at any time; anyone, once the
-    ///         approval deadline has passed.
+    ///         approval deadline has passed. A deal given back this way can
+    ///         never activate; anyone can call this again for a role or fees
+    ///         that reach it afterwards.
     ///
     ///         A deal created with `lockRoles`: anyone, once the kernel has
     ///         closed it. Such a deal cannot hand its roles to anybody else, so
@@ -231,6 +240,10 @@ abstract contract BnkrIndexDealBase is BnkrRewardsDealBase {
     function reclaim() external nonReentrant {
         address to = _reclaimTo();
         address feeTo = feeFrom == address(0) ? to : feeFrom;
+        // What accrued to a deal that never ran was never the DAC's: it goes
+        // back with the fee role. What a deal earned while it ran is the DAC's
+        // and its holders', and stays claimable for them (`claimFees`).
+        bool ran;
         if (status == Status.PENDING) {
             // The fee side only once it has handed its role over: before that
             // it has nothing here to take back, and no say in the deal.
@@ -240,20 +253,15 @@ abstract contract BnkrIndexDealBase is BnkrRewardsDealBase {
                 DACErrorsLib.NotAuthorized()
             );
             status = Status.RECLAIMED;
-        } else {
-            require(
-                (status == Status.ACTIVE || status == Status.ENDED) && rolesLocked && IDealCell(dealCell).isClosed(),
-                DACErrorsLib.NotAllowed()
-            );
-            // What the index earned while the deal ran is the DAC's and its holders'.
+        } else if (status != Status.RECLAIMED) {
+            require(rolesLocked && IDealCell(dealCell).isClosed(), DACErrorsLib.NotAllowed());
+            ran = true;
             _claimFee(address(USDC));
             _claimFee(WETH);
             status = Status.ENDED;
         }
 
-        // The roles, and for a deal that never ran the fees that accrued to it
-        // in the meantime: those were never the DAC's.
-        BnkrIndexLib.releaseRoles(REBALANCER, FEE_SPLITTER, vault, to, feeTo, address(USDC), WETH);
+        BnkrIndexLib.releaseRoles(REBALANCER, FEE_SPLITTER, vault, to, feeTo, address(USDC), WETH, !ran);
 
         emit Reclaimed(to);
     }
@@ -360,20 +368,22 @@ abstract contract BnkrIndexDealBase is BnkrRewardsDealBase {
     /// @notice Collects the index fees owed to this deal. A governed share joins
     ///         the holders' budget; the rest returns to the DAC treasury through
     ///         the DealCell, the only path an evaluator counts as revenue.
+    ///         Anyone may call it: every destination is fixed. A deal that has
+    ///         ended still passes on what it earned to the last.
     function claimFees() external nonReentrant {
-        require(status == Status.ACTIVE, DACErrorsLib.NotAllowed());
+        _requireOpenFor(true);
         _claimFee(address(USDC));
         _claimFee(WETH);
     }
 
+    /// @dev Each currency in a call of its own. One that cannot move just now
+    ///      keeps its fees at Bankr, owed to this deal, for a later call: it
+    ///      holds up neither the other currency nor, in `reclaim`, the index.
     function _claimFee(address token) internal {
-        if (FEE_SPLITTER.claimable(address(this), token) == 0) return;
-
-        uint256 amount = FEE_SPLITTER.claim(token);
-        uint256 rest = _shareWithHolders(token, amount);
-        _returnToTreasury(token, rest);
-
-        emit FeesClaimed(token, amount, amount - rest, rest);
+        try BnkrIndexLib.claimFee(FEE_SPLITTER, token, address(rewards), holderFeeShareBps, dealCell) {}
+        catch {
+            emit FeesNotClaimed(token);
+        }
     }
 
     /*//////////////////////////////////////////////////////////////

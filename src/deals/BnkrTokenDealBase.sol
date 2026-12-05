@@ -49,6 +49,14 @@ interface IWrappedMainToken {
 ///         earlier deal the DAC took it from, still taken over. A deal that was
 ///         given the proxy and never approved gives it back the same way.
 ///
+///         Each currency has a way of its own. `claim` passes everything on or
+///         nothing; `claimFees` and `claimToken` do the fees and the token
+///         alone, so that a quote currency that cannot move (its issuer may
+///         stop it, or refuse the treasury) does not hold the vested tokens.
+///         `reclaim` claims everything first, and does not go on without it:
+///         what it left behind would be the next owner's. Where that last
+///         claim cannot be made, the DAC releases the proxy by message.
+///
 ///         Bankr has launched tokens through two sets of contracts: Doppler's
 ///         (`BnkrTokenDeal`) and its own (`BnkrTokenV4Deal`). Everything above
 ///         is the same for both; what differs is which tokens a deal takes and
@@ -247,15 +255,38 @@ abstract contract BnkrTokenDealBase is BnkrRewardsDealBase {
     /// @notice Collects the trading fees and the vested tokens the proxy is owed
     ///         and passes them on. Anyone may call it: every destination is fixed.
     function claim() external nonReentrant {
-        require(status == Status.ACTIVE, DACErrorsLib.NotAllowed());
-        BnkrFeeProxy p = proxy;
-        // Once the DAC has handed the proxy on, its income is no longer this deal's.
-        require(p.owner() == address(this), ProxyNotOwned());
-        _claim(p);
+        BnkrFeeProxy p = _ownedProxy();
+        _claimFees(p);
+        _claimToken(p);
     }
 
-    function _claim(BnkrFeeProxy p) internal {
-        (address quote, uint256 quoteFees, uint256 tokenFees, uint256 vested) = p.collect(token);
+    /// @notice The trading fees alone, in the currency the token's pool is
+    ///         quoted in. Anyone may call it.
+    function claimFees() external nonReentrant {
+        _claimFees(_ownedProxy());
+    }
+
+    /// @notice The token alone: what has vested, and whatever else the proxy
+    ///         holds of the token (a Doppler pool pays half its fees in it).
+    ///         Anyone may call it. Nothing in it touches the quote currency.
+    function claimToken() external nonReentrant {
+        _claimToken(_ownedProxy());
+    }
+
+    function _ownedProxy() internal view returns (BnkrFeeProxy p) {
+        require(status == Status.ACTIVE, DACErrorsLib.NotAllowed());
+        p = proxy;
+        // Once the DAC has handed the proxy on, its income is no longer this deal's.
+        require(p.owner() == address(this), ProxyNotOwned());
+    }
+
+    function _claimFees(BnkrFeeProxy p) internal {
+        (address quote, uint256 quoteFees) = p.collectFees(token);
+        _distribute(quote, quoteFees, 0);
+    }
+
+    function _claimToken(BnkrFeeProxy p) internal {
+        (uint256 tokenFees, uint256 vested) = p.collectToken(token);
 
         address recipient = vestingRecipient;
         if (recipient != address(0)) {
@@ -268,7 +299,6 @@ abstract contract BnkrTokenDealBase is BnkrRewardsDealBase {
             }
         }
 
-        _distribute(quote, quoteFees, 0);
         _distribute(token, tokenFees, vested);
         if (vested > 0) emit VestedClaimed(vested);
     }
@@ -302,7 +332,12 @@ abstract contract BnkrTokenDealBase is BnkrRewardsDealBase {
     ///
     ///         A deal created with `lockRoles`: anyone, once the kernel has
     ///         closed it. Such a deal cannot hand the proxy to anybody else, so
-    ///         this is where it goes when the deal ends.
+    ///         this is where it goes when the deal ends. Everything the token
+    ///         earned to the last is claimed first, and the proxy does not go
+    ///         back without it: whoever calls this could otherwise see to it
+    ///         that the last fees are passed over, and they would be the next
+    ///         owner's. If that claim cannot be made at all, the DAC releases
+    ///         the proxy by message (`BnkrDealMessage.RELEASE_PROXY`).
     function reclaim() external nonReentrant {
         BnkrFeeProxy p = proxy;
         require(p.owner() == address(this), ProxyNotOwned());
@@ -317,23 +352,34 @@ abstract contract BnkrTokenDealBase is BnkrRewardsDealBase {
             status = Status.RECLAIMED;
             p.transferOwnership(to);
         } else {
-            require(status == Status.ACTIVE && rolesLocked && IDealCell(dealCell).isClosed(), DACErrorsLib.NotAllowed());
-            to = handoverFrom;
+            require(_ended(), DACErrorsLib.NotAllowed());
             // What the token earned while the deal ran is the DAC's and its holders'.
-            _claim(p);
-            status = Status.ENDED;
-            if (tookOver) {
-                // Free of the takeover: its owner can name another DAC, as with a new proxy.
-                p.release(to);
-            } else {
-                // It came from an earlier deal and goes back as it came, taken
-                // over: that deal collects through its own `claim` again. Freed,
-                // the proxy would pay out to it at anybody's call, past the
-                // split, and no deal could ever take it over again.
-                p.transferOwnership(to);
-            }
+            _claimFees(p);
+            _claimToken(p);
+            to = _giveBack(p);
         }
         emit Reclaimed(to);
+    }
+
+    /// @dev True for a deal with locked roles that the kernel has closed and
+    ///      that still holds its proxy: the moment the proxy goes back.
+    function _ended() internal view returns (bool) {
+        return status == Status.ACTIVE && rolesLocked && IDealCell(dealCell).isClosed();
+    }
+
+    function _giveBack(BnkrFeeProxy p) internal returns (address to) {
+        to = handoverFrom;
+        status = Status.ENDED;
+        if (tookOver) {
+            // Free of the takeover: its owner can name another DAC, as with a new proxy.
+            p.release(to);
+        } else {
+            // It came from an earlier deal and goes back as it came, taken
+            // over: that deal collects through its own `claim` again. Freed,
+            // the proxy would pay out to it at anybody's call, past the
+            // split, and no deal could ever take it over again.
+            p.transferOwnership(to);
+        }
     }
 
     /// @dev Handing the proxy on takes an active deal. The holders' rewards are
@@ -397,11 +443,21 @@ abstract contract BnkrTokenDealBase is BnkrRewardsDealBase {
             _transferProxy(abi.decode(data, (address)));
             return true;
         }
+        if (kind == BnkrDealMessage.RELEASE_PROXY) {
+            // `reclaim` without its last claim, for the ended deal whose claim
+            // cannot be made: the DAC gives up what the proxy still holds, and
+            // the proxy goes where `reclaim` would have sent it.
+            BnkrFeeProxy p = proxy;
+            if (!_ended() || p.owner() != address(this)) return false;
+            emit Reclaimed(_giveBack(p));
+            return true;
+        }
         return _onRewardsMessage(kind, data);
     }
 
-    /// @dev Hands the proxy, and with it all future income, to `to`: a deal that
-    ///      follows this one, or anybody the DAC chooses.
+    /// @dev Hands the proxy to `to`: a deal that follows this one, or anybody
+    ///      the DAC chooses. With it goes all income from here on, and what
+    ///      the proxy has earned and nobody has claimed yet: send `claim` first.
     function _transferProxy(address to) internal {
         proxy.transferOwnership(to);
         emit ProxyTransferred(to);
