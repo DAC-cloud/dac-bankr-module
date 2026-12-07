@@ -13,6 +13,7 @@ import {
   type PublicClient,
 } from "viem";
 import { dacAbi, dealAbi, dealCellAbi, dealManagerAbi, hybridSchemaAbi, rewardsAbi } from "./abi.ts";
+import { BASE_MAINNET } from "./addresses.ts";
 import type { EpochFile } from "./epoch.ts";
 import { isMissingFunction } from "./errors.ts";
 
@@ -253,11 +254,21 @@ export function decodeEpochProposal(data: Hex): {
 
 /**
  * Whether a deal is listed, under its own number, in the DAC it says it
- * belongs to. Anybody can have a deal contract of this module made that names
- * any DAC; only the DAC's own DealManager says which deals are its. Whether
- * that DAC is the one you mean is for you to compare.
+ * belongs to, and which module's factory made it. Anybody can have a deal
+ * contract of this module made that names any DAC; only the DAC's own
+ * DealManager says which deals are its. Whether that DAC is the one you mean
+ * is for you to compare.
+ *
+ * `module` is the DealManager's record too, written when the deal was created
+ * (undefined for a deal that is not listed, or where the record cannot be
+ * read): a deal says of itself whatever its code says, the DAC's record says
+ * whose code that is. `isThisModule(module)` tells whether it is this module
+ * as deployed on Base.
  */
-export async function dealListing(client: PublicClient, deal: Address): Promise<{ dac: Address; dealId: bigint; listed: boolean }> {
+export async function dealListing(
+  client: PublicClient,
+  deal: Address,
+): Promise<{ dac: Address; dealId: bigint; listed: boolean; module?: Address }> {
   const read = { address: deal, abi: dealAbi } as const;
   const [dac, dealId, cell] = await Promise.all([
     client.readContract({ ...read, functionName: "dac" }),
@@ -270,10 +281,21 @@ export async function dealListing(client: PublicClient, deal: Address): Promise<
       client.readContract({ address: manager, abi: dealManagerAbi, functionName: "deals", args: [dealId] }),
       client.readContract({ address: cell, abi: dealCellAbi, functionName: "deal" }),
     ]);
-    return { dac, dealId, listed: getAddress(listedCell) === getAddress(cell) && getAddress(cellsDeal) === getAddress(deal) };
+    const listed = getAddress(listedCell) === getAddress(cell) && getAddress(cellsDeal) === getAddress(deal);
+    if (!listed) return { dac, dealId, listed };
+    const module = await client
+      .readContract({ address: manager, abi: dealManagerAbi, functionName: "dealState", args: [cell] })
+      .then((state) => getAddress(state[2]))
+      .catch(() => undefined);
+    return { dac, dealId, listed, ...(module ? { module } : {}) };
   } catch {
     return { dac, dealId, listed: false };
   }
+}
+
+/** Whether `module` is this module's factory as deployed on Base mainnet (`BASE_MAINNET.module`). */
+export function isThisModule(module: Address | undefined): boolean {
+  return module !== undefined && getAddress(module) === getAddress(BASE_MAINNET.module);
 }
 
 /**

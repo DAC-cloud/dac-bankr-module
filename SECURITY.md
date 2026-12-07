@@ -364,7 +364,12 @@ If one of these is upgraded or misbehaves, the deals built on it are affected.
   anybody can have a deal contract of this module made for the latter. Before
   handing an index to a deal, check which DAC it belongs to and that this DAC
   lists it: `bnkr-index deal <deal> --dac <the DAC you mean>`. A fee proxy
-  checks this itself when a deal attaches.
+  checks this itself when a deal attaches. The same command says which
+  module's factory made the deal, by the DAC's own record of it: a deal made
+  by another factory than this module's (on Base,
+  `0xeac9B53B63B6fdaCDAbd76bD378f958F5c405DE3`) runs that factory's code,
+  whatever it answers when asked, and a DAC can only have such a deal if it
+  approved that other module.
 - **Activation checks an index's fee terms and components, not its weights or a
   rebalance plan in flight.** The previous owner can change either before
   handing over; the DAC and the agents can cancel a plan and rebalance at once

@@ -56,6 +56,8 @@ export const dealFile = {
   block,
   contracts: {
     [lower(ADDR.module)]: { abi: moduleAbi, read: { dealGovernanceFactory: () => ADDR.governanceFactory } },
+    // `args.pinned`: the module as deployed on Base is on this chain, at its own address.
+    ...(args.pinned ? { [lower(BASE_MAINNET.module)]: { abi: moduleAbi, read: { dealGovernanceFactory: () => ADDR.governanceFactory } } } : {}),
     // The DAC's governance schema, as the kernel's two kinds answer. A DAC with its own token
     // (NativeGovernanceSchema) repeats its one vote's length and has nothing for the phases.
     // `args.hybrid` makes it a DAC on an existing token: a two-day warm-up and a fallback vote of
@@ -123,7 +125,14 @@ export const vote = {
       read: { getProposal: () => ADDR.elsewhere, dac: () => ADDR.dac, dealId: () => 3n, getCell: () => CELL },
     },
     [lower(ADDR.dac)]: { abi: dacAbi, read: { getDealManager: () => MANAGER } },
-    [lower(MANAGER)]: { abi: dealManagerAbi, read: { deals: () => (args.unlisted ? ZERO : CELL) } },
+    [lower(MANAGER)]: {
+      abi: dealManagerAbi,
+      read: {
+        deals: () => (args.unlisted ? ZERO : CELL),
+        // The kernel's record of the deal: its number, the deal, the module's factory that made it.
+        dealState: () => [3n, ADDR.deal, args.madeBy ?? BASE_MAINNET.module, true, false, 0n, 0n, 0n, "0x"],
+      },
+    },
     [lower(CELL)]: { abi: dealCellAbi, read: { deal: () => ADDR.deal } },
     [lower(ADDR.elsewhere)]: {
       abi: [...dealProposalAbi],
@@ -356,7 +365,13 @@ export const verify = {
     },
     // The deal's DAC, which lists the deal (unless `args.unlisted`), and its treasury, which calls no holder its own.
     [lower(CORE_DAC)]: { abi: dacAbi, read: { ...reads(CORE_DAC, ["getAssetController"]), getDealManager: () => MANAGER } },
-    [lower(MANAGER)]: { abi: dealManagerAbi, read: { deals: () => (args.unlisted ? ZERO : CELL) } },
+    [lower(MANAGER)]: {
+      abi: dealManagerAbi,
+      read: {
+        deals: () => (args.unlisted ? ZERO : CELL),
+        dealState: () => [3n, VERIFY.deal, args.madeBy ?? BASE_MAINNET.module, true, false, 0n, 0n, 0n, "0x"],
+      },
+    },
     [lower(CELL)]: { abi: dealCellAbi, read: { deal: () => VERIFY.deal } },
     // `args.contractHolder`: one of the holders is a contract, of a kind no rule knows.
     ...(args.contractHolder ? { [lower(VERIFY.carol)]: { abi: [], read: {} } } : {}),

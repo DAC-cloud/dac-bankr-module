@@ -1,8 +1,17 @@
 import type { Address } from "viem";
 
-/** Bankr's index contracts, the Uniswap contracts they trade through, and Doppler, on Base mainnet. */
+/**
+ * This module's own factory, Bankr's index contracts, the Uniswap contracts
+ * they trade through, and Doppler, on Base mainnet.
+ */
 export const BASE_MAINNET = {
   chainId: 8453,
+  // The module itself, as deployed on Base on 2026-12-07 (deployments/base.json;
+  // a test holds this line to that file). It is the module factory: the
+  // address a DAC approves with ADD_MODULE, which makes the deals and the fee
+  // proxies. A deal or a proxy that another factory made is not this module's,
+  // whatever it says of itself.
+  module: "0xeac9B53B63B6fdaCDAbd76bD378f958F5c405DE3",
   factory: "0x49a3A6D33110425099A9f070d22f576f592b46eB",
   hook: "0x2Fd0ba044Faa96A9d1B0f010C0Dac3F696aA2888",
   rebalancer: "0x6Eb0384bFA45dC637ec27f96Ba8898620a3Dcb66",

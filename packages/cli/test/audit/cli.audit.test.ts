@@ -7,7 +7,7 @@ import { mkdtempSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   decodeAbiParameters,
   decodeFunctionData,
@@ -33,6 +33,10 @@ import {
   rewardsAbi,
   type EpochFile,
 } from "@dac-cloud/bankr-index-core";
+
+// Every test here runs the CLI as a process of its own, some of them a dozen
+// times over: on a busy machine that outlasts the five seconds a test has by default.
+vi.setConfig({ testTimeout: 60_000 });
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, "../../../..");
@@ -188,6 +192,10 @@ describe("AUDIT commands that send", () => {
     const run = await cli(["proposal", "vote", A.deal, "7", "--dac", A.dac], { scenario: "vote", env: { PRIVATE_KEY: DEV_KEY } });
     expect(run.code).toBe(0);
     expect(run.stdout).toMatch(/type +TRANSFER_REBALANCER/);
+    // Whose code the deal is, by the DAC's own record of which module made it.
+    expect(run.stdout).toContain(`deal made by ${BASE_MAINNET.module}, the Bankr index module deployed on Base`);
+    const other = await cli(["proposal", "vote", A.deal, "7", "--dac", A.dac], { scenario: "vote", scenarioArgs: { madeBy: A.mallory }, env: { PRIVATE_KEY: DEV_KEY } });
+    expect(other.stdout).toContain(`deal made by ${A.mallory}, which is NOT the Bankr index module deployed on Base (${BASE_MAINNET.module})`);
     expect(run.stdout).toContain(`offers the index's rebalancer role to ${A.mallory}: once accepted, the deal no longer manages the index`);
     expect(run.stdout).toMatch(/it cannot be undone once executed; it waits the deal's delay after the vote, in which the DAC can veto it/);
     // Said before the vote is sent.
@@ -373,6 +381,23 @@ describe("AUDIT deal-file", () => {
     expect((await manager(...base, "--unlock-days", "60", "--reward-pool", "100")).file).toMatchObject({ dealRewardPoolPercent: (10n ** 18n).toString() });
   });
 
+  it("the module is the one deployed on Base, unless another is named", async () => {
+    const out = join(WORK, `deal-pinned-${n++}.json`);
+    const args = ["deal-file", "manager", "--dac", A.dac, "--name", "audit", "--vault", A.vault, "--out", out, "--rewards-limit", "1000", "--execution-delay", "43200", "--unlock-days", "60"];
+    // On a chain where it is deployed, a deal file names it without being told to.
+    const run = await cli(args, { scenario: "dealFile", scenarioArgs: { pinned: true } });
+    expect(run.code, run.stderr).toBe(0);
+    expect(readJson(out)).toMatchObject({ moduleFactory: BASE_MAINNET.module });
+    expect(BASE_MAINNET.module).toBe("0xeac9B53B63B6fdaCDAbd76bD378f958F5c405DE3");
+    // Another deployment (a fork, a test) is named.
+    const named = await cli([...args, "--module", A.module], { scenario: "dealFile" });
+    expect(named.code, named.stderr).toBe(0);
+    expect(readJson(out)).toMatchObject({ moduleFactory: A.module });
+    // Where the module is not, nothing is written for it.
+    const absent = await cli(args, { scenario: "dealFile" });
+    expect(absent.code).toBe(1);
+  });
+
   it("a flag of another way of unlocking is refused, not left out of the file in silence", async () => {
     const base = ["--rewards-limit", "1000", "--execution-delay", "43200"];
     // A schedule unlocks with time: a hurdle would not be in the file.
@@ -553,11 +578,12 @@ describe("AUDIT token commit", () => {
     expect(decodeFunctionData({ abi: erc20Abi, data: transactions[1]!.data.slice(0, -SUFFIX.length) as Hex }).args).toEqual([A.proxy, LOCKED]);
   });
 
-  it("fixed (F14): the module has to be named, and the proxy has to be its own, before anything is printed", async () => {
-    const unnamed = await cli(["token", "commit", A.token, "--proxy", A.proxy, "--recipient", A.dev0], { scenario: "commit" });
+  it("fixed (F14): the proxy has to be the module's own, the one deployed on Base unless another is named, before anything is printed", async () => {
+    // No module named: the one deployed on Base is meant, and this proxy names a factory of somebody's making.
+    const unnamed = await cli(["token", "commit", A.token, "--proxy", A.proxy, "--recipient", A.dev0], { scenario: "commit", scenarioArgs: { owner: A.dev0 } });
     expect(unnamed.code).toBe(1);
     expect(unnamed.stdout).toBe("");
-    expect(unnamed.stderr).toMatch(/required option '--module/);
+    expect(unnamed.stderr).toMatch(new RegExp(`was made by 0x[0-9a-fA-F]{40}, not by ${BASE_MAINNET.module}`));
 
     // A proxy that only a made-up factory vouches for.
     const madeUp = await cli(["token", "commit", A.token, "--proxy", A.proxy, "--recipient", A.dev0, "--module", A.module], {

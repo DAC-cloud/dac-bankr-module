@@ -276,7 +276,11 @@ export const indexEvaluatorAbi = parseAbi([
 ]);
 
 /** The kernel's DealManager and DealCell: what it takes to check that a deal is listed in a DAC. */
-export const dealManagerAbi = parseAbi(["function deals(uint256 id) view returns (address cell)"]);
+/** A DAC's deal manager (the kernel's): which deals are the DAC's, and which module's factory made each. */
+export const dealManagerAbi = parseAbi([
+  "function deals(uint256 id) view returns (address cell)",
+  "function dealState(address cell) view returns (uint256 id, address deal, address module, bool active, bool liquidated, uint256 rewardsLimit, uint256 rewardsUnlocked, uint256 rewardsPaid, bytes initParams)",
+]);
 export const dealCellAbi = parseAbi(["function deal() view returns (address)"]);
 
 /** What a liquidity pool of the Uniswap V2 and V3 kind, and their forks, says of itself. */

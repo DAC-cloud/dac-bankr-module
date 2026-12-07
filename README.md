@@ -18,7 +18,7 @@ A [DAC.cloud](https://dac.cloud) module that puts a Bankr index, and the tokens 
 
 ### Contracts
 
-- `BnkrIndexManagerDeal` takes over an existing index. The owner offers the rebalancer role at Bankr; the deal accepts it inside the DAC's approval, and only if the live index matches the terms the DAC voted on. The index has to exist, under the rebalancer the terms name, when the deal is proposed: no deal can be written for an index that is yet to be made. Before offering anything to a deal, check that it is what it says: `bnkr-index deal <deal> --dac <the DAC you mean>` shows whether that DAC lists it. A plan the owner proposed before handing the index over keeps running under the deal until its agents (`CANCEL_PLAN`) or the DAC (by message) cancel it: `bnkr-index index <vault>` shows one, and the DAC should look before it approves.
+- `BnkrIndexManagerDeal` takes over an existing index. The owner offers the rebalancer role at Bankr; the deal accepts it inside the DAC's approval, and only if the live index matches the terms the DAC voted on. The index has to exist, under the rebalancer the terms name, when the deal is proposed: no deal can be written for an index that is yet to be made. Before offering anything to a deal, check that it is what it says: `bnkr-index deal <deal> --dac <the DAC you mean>` shows whether that DAC lists it, and which module's factory made it by the DAC's own record. A plan the owner proposed before handing the index over keeps running under the deal until its agents (`CANCEL_PLAN`) or the DAC (by message) cancel it: `bnkr-index index <vault>` shows one, and the DAC should look before it approves.
 - `BnkrIndexDeal` creates the index inside `createDealProposal`, paid by a sponsor who authorized `(dac, proposer, amount)` on the module factory.
 - `BnkrTokenDeal` and `BnkrTokenV4Deal` take over a Bankr token's creator income through a `BnkrFeeProxy`: the first for a token Bankr launched through Doppler (paired with an index), the second for one launched through Bankr's own contracts (Launch v4, the Launch SDK). They share everything but how they read a launch (`BnkrTokenDealBase`). A deal attaches inside the DAC's approval, and only if the proxy then holds what the terms promise. Trading fees are split between the token's holders and the DAC treasury; vested tokens go to the treasury whole. `claim` passes everything on or nothing; `claimFees` and `claimToken` pass on one currency each, so that one which cannot move just now (a quote its issuer has paused, say) does not hold up the other.
 - `BnkrFeeProxy` is the address a token is launched to before any DAC exists, through either launch path. It passes everything it earns to its owner: the creator at first, later the deal of the DAC the creator named. Its address follows from who made it and how many they made before, so nobody else can make the proxy at the address a creator is about to launch to.
@@ -76,7 +76,19 @@ Bankr's indexes trade only while every asset in them has a fresh price; for an i
 
 ## Deploying
 
-The module is deployed once per kernel, on Base mainnet: the addresses of the DAC.cloud kernel (deployed at block 64,324,990 from commit `18b3f57`, the one `lib/dac-cloud-contracts` pins), of Bankr's contracts (its indexes, its Launch v4 factory) and of Doppler are fixed in `script/common/Deployers.sol`.
+The module is live on Base mainnet since 2026-12-07 (block 67,387,418 on). [`deployments/base.json`](deployments/base.json) is the record; the sources of every contract are on Sourcify as exact matches.
+
+| | |
+| --- | --- |
+| Module factory: what a DAC approves with `ADD_MODULE`, and what `--module` means when left out | `0xeac9B53B63B6fdaCDAbd76bD378f958F5c405DE3` |
+| Proposal factory | `0xb7b089e494c68Ed58471F592B59B00d67aBe6613` |
+| Rewards factory | `0x2470e1679C7Ba5032578D99a57BF4C2F8224c271` |
+| Evaluator factory | `0xC347ad5a71b20d3C8F80d975FE0Cc719430013ef` |
+| Deal implementations: index, manager, token, token v4 | `0xfd8a51DDBaA424F93dE7e344fffe0FB046Cde5e2`, `0x587B4f5e23C04563Ab7562716518F81AC09Cd938`, `0x94ac76Db97d423871c3d469f6d37380C6F372243`, `0xff29B471956A9CD6A21B21De0d7F9D9F079c69E7` |
+
+The tooling has the module factory's address built in (`BASE_MAINNET.module` in `packages/core`): commands mean it wherever a module is to be named, and `bnkr-index deal`, `proposal vote`, `epoch verify` and `token proxy show` say whether a deal or a fee proxy was made by it. `--module <address>` names another deployment, on a fork say.
+
+The module is deployed once per kernel: the addresses of the DAC.cloud kernel (deployed at block 64,324,990 from commit `18b3f57`, the one `lib/dac-cloud-contracts` pins), of Bankr's contracts (its indexes, its Launch v4 factory) and of Doppler are fixed in `script/common/Deployers.sol`. This is how it was deployed, and how a fork gets one of its own:
 
 ```bash
 forge script script/Deploy.s.sol --rpc-url base --broadcast --private-key <deployer key>
@@ -104,7 +116,7 @@ A launch made to a contract has to say so on Launch v4: name the proxy as fee re
 
 ```bash
 # 1. The creator makes a proxy, then launches on Bankr with the proxy as fee recipient.
-PRIVATE_KEY=... pnpm bnkr-index token proxy create --module <module factory>
+PRIVATE_KEY=... pnpm bnkr-index token proxy create
 
 # Until a DAC takes over, the creator is paid; anyone can trigger it.
 pnpm bnkr-index token proxy show <proxy> --token <token>
@@ -115,7 +127,7 @@ PRIVATE_KEY=... pnpm bnkr-index token proxy allow <proxy> <dac>
 
 # 3. An agent proposes a token deal (BNKR_TOKEN or BNKR_TOKEN_V4, from how the token was launched):
 #    this CLI writes its terms, the DAC core CLI creates it.
-pnpm bnkr-index deal-file token --module <module factory> --dac <dac> --name "..." \
+pnpm bnkr-index deal-file token --dac <dac> --name "..." \
   --token <token> --proxy <proxy> --vesting-locked <tokens> --holder-fee-share 2000 \
   --execution-delay 21600 --rewards-limit <main tokens> --unlock-days 60 --out deal.json
 dac deal create deal.json --dac <dac>
@@ -138,10 +150,10 @@ In a DAC created on the token, the treasury's part of the token arrives wrapped 
 A token that was launched to somebody's own account can be committed too, with ordinary transactions from that account:
 
 ```bash
-pnpm bnkr-index token commit <token> --proxy <proxy> --recipient <account> --module <module factory>   # prints them; --send sends them
+pnpm bnkr-index token commit <token> --proxy <proxy> --recipient <account>   # prints them; --send sends them
 ```
 
-The module factory the proxy must come from has to be named, and the proxy has to be owned by the account committing (or by whoever `--owner` names, if that is meant): a contract can call itself a fee proxy of any factory, and the income goes to whoever owns the proxy. The first transaction moves the fee rights to the proxy, for good. The second lets the proxy move the vested tokens as they unlock, and stays in that account's hands: it can withdraw the allowance, and `bnkr-index deal` then shows what is no longer covered. A deal on such terms activates only while the allowance covers everything still locked. Whatever that account does afterwards can hold back the vested tokens only; the fees keep reaching the deal.
+The proxy has to come from the module's own factory (the one deployed on Base, unless `--module` names another), and it has to be owned by the account committing (or by whoever `--owner` names, if that is meant): a contract can call itself a fee proxy of any factory, and the income goes to whoever owns the proxy. The first transaction moves the fee rights to the proxy, for good. The second lets the proxy move the vested tokens as they unlock, and stays in that account's hands: it can withdraw the allowance, and `bnkr-index deal` then shows what is no longer covered. A deal on such terms activates only while the allowance covers everything still locked. Whatever that account does afterwards can hold back the vested tokens only; the fees keep reaching the deal.
 
 For a Launch v4 token that route is weaker still. Bankr's escrow lets only the beneficiary release its vest, so the proxy can pass on only what the account has released itself (`bnkr-index token release <token> --recipient <account>` prepares that transaction). Launching to a proxy in the first place avoids all of this. Its fee rights may also be in two buckets, the creators' and, on a launchpad that shares it, the early-trading surplus: `token commit` moves both.
 
@@ -162,7 +174,7 @@ DACs, deals and votes are DAC.cloud's, and its CLI (`dac`, from `dac-cloud-sdk`)
 ```bash
 # A deal of any of the module's kinds, as the file `dac deal create` takes
 # (`token` writes whichever of the two token deal kinds the token's launch calls for).
-pnpm bnkr-index deal-file token|manager|index --module <module factory> --dac <dac> ... --out deal.json
+pnpm bnkr-index deal-file token|manager|index --dac <dac> ... --out deal.json
 dac deal create deal.json --dac <dac>
 
 # Any staked-agent proposal of the module, as the file `dac deal propose` takes (--raw, on every propose command).

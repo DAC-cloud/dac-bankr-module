@@ -56,6 +56,7 @@ import {
   fetchTransfersLogs,
   findBlockByTimestamp,
   hideUrl,
+  isThisModule,
   hookAbi,
   indexEvaluatorAbi,
   largestPayees,
@@ -285,13 +286,27 @@ async function isTokenDeal(client: PublicClient, deal: Address): Promise<boolean
  * have a deal contract of this module made that names any DAC, so this is the
  * line to read before handing an index or a proxy to a deal.
  */
+/**
+ * Which module's factory made a deal, by its DAC's own record, in words: this
+ * module as deployed on Base, or another address. Another address is another
+ * deployment of this module (a fork, a test) or another module altogether,
+ * and what the deal then does is that code's to say, not this tool's.
+ */
+function madeBy(module: Address | undefined): string {
+  if (module === undefined) return "its DAC's record does not say which module made it";
+  return isThisModule(module)
+    ? `${module}, the Bankr index module deployed on Base`
+    : `${module}, which is NOT the Bankr index module deployed on Base (${BASE_MAINNET.module})`;
+}
+
 async function printListing(client: PublicClient, deal: Address, expectedDac?: string): Promise<void> {
-  const { dac, dealId, listed } = await dealListing(client, deal);
+  const { dac, dealId, listed, module } = await dealListing(client, deal);
   console.log(
     listed
       ? `  DAC               ${dac}  (lists this deal as number ${dealId})`
       : `  DAC               ${dac}  DOES NOT LIST THIS DEAL: hand nothing to it`,
   );
+  if (listed) console.log(`  made by           ${madeBy(module)}`);
   if (expectedDac && getAddress(expectedDac) !== getAddress(dac)) {
     throw new Error(`this deal belongs to DAC ${dac}, not to ${getAddress(expectedDac)}`);
   }
@@ -677,7 +692,7 @@ const dealFileCommand = program
 
 const withDealTerms = (c: Command) =>
   c
-    .requiredOption("--module <address>", "the Bankr index module's factory")
+    .option("--module <address>", "the Bankr index module's factory, if not the one deployed on Base", BASE_MAINNET.module)
     .requiredOption("--dac <address>", "the DAC the deal is for")
     .requiredOption("--name <text>", "the deal's name")
     .option("--description <text>", "what the deal is about", "")
@@ -1247,7 +1262,7 @@ const proxyCommand = token.command("proxy").description("fee proxies: the launch
 proxyCommand
   .command("create")
   .description("create a fee proxy owned by you; name its address as the fee recipient when you launch on Bankr")
-  .requiredOption("--module <address>", "the Bankr index module factory")
+  .option("--module <address>", "the Bankr index module's factory, if not the one deployed on Base", BASE_MAINNET.module)
   .action(async (opts: { module: string }) => {
     const module = getAddress(opts.module);
     const hash = await send(module, encodeFunctionData({ abi: moduleAbi, functionName: "createFeeProxy" }), "fee proxy created");
@@ -1270,6 +1285,10 @@ proxyCommand
     const state = await readProxy(client, proxy);
 
     console.log(`fee proxy ${proxy}`);
+    // A contract can name any factory, and a made-up one vouches for anything: the factory has to be the module's.
+    console.log(
+      `  made by           ${state.genuine ? madeBy(getAddress(state.module)) : `NOT by the factory it names (${state.module}): no deal of this module takes it`}`,
+    );
     console.log(`  owner             ${state.owner}`);
     if (state.previousOwner !== ZERO) console.log(`  held before by    ${state.previousOwner}`);
     if (state.attached) {
@@ -1333,7 +1352,7 @@ token
   .description("for a token launched to your own account: the two transactions that commit its income to a fee proxy")
   .requiredOption("--proxy <address>", "the fee proxy")
   .requiredOption("--recipient <address>", "the account the token was launched to")
-  .requiredOption("--module <address>", "the module factory the proxy must come from")
+  .option("--module <address>", "the module factory the proxy must come from, if not the one deployed on Base", BASE_MAINNET.module)
   .option("--owner <address>", "the proxy's owner, if that is not the recipient: the income goes to whoever owns the proxy")
   .option("--send", "send them now with PRIVATE_KEY, which must be the recipient's")
   .action(async (tokenArg: string, opts: { proxy: string; recipient: string; module: string; owner?: string; send?: boolean }) => {
@@ -1633,6 +1652,7 @@ epoch
     }
 
     console.log(`verified against rewards contract ${rewards}, of deal ${behind} (number ${listing.dealId} in DAC ${listing.dac}${listing.listed ? "" : ", which does NOT list it"})`);
+    if (listing.listed) console.log(`the deal was made by ${madeBy(listing.module)}`);
     console.log(`recomputed root ${result.root ?? "(none: the epoch could not be worked out)"}`);
     console.log(result.rootMatches ? "the same as the file's" : `NOT the file's (${file.root})`);
     // What the verdict does not judge, and a reader should see: how long the
@@ -2015,6 +2035,7 @@ proposal
     const name = Object.entries(PROPOSAL).find(([, selector]) => selector === typ)?.[0];
     const kernelName = Object.entries(KERNEL_PROPOSAL).find(([, selector]) => selector === typ)?.[0];
     console.log(`proposal ${id} of deal ${deal} (DAC ${listing.dac}), at ${address}`);
+    console.log(`  deal made by ${madeBy(listing.module)}`);
     console.log(`  type    ${name ?? (kernelName ? `${kernelName}  (a proposal type of the kernel's own)` : `${typ}  (not a type this tool knows)`)}`);
     console.log(`  target  ${target}`);
     console.log(`  i       ${i}`);
