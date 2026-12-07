@@ -3,7 +3,10 @@ cache/
 broadcast/
 .env
 .tools/
-deployments/
+# What the end-to-end runs and fork deployments write. The record of the real
+# deployment, deployments/base.json, is kept.
+deployments/*
+!deployments/base.json
 node_modules/
 *.tsbuildinfo
 .claude/

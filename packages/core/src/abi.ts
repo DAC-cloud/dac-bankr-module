@@ -34,6 +34,10 @@ export const dealAbi = parseAbi([
   "function recovering() view returns (bool)",
   "function holderFeeShareBps() view returns (uint16)",
   "function investToleranceBps() view returns (uint16)",
+  // A manager deal's terms for the index it takes over; an index deal that creates its index has none.
+  "function requireFeeRecipient() view returns (bool)",
+  "function expectedFeeBps() view returns (uint16)",
+  "function expectedCreatorShareBps() view returns (uint16)",
   "function investedShares() view returns (uint256)",
   "function pendingInvestment() view returns (uint256)",
   "function pendingPool() view returns (uint256)",
@@ -46,6 +50,7 @@ export const dealAbi = parseAbi([
   "error ExecutionDelayNotPassed(uint256 executableAt)",
   "error ExecutionWindowTooShort()",
   "error InvalidExecutionDelay()",
+  "error Vetoed()",
   "function getCell() view returns (address)",
   "function getProposal(uint256 proposalId) view returns (address)",
   "function createStakedAgentProposal(ProposalParams params) returns (uint256 proposalId)",
@@ -56,6 +61,8 @@ export const dealAbi = parseAbi([
   "function reclaim()",
   "function claimSeed()",
   "event DealManagementProposalCreated(address indexed cell, address indexed prop, uint256 id, bytes4 indexed typ, address target, bytes32 data1, bytes data2)",
+  "event FeesClaimed(address indexed token, uint256 amount, uint256 toHolders, uint256 toTreasury)",
+  "event FeesNotClaimed(address indexed token)",
 ]);
 
 /** A kernel proposal (staked-agent or DAC level). */
@@ -128,8 +135,14 @@ export const tokenDealAbi = parseAbi([
   "error ExecutionDelayNotPassed(uint256 executableAt)",
   "error ExecutionWindowTooShort()",
   "error InvalidExecutionDelay()",
+  "error Vetoed()",
   "function claim()",
+  "function claimFees()",
+  "function claimToken()",
   "function reclaim()",
+  "event FeesClaimed(address indexed token, uint256 amount, uint256 toHolders, uint256 toTreasury)",
+  "event VestedClaimed(uint256 amount)",
+  "event VestedPullFailed(address indexed vestingRecipient)",
 ]);
 
 /** BnkrFeeProxy (src/token/BnkrFeeProxy.sol). */
@@ -150,8 +163,13 @@ export const feeProxyAbi = parseAbi([
   "function allow(address dac)",
   "function transferOwnership(address to)",
   "function collect(address token) returns (address quote, uint256 quoteFees, uint256 tokenFees, uint256 vested)",
+  "function collectFees(address token) returns (address quote, uint256 quoteFees)",
+  "function collectToken(address token) returns (uint256 tokenFees, uint256 vested)",
   "function pullVested(address token, address recipient) returns (uint256 amount)",
   "event Collected(address indexed token, address indexed quote, uint256 quoteFees, uint256 tokenFees, uint256 vested)",
+  "event FeesCollected(address indexed token, address indexed quote, uint256 quoteFees)",
+  "event TokenCollected(address indexed token, uint256 tokenFees, uint256 vested)",
+  "event FeesNotCollected(address indexed token)",
   "event VestedPulled(address indexed token, address indexed recipient, uint256 amount)",
 ]);
 
@@ -159,6 +177,7 @@ export const feeProxyAbi = parseAbi([
 export const moduleAbi = parseAbi([
   "function createFeeProxy() returns (address proxy)",
   "function isFeeProxy(address proxy) view returns (bool)",
+  "function feeProxyCount(address creator) view returns (uint256)",
   "function dealGovernanceFactory() view returns (address)",
   "function moduleId() view returns (bytes32)",
   "event FeeProxyCreated(address indexed proxy, address indexed creator)",
@@ -180,7 +199,11 @@ export const bankrLaunchFactoryAbi = parseAbi([
   "function vestingEscrowOf(address token) view returns (address)",
   "function launcherOf(address token) view returns (address)",
   "function isSuite(address account) view returns (bool)",
+  "function settings() view returns (address)",
 ]);
+
+/** Bankr's launch settings (Launch v4): the currencies Bankr itself lists as quotes. A launchpad may allow others. */
+export const bankrLaunchSettingsAbi = parseAbi(["function quoteList() view returns (address[])"]);
 
 /** Bankr's fee ledger (Launch v4): fee rights per pool, in buckets. Its payout names are Doppler's. */
 export const bankrLedgerAbi = parseAbi([
@@ -213,8 +236,19 @@ export const dacAbi = parseAbi([
   "function getAssetController() view returns (address)",
   "function getMainToken() view returns (address)",
   "function getDealManager() view returns (address)",
+  "function getGovernanceSchema() view returns (address)",
   "struct VotingConfig { uint256 quorumPercent; uint256 blockingPercent; uint256 highQuorumPercent; uint256 duration; uint256 qualification; uint256 executionValidityDuration; }",
   "function getVotingConfig() view returns (VotingConfig config)",
+]);
+
+/**
+ * A DAC's governance schema: how its votes are timed. The schema of a DAC
+ * with its own token answers too, with nothing for the phases only a DAC on
+ * an existing token has (the oracle's deadline, the warm-up, the fallback vote).
+ */
+export const hybridSchemaAbi = parseAbi([
+  "struct GovernanceStrategyConfig { uint256 quorumPercent; uint256 highQuorumPercent; uint256 blockingPercent; uint256 duration; uint256 qualification; uint256 executionValidityDuration; uint256 oraclePublishDeadline; uint256 fallbackWarmupDuration; uint256 fallbackDuration; bool blockingOnAllProposals; bool blockingOnHighQuorum; bool oraclePrimaryEnabled; uint256 voteRetentionPercent; uint256 voteLockDuration; }",
+  "function getStrategyConfig() view returns (GovernanceStrategyConfig config)",
 ]);
 
 /** The module's two index evaluators (src/evaluators): what they are set to and what they read now. */
@@ -235,7 +269,9 @@ export const indexEvaluatorAbi = parseAbi([
   "function start()",
   "function startPrice() view returns (uint256)",
   "function basket() view returns (Holding[])",
+  "function basketShares() view returns (uint256)",
   "error CannotStartNow()",
+  "error IndexUnsettled()",
   "error InvalidConfig()",
 ]);
 

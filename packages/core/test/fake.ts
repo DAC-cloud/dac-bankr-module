@@ -1,12 +1,16 @@
 import {
   ContractFunctionExecutionError,
   ContractFunctionZeroDataError,
+  decodeFunctionData,
+  encodeFunctionResult,
   getAddress,
+  HttpRequestError,
+  pad,
   type Address,
   type Hex,
   type PublicClient,
 } from "viem";
-import type { Transfer } from "../src/index.ts";
+import { assetControllerAbi, bankrLaunchFactoryAbi, POOL_PROBE_CODE, type Transfer } from "../src/index.ts";
 
 export const ZERO = "0x0000000000000000000000000000000000000000" as Address;
 export const REWARDS = getAddress("0x00000000000000000000000000000000000feed5");
@@ -37,6 +41,8 @@ export class FakeChain {
   head = 300n;
   /** The newest final block; undefined for a node that does not report one. */
   finalized: bigint | undefined = 250n;
+  /** A node that names no safe block either. */
+  noSafe = false;
   budget = 1_000_000n;
   /** Tokens that keep what is sent to the zero address instead of burning it. */
   keepsAtZero = new Set<Address>();
@@ -50,6 +56,14 @@ export class FakeChain {
   contracts = new Set<Address>();
   /** Accounts with a key that have delegated to some code (EIP-7702). */
   delegated = new Set<Address>();
+  /** Accounts that do not answer when asked what they are: they spend the gas of the question, or fail outright. */
+  unanswering = new Set<Address>();
+  /** The node fails the call that asks accounts whether they are pools (a rate limit, a node that will not run it). */
+  probeDown = false;
+  /** A client that batches its questions to the DAC and to Bankr through Multicall3, as a real one does. */
+  batching = false;
+  /** The node fails the batch of questions as a whole (a rate limit, a call that ran out of gas). */
+  batchDown = false;
   private logIndex = 0;
 
   constructor(
@@ -84,11 +98,54 @@ export class FakeChain {
     const missing = (functionName: string) =>
       new ContractFunctionExecutionError(new ContractFunctionZeroDataError({ functionName }), { abi: [], functionName });
 
-    const readContract = async (call: { address: Address; functionName: string; args?: readonly unknown[]; blockNumber?: bigint }) => {
+    const down = () => new HttpRequestError({ url: "http://rpc.invalid", status: 429, details: "rate limited" });
+
+    const readContract = async (call: {
+      address?: Address;
+      code?: Hex;
+      functionName: string;
+      args?: readonly unknown[];
+      blockNumber?: bigint;
+    }): Promise<unknown> => {
       const { functionName, args = [] } = call;
-      const token = getAddress(call.address);
       const at = call.blockNumber ?? this.head;
+      // The probe that is run, not deployed (src/tooling/PoolProbe.sol): each account
+      // is asked with gas of its own, and one that fails to answer says nothing.
+      if (call.code !== undefined) {
+        if (call.code !== POOL_PROBE_CODE || functionName !== "ask") throw new Error("unexpected code run in a call");
+        if (this.probeDown) throw down();
+        const word = async (account: Address, name: "token0" | "token1"): Promise<Hex> => {
+          if (this.unanswering.has(getAddress(account))) return pad("0x");
+          const pool = this.pools.get(getAddress(account));
+          return pool ? pad(pool[name === "token0" ? 0 : 1]) : pad("0x");
+        };
+        const accounts = args[0] as Address[];
+        return [await Promise.all(accounts.map((a) => word(a, "token0"))), await Promise.all(accounts.map((a) => word(a, "token1")))];
+      }
+      const token = getAddress(call.address!);
       switch (functionName) {
+        // Multicall3: the questions asked of the DAC's treasury and of Bankr's factory, answered in one go.
+        case "aggregate3": {
+          if (this.batchDown) throw down();
+          const calls = args[0] as { target: Address; callData: Hex }[];
+          return Promise.all(
+            calls.map(async ({ target, callData }) => {
+              for (const abi of [assetControllerAbi, bankrLaunchFactoryAbi]) {
+                try {
+                  const decoded = decodeFunctionData({ abi, data: callData });
+                  const result = await readContract({ address: target, functionName: decoded.functionName, args: decoded.args, blockNumber: at });
+                  return {
+                    success: true,
+                    returnData: encodeFunctionResult({ abi, functionName: decoded.functionName, result } as Parameters<typeof encodeFunctionResult>[0]),
+                  };
+                } catch {
+                  // Not this contract's question.
+                }
+              }
+              return { success: false, returnData: "0x" as Hex };
+            }),
+          );
+        }
         // Tokens.
         case "balanceOf": {
           const account = args[0] as Address;
@@ -174,6 +231,14 @@ export class FakeChain {
 
     return {
       readContract,
+      // A real client batches: balances through its own helper, which answers
+      // whole or fails; the questions to the DAC and to Bankr through `aggregate3` above.
+      ...(this.batching
+        ? {
+            multicall: async ({ contracts, blockNumber }: { contracts: Parameters<typeof readContract>[0][]; blockNumber?: bigint }) =>
+              Promise.all(contracts.map((c) => readContract({ ...c, blockNumber }))),
+          }
+        : {}),
       getCode: async ({ address }: { address: Address }) =>
         this.delegated.has(getAddress(address))
           ? (`0xef0100${"ab".repeat(20)}` as Hex)
@@ -188,7 +253,7 @@ export class FakeChain {
       getChainId: async () => 8453,
       getBlock: async ({ blockNumber, blockTag }: { blockNumber?: bigint; blockTag?: string } = {}) => {
         // The newest final block trails the head; the newest safe one a little less.
-        const number = blockNumber ?? (blockTag === "finalized" ? this.finalized : blockTag === "safe" ? this.head - 10n : this.head);
+        const number = blockNumber ?? (blockTag === "finalized" ? this.finalized : blockTag === "safe" ? (this.noSafe ? undefined : this.head - 10n) : this.head);
         if (number === undefined) throw new Error(`this node does not know the ${blockTag} block`);
         return { number, timestamp: 900n + number };
       },

@@ -9,6 +9,7 @@ import {
   largestPayees,
   recomputeEpoch,
   type Transfer,
+  payeesFrom,
 } from "../../src/index.ts";
 import { DEAL, FakeChain, REWARDS, TREASURY, ZERO } from "../fake.ts";
 
@@ -151,6 +152,93 @@ describe("a liquidity pool of the token is not a holder, whoever's it is", () =>
     const file = await buildEpoch(input(chain));
     expect(file.excluded).not.toContain(V3_POOL);
     expect(paid(file)[V3_POOL]).toBe("9");
+  });
+});
+
+describe("an answer that did not come is never taken for no", () => {
+  const V3_POOL = getAddress("0x1888d97c01AbF8A2a8cae539076739Cf3b637fD0");
+  const shaped = () => {
+    const chain = new FakeChain("index", INDEX)
+      .move(INDEX, 50, ZERO, V3_POOL, 336n)
+      .move(INDEX, 52, ZERO, ALICE, 332n)
+      .move(INDEX, 53, ZERO, BOB, 332n);
+    chain.pools.set(V3_POOL, [INDEX, USDC]);
+    return chain;
+  };
+  const input = (chain: FakeChain) => ({
+    client: chain.client(),
+    rewards: REWARDS,
+    loadTransfers: chain.loadTransfers,
+    totals: [{ token: USDC, total: 1_000_000n }],
+    toBlock: 199n,
+  });
+
+  it("the question to the holders does not come back: no file is built, and none verifies", async () => {
+    const chain = shaped();
+    const file = await buildEpoch(input(chain));
+    expect(paid(file)).toEqual({ [ALICE]: "500000", [BOB]: "500000" });
+    // Read as answers, a failed call would say "nobody is a pool", and the pool would take a third.
+    chain.probeDown = true;
+    await expect(buildEpoch(input(chain))).rejects.toThrow(/could not ask the chain which of 3 holders are liquidity pools/);
+    await expect(verify(file, chain.client(), chain.loadTransfers, { rewards: REWARDS })).rejects.toThrow(/could not ask the chain/);
+  });
+
+  it("an account that will not answer stops nobody: it is no pool, the pool beside it still is, and the epoch is built", async () => {
+    // What the probe is for (src/tooling/PoolProbe.sol, test/PoolProbe.t.sol): an account that spends the
+    // gas of its own question, or fails, takes nothing from the next one's. Asked one by one from outside,
+    // such an account could not be told from a node that failed, and holding a ten-thousandth of the
+    // token in it would have stopped every epoch from being built.
+    const chain = shaped();
+    const burner = getAddress("0x000000000000000000000000000000000000b00b");
+    chain.move(INDEX, 54, ZERO, burner, 100n);
+    chain.unanswering.add(burner);
+    chain.contracts.add(burner);
+    const file = await buildEpoch(input(chain));
+    expect(file.excluded).toContain(V3_POOL);
+    expect(Object.keys(paid(file)).sort()).toEqual([ALICE, BOB, burner].sort());
+    expect((await verify(file, chain.client(), chain.loadTransfers, { rewards: REWARDS, minSeconds: 0 })).rootMatches).toBe(true);
+    // Left out by name, as any contract that is not a holder in its own right.
+    expect(Object.keys(paid(await buildEpoch({ ...input(chain), exclude: [burner] }))).sort()).toEqual([ALICE, BOB].sort());
+  });
+
+  it("the batch asked of the DAC and of Bankr fails as a whole, and so does the build", async () => {
+    const chain = shaped();
+    const other = getAddress("0x000000000000000000000000000000000000c0de");
+    chain.move(INDEX, 54, ZERO, other, 200n);
+    chain.controlled.add(other);
+    chain.batching = true;
+    const file = await buildEpoch(input(chain));
+    expect(Object.keys(paid(file)).sort()).toEqual([ALICE, BOB].sort());
+
+    // Read as answers, a failed batch would say "nobody is the DAC's": the other deal's contract would be paid.
+    chain.batchDown = true;
+    await expect(buildEpoch(input(chain))).rejects.toThrow(/rate limited|HTTP request failed/);
+    await expect(verify(file, chain.client(), chain.loadTransfers, { rewards: REWARDS })).rejects.toThrow(/rate limited|HTTP request failed/);
+  });
+});
+
+describe("every contract that takes a hundredth of an epoch is looked at, however many payees stand above it", () => {
+  it("the twelfth of twelve equal holders is a contract: it is found, where the ten largest alone were looked at before", async () => {
+    const chain = new FakeChain("index", INDEX);
+    const holders = Array.from({ length: 12 }, (_, n) => getAddress(`0x${(0xa000 + n).toString(16).padStart(40, "0")}`));
+    holders.forEach((holder, n) => chain.move(INDEX, 50 + n, ZERO, holder, 1_000n));
+    // Sorted as the payees are, the last of them: a vault of some kind, which no rule knows.
+    const vault = [...holders].sort((a, b) => (a < b ? -1 : 1)).at(-1)!;
+    chain.contracts.add(vault);
+    const file = await buildEpoch({
+      client: chain.client(),
+      rewards: REWARDS,
+      loadTransfers: chain.loadTransfers,
+      totals: [{ token: USDC, total: 120_000n }],
+      toBlock: 199n,
+    });
+    const top = await largestPayees(chain.client(), file, 10);
+    expect(top.some((p) => p.contract)).toBe(false);
+    const all = await payeesFrom(chain.client(), file);
+    expect(all).toHaveLength(12);
+    expect(all.filter((p) => p.contract).map((p) => p.account)).toEqual([vault]);
+    // Below a hundredth nobody is asked: a file can pay two hundred thousand accounts.
+    expect(await payeesFrom(chain.client(), file, 900)).toEqual([]);
   });
 });
 

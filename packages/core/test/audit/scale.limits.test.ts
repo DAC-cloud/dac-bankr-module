@@ -113,7 +113,8 @@ describe("the 200,000-allocation limit, and the smallest payout that keeps an ep
 
     const verdict = await recomputeEpoch(file, chain.client(), chain.loadTransfers, { rewards: REWARDS, minSeconds: 0 });
     expect(verdict).toMatchObject({ matches: false, rootMatches: true, unpaid: { accounts: 1, share: 10n ** 17n } });
-    expect(verdict.problems.join(" ")).toMatch(/leave 1 holders with 10% of the epoch's weight unpaid/);
+    expect(verdict.problems.join(" ")).toMatch(/leaves 1 holders with 10% of the epoch's weight unpaid in it/);
+    expect(verdict.floors).toEqual([{ token, least: 200n, of: 1_000n, accounts: 1, share: 10n ** 17n }]);
     const accepted = await recomputeEpoch(file, chain.client(), chain.loadTransfers, { rewards: REWARDS, minSeconds: 0, maxUnpaidShare: 2n * 10n ** 17n });
     expect(accepted.matches).toBe(true);
 
@@ -130,14 +131,95 @@ describe("the 200,000-allocation limit, and the smallest payout that keeps an ep
     ).rejects.toThrow(/no holder's share reaches the smallest payout/);
   });
 
+  it("a second token does not hide what the first one's smallest payout withholds", async () => {
+    // One holder with 30% of the weight, seventy with 1% each.
+    const chain = new FakeChain("index", INDEX).move(INDEX, 50, ZERO, WHALE, 30n);
+    for (let n = 0; n < 70; n++) chain.move(INDEX, 51, ZERO, account(n), 1n);
+    const usdc = rewardToken(0);
+    const junk = rewardToken(1);
+    // A floor in the first token that only the largest holder's share passes, and a
+    // second token of which everybody is paid a unit. Anything sent to the rewards
+    // contract is budget, so anybody can supply that second token.
+    const file = await buildEpoch({
+      client: chain.client(),
+      rewards: REWARDS,
+      loadTransfers: chain.loadTransfers,
+      totals: [
+        { token: usdc, total: 1_000_000n },
+        { token: junk, total: 100n },
+      ],
+      floors: [{ token: usdc, least: 290_000n }],
+      toBlock: 199n,
+    });
+    expect(file.allocations.filter((a) => a.token === usdc)).toEqual([{ account: WHALE, token: usdc, amount: "300000" }]);
+    expect(file.allocations.filter((a) => a.token === junk)).toHaveLength(71);
+
+    const verdict = await recomputeEpoch(file, chain.client(), chain.loadTransfers, { rewards: REWARDS, minSeconds: 0 });
+    expect(verdict.rootMatches).toBe(true);
+    expect(verdict.matches).toBe(false);
+    expect(verdict.unpaid).toEqual({ accounts: 70, share: 7n * 10n ** 17n });
+    expect(verdict.problems.join(" ")).toMatch(/leaves 70 holders with 70% of the epoch's weight unpaid in it/);
+  });
+
+  it("a split worked out from more than the budget does not verify: what a smallest payout withholds has to stay there", async () => {
+    const chain = new FakeChain("index", INDEX).move(INDEX, 50, ZERO, WHALE, 30n);
+    for (let n = 0; n < 70; n++) chain.move(INDEX, 51, ZERO, account(n), 1n);
+    const usdc = rewardToken(0);
+    chain.budget = 1_000_000n;
+    const honest = await buildEpoch({
+      client: chain.client(),
+      rewards: REWARDS,
+      loadTransfers: chain.loadTransfers,
+      totals: [{ token: usdc, total: 1_000_000n }],
+      floors: [{ token: usdc, least: 290_000n }],
+      toBlock: 199n,
+    });
+    expect(honest.totals).toEqual([{ token: usdc, total: "300000" }]);
+
+    // Written by hand: the same holders, a split worked out from ten thirds of the
+    // budget, so that the one holder above the floor takes the whole of it.
+    const { buildTree } = await import("../../src/index.ts");
+    const allocations = [{ account: WHALE, token: usdc, amount: 1_000_000n }];
+    const forged = {
+      ...honest,
+      totals: [{ token: usdc, total: "1000000" }],
+      floors: [{ token: usdc, least: "966667", of: "3333334" }],
+      allocations: allocations.map((a) => ({ ...a, amount: a.amount.toString() })),
+      root: buildTree(allocations).root as `0x${string}`,
+    };
+    const accepting = { rewards: REWARDS, minSeconds: 0, maxUnpaidShare: 10n ** 18n };
+    const verdict = await recomputeEpoch(checkEpochFile(forged), chain.client(), chain.loadTransfers, accepting);
+    expect(verdict.rootMatches).toBe(true);
+    expect(verdict.problems.join(" ")).toMatch(/is worked out from 3333334, and the contract has 1000000 to give/);
+    expect((await recomputeEpoch(honest, chain.client(), chain.loadTransfers, accepting)).matches).toBe(true);
+  });
+
+  it("a token of which no share reaches its smallest payout is left out of no file: the build says so", async () => {
+    const chain = new FakeChain("index", INDEX).move(INDEX, 50, ZERO, WHALE, 90n).move(INDEX, 51, ZERO, account(1), 10n);
+    await expect(
+      buildEpoch({
+        client: chain.client(),
+        rewards: REWARDS,
+        loadTransfers: chain.loadTransfers,
+        totals: [
+          { token: rewardToken(0), total: 1_000n },
+          { token: rewardToken(1), total: 1_000n },
+        ],
+        floors: [{ token: rewardToken(1), least: 5_000n }],
+        toBlock: 199n,
+      }),
+    ).rejects.toThrow(/no holder's share of .* reaches its smallest payout/);
+  });
+
   it("fixed: the build holds its own output to the limits of a file: exclusions, the uri, the totals", async () => {
     const chain = new FakeChain("index", INDEX).move(INDEX, 50, ZERO, WHALE, 10n ** 24n);
     const input = { client: chain.client(), rewards: REWARDS, loadTransfers: chain.loadTransfers, toBlock: 199n };
     const one = [{ token: rewardToken(0), total: 1_000n }];
-    await expect(buildEpoch({ ...input, totals: one, exclude: Array.from({ length: 1_001 }, (_, n) => account(n)) })).rejects.toThrow(
-      /excluded is not a list of at most 1000/,
-    );
-    expect(EPOCH_LIMITS.excluded).toBe(1_000);
+    await expect(
+      buildEpoch({ ...input, totals: one, exclude: Array.from({ length: EPOCH_LIMITS.excluded + 1 }, (_, n) => account(n)) }),
+    ).rejects.toThrow(/excluded is not a list of at most 12000/);
+    // Room for every account the rules can find (ten thousand are asked at the most), the fixed list and what is named.
+    expect(EPOCH_LIMITS.excluded).toBe(12_000);
     await expect(buildEpoch({ ...input, totals: one, uri: `https://example.org/${"x".repeat(2_100)}/{root}` })).rejects.toThrow(
       /uri is not a short line of text/,
     );

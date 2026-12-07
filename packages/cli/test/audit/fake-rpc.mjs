@@ -8,7 +8,8 @@
 // its cases); every request is appended to FAKE_RPC_LOG as a line of JSON, so a
 // test can read back exactly what the CLI asked for and what it sent.
 import { appendFileSync } from "node:fs";
-import { decodeFunctionData, encodeFunctionResult, keccak256, multicall3Abi, toHex } from "viem";
+import { decodeAbiParameters, decodeFunctionData, deploylessCallViaBytecodeBytecode, encodeFunctionResult, keccak256, multicall3Abi, toHex } from "viem";
+import { POOL_PROBE_CODE, poolProbeAbi } from "@dac-cloud/bankr-index-core";
 import { Revert } from "./revert.mjs";
 
 const RPC = process.env.FAKE_RPC_URL ?? "http://rpc.invalid/";
@@ -46,7 +47,39 @@ const blockObject = (number, timestamp) => ({
   uncles: [],
 });
 
+const NO_WORD = `0x${"00".repeat(32)}`;
+
+/**
+ * Code that is run in the call, not deployed: the client wraps it, and the
+ * call for it, in a constructor. The one such code the tooling runs is the
+ * probe that asks accounts whether they are pools (src/tooling/PoolProbe.sol):
+ * each account answers for itself, and one that fails says nothing.
+ */
+async function runCode(data, from, blockTag) {
+  if (!data.startsWith(deploylessCallViaBytecodeBytecode)) throw new Revert();
+  const [code, inner] = decodeAbiParameters([{ type: "bytes" }, { type: "bytes" }], `0x${data.slice(deploylessCallViaBytecodeBytecode.length)}`);
+  if (code !== POOL_PROBE_CODE) throw new Revert();
+  const { args } = decodeFunctionData({ abi: poolProbeAbi, data: inner });
+  const word = async (account, selector) => {
+    try {
+      const answer = await ethCall({ to: account, data: selector, from }, blockTag);
+      return answer.length >= 66 ? `0x${answer.slice(2, 66)}` : NO_WORD;
+    } catch (error) {
+      if (!(error instanceof Revert)) throw error;
+      return NO_WORD;
+    }
+  };
+  const token0 = [];
+  const token1 = [];
+  for (const account of args[0]) {
+    token0.push(await word(account, "0x0dfe1681"));
+    token1.push(await word(account, "0xd21220a7"));
+  }
+  return encodeFunctionResult({ abi: poolProbeAbi, functionName: "ask", result: [token0, token1] });
+}
+
 async function ethCall({ to, data, from }, blockTag) {
+  if (!to) return runCode(data, from, blockTag);
   const address = to.toLowerCase();
   if (address === MULTICALL3) {
     const { functionName, args } = decodeFunctionData({ abi: multicall3Abi, data });

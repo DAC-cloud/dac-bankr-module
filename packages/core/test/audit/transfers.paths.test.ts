@@ -131,6 +131,17 @@ describe("AUDIT fetchTransfersAlchemy", () => {
     expect(transfers[0]!.timestamp).toBe(Date.UTC(2026, 10, 12, 15, 0, 18) / 1000);
   });
 
+  it("a provider that hands the same page out again stops the history, instead of being asked for ever", async () => {
+    let asked = 0;
+    const fetchFn: typeof fetch = async () => {
+      asked++;
+      return new Response(JSON.stringify({ result: { transfers: [record(100, String(asked), ALICE)], pageKey: asked % 2 ? "page-a" : "page-b" } }));
+    };
+    await expect(fetchTransfersAlchemy("https://example.invalid", TOKEN, 300n, fetchFn)).rejects.toThrow(/repeats a page it already gave/);
+    // First page, "page-a", "page-b", and "page-a" again is one too many.
+    expect(asked).toBe(3);
+  });
+
   it("refuses a record without a time, a recipient or a value, rather than guess", async () => {
     for (const broken of [
       { ...record(1, "0", ALICE), metadata: {} },

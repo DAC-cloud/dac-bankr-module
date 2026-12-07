@@ -1,4 +1,11 @@
-import { decodeErrorResult, parseAbi, type Hex } from "viem";
+import {
+  BaseError,
+  ContractFunctionRevertedError,
+  ContractFunctionZeroDataError,
+  decodeErrorResult,
+  parseAbi,
+  type Hex,
+} from "viem";
 
 /**
  * The custom errors of this module's contracts and of the DAC.cloud kernel
@@ -68,6 +75,7 @@ export const knownErrorsAbi = parseAbi([
   "error GovernanceFactoryNotAccepted()",
   "error HoldersLimitReached()",
   "error IndexTermsMismatch()",
+  "error IndexUnsettled()",
   "error InsufficientBalance()",
   "error InsufficientBudget(address token)",
   "error InsufficientGas()",
@@ -147,6 +155,7 @@ export const knownErrorsAbi = parseAbi([
   "error UnsupportedProposal()",
   "error VestingMissing()",
   "error VestingNotCovered()",
+  "error Vetoed()",
   "error VetoNotEnabled()",
   "error VetoRequired()",
   "error VoteNotPassed()",
@@ -169,6 +178,10 @@ const HINTS: Record<string, string> = {
   InvalidExecutionDelay: "the wait before a handover must not be zero, and at most half of the deal's execution window; or lock the roles",
   ExecutionDelayNotPassed: "a proposal that hands a role or the proxy on waits after it passed: the DAC's time to veto it",
   ProposalNotExecutable: "the proposal has not passed, has expired, or is held by the DAC's veto",
+  Vetoed:
+    "the DAC voted a challenge to this proposal through. That stops the proposal for good in a deal of this module, whether or not anybody executed the challenge",
+  IndexUnsettled:
+    "the index is in the middle of a trade of this very transaction (sold or redeemed inside an open Uniswap unlock), and Bankr reports no value for it there. Send the call in a transaction of its own",
   CannotStartNow:
     "the evaluator's start is already taken, the DAC has not approved the deal yet, or the index has no complete price at this moment",
   NavUnavailable: "the index has no complete price at this moment (a stock outside its session, a price Bankr has not pushed): try again later",
@@ -178,8 +191,29 @@ const HINTS: Record<string, string> = {
   TakeoverAllowed:
     "the token's launch allows a community takeover: Bankr can move its creators' fees to somebody else, so no token deal takes it. The DAC can still hold the token itself, as its wrapped main token",
   PairMismatch:
-    "the token's pool is not what the deal's terms say: a token deal wants a Doppler launch paired with the named index, a Launch v4 deal a token Bankr's factory launched, quoted in the named token (or any, with zero)",
+    "the token's pool is not what the deal's terms say: a token deal wants a Doppler launch paired with the named index, a Launch v4 deal a token Bankr's factory launched, quoted in the named token (or any, with zero) and never in plain ETH",
+  NotAnIndex: "the address is not a Bankr index: a manager deal is for an index that exists already",
 };
+
+/**
+ * True when a read failed because the contract has no such function (or is no
+ * contract), not because the RPC did. Where the answer decides who is paid,
+ * the two must never be confused: "this account is no pool" and "the node did
+ * not answer" lead to different epochs.
+ *
+ * viem takes a node's "internal error" (-32603) for a revert too, because some
+ * nodes report reverts that way. Here only what says it is a revert is one.
+ */
+export function isMissingFunction(error: unknown): boolean {
+  if (!(error instanceof BaseError)) return false;
+  if (error.walk((e) => e instanceof ContractFunctionZeroDataError)) return true;
+  if (!error.walk((e) => e instanceof ContractFunctionRevertedError)) return false;
+  const rpc = error.walk((e) => typeof (e as { code?: unknown }).code === "number") as
+    | { code?: number; message?: string; details?: string }
+    | null;
+  if (!rpc || rpc.code === 3) return true;
+  return /revert/i.test(`${rpc.message ?? ""} ${rpc.details ?? ""}`);
+}
 
 /** The revert data somewhere inside an error a client library threw. */
 function revertData(error: unknown): Hex | undefined {

@@ -1,5 +1,6 @@
 // Chains for the CLI to run against, one per case (see fake-rpc.mjs). Parameters
 // of a case come in through FAKE_RPC_ARGS, a JSON object.
+import { readFileSync } from "node:fs";
 import { encodeErrorResult, erc20Abi, getAddress, parseAbi } from "viem";
 import {
   assetControllerAbi,
@@ -14,6 +15,7 @@ import {
   feeProxyAbi,
   feeSplitterAbi,
   hookAbi,
+  hybridSchemaAbi,
   moduleAbi,
   proposalAbi,
   rebalancerAbi,
@@ -47,16 +49,46 @@ export const ADDR = {
 };
 export const NOW = 1_800_000_000n;
 const block = { number: 5_000n, timestamp: NOW };
+const SCHEMA = getAddress("0x00000000000000000000000000000000000a0d12");
 
 /** What `deal-file` reads: a module, a DAC whose passed proposals stay executable for a day, an index. */
 export const dealFile = {
   block,
   contracts: {
     [lower(ADDR.module)]: { abi: moduleAbi, read: { dealGovernanceFactory: () => ADDR.governanceFactory } },
+    // The DAC's governance schema, as the kernel's two kinds answer. A DAC with its own token
+    // (NativeGovernanceSchema) repeats its one vote's length and has nothing for the phases.
+    // `args.hybrid` makes it a DAC on an existing token: a two-day warm-up and a fallback vote of
+    // five days (`args.fallbackDays` sets another length), after an oracle's day with `args.oracle`.
+    // `args.noStrategy`: a schema that does not have the function at all.
+    [lower(SCHEMA)]: {
+      abi: hybridSchemaAbi,
+      read: args.noStrategy
+        ? {}
+        : {
+            getStrategyConfig: () => ({
+              quorumPercent: 0n,
+              highQuorumPercent: 0n,
+              blockingPercent: 0n,
+              duration: 604_800n,
+              qualification: 0n,
+              executionValidityDuration: 86_400n,
+              oraclePublishDeadline: args.hybrid && args.oracle ? 86_400n : 0n,
+              fallbackWarmupDuration: args.hybrid ? 172_800n : 0n,
+              fallbackDuration: args.hybrid ? BigInt(args.fallbackDays ?? 5) * 86_400n : 0n,
+              blockingOnAllProposals: false,
+              blockingOnHighQuorum: false,
+              oraclePrimaryEnabled: Boolean(args.hybrid && args.oracle),
+              voteRetentionPercent: 0n,
+              voteLockDuration: 0n,
+            }),
+          },
+    },
     [lower(ADDR.dac)]: {
       abi: dacAbi,
       read: {
         getMainToken: () => ADDR.mainToken,
+        getGovernanceSchema: () => SCHEMA,
         getVotingConfig: () => ({
           quorumPercent: 0n,
           blockingPercent: 0n,
@@ -187,8 +219,22 @@ export const otherChain = {
  * the test wrote. Claims in `args.refuses` (a token) fail, as a token that
  * blacklists the holder would make them.
  */
+/** The allocations API of the `claims` case, at this address: whoever's it is, it may answer anything. */
+export const API = "http://api.invalid";
+const apiAnswer = (body, status = 200) => new Response(typeof body === "string" ? body : JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 export const claims = {
   block,
+  // `args.api`: { list: the roots it lists, made: how many more it makes up, files: { root: path of the file it serves, or text it sends instead } }
+  http: (url) => {
+    if (!args.api || !url.startsWith(API)) return undefined;
+    const root = /\/epochs\/(0x[0-9a-fA-F]{64})$/.exec(url)?.[1];
+    // `args.api.made`: so many more roots of the service's own making, which stand for nothing.
+    const made = Array.from({ length: args.api.made ?? 0 }, (_, n) => `0x${n.toString(16).padStart(64, "0")}`);
+    if (!root) return apiAnswer({ epochs: [...args.api.list, ...made].map((r) => ({ root: r })) });
+    const served = args.api.files[root.toLowerCase()];
+    if (served === undefined) return apiAnswer({ error: "no such file" }, 404);
+    return apiAnswer(served.startsWith("/") ? readFileSync(served, "utf8") : served);
+  },
   contracts: {
     [lower(ADDR.rewards)]: {
       abi: rewardsAbi,
@@ -304,10 +350,16 @@ export const verify = {
         ...reads(VERIFY.deal, ["vault", "token", "dac"]),
         rewards: () => VERIFY.rewards,
         getProposal: () => VERIFY.proposal,
+        dealId: () => 3n,
+        getCell: () => CELL,
       },
     },
-    // The deal's DAC and its treasury, which calls no holder its own.
-    [lower(CORE_DAC)]: { abi: dacAbi, read: reads(CORE_DAC, ["getAssetController"]) },
+    // The deal's DAC, which lists the deal (unless `args.unlisted`), and its treasury, which calls no holder its own.
+    [lower(CORE_DAC)]: { abi: dacAbi, read: { ...reads(CORE_DAC, ["getAssetController"]), getDealManager: () => MANAGER } },
+    [lower(MANAGER)]: { abi: dealManagerAbi, read: { deals: () => (args.unlisted ? ZERO : CELL) } },
+    [lower(CELL)]: { abi: dealCellAbi, read: { deal: () => VERIFY.deal } },
+    // `args.contractHolder`: one of the holders is a contract, of a kind no rule knows.
+    ...(args.contractHolder ? { [lower(VERIFY.carol)]: { abi: [], read: {} } } : {}),
     [lower(CORE_TREASURY)]: { abi: assetControllerAbi, read: { isControlledAddress: () => false } },
     [lower(VERIFY.index)]: { abi: erc20, read: reads(VERIFY.index, ["balanceOf", "totalSupply"]) },
     [lower(VERIFY.proposal)]: {

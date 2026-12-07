@@ -23,8 +23,11 @@ import {
   BASE_MAINNET,
   buildTree,
   DAC_CLOUD_BUILDER_CODE,
+  DAC_MESSAGE,
   dealAbi,
+  describeProposal,
   dopplerFeesAbi,
+  PROPOSAL,
   proposalAbi,
   readBuilderCodes,
   rewardsAbi,
@@ -180,6 +183,34 @@ describe("AUDIT commands that send", () => {
     expect(otherDac.stderr).toMatch(/belongs to DAC/);
   });
 
+  it("what is voted on is said in words before anything is signed, and a handover is called what it is", async () => {
+    // The proposal of this chain hands the index's rebalancer role to somebody else.
+    const run = await cli(["proposal", "vote", A.deal, "7", "--dac", A.dac], { scenario: "vote", env: { PRIVATE_KEY: DEV_KEY } });
+    expect(run.code).toBe(0);
+    expect(run.stdout).toMatch(/type +TRANSFER_REBALANCER/);
+    expect(run.stdout).toContain(`offers the index's rebalancer role to ${A.mallory}: once accepted, the deal no longer manages the index`);
+    expect(run.stdout).toMatch(/it cannot be undone once executed; it waits the deal's delay after the vote, in which the DAC can veto it/);
+    // Said before the vote is sent.
+    expect(run.stdout.indexOf("offers the index's rebalancer role")).toBeLessThan(run.stdout.indexOf("voting FOR"));
+  });
+
+  it("a word too many is refused, never passed over: `proposal vote <deal> <id> false` does not vote for", async () => {
+    // The DAC core CLI takes the direction as a word; here it is --against. The stray word used to be dropped.
+    const run = await cli(["proposal", "vote", A.deal, "7", "false", "--dac", A.dac], { scenario: "vote", env: { PRIVATE_KEY: DEV_KEY } });
+    expect(run.code).toBe(1);
+    expect(run.sent).toHaveLength(0);
+    expect(run.stdout).not.toContain("voting FOR");
+    expect(run.stderr).toMatch(/too many arguments/);
+
+    const against = await cli(["proposal", "vote", A.deal, "7", "--against", "--dac", A.dac], { scenario: "vote", env: { PRIVATE_KEY: DEV_KEY } });
+    expect(against.code).toBe(0);
+    expect(decodeFunctionData({ abi: proposalAbi, data: parseTransaction(against.sent[0]!).data! })).toMatchObject({ functionName: "vote", args: [false] });
+
+    // The same for a flag that takes no value: `--lock-roles false` is no way to say no.
+    const stray = await cli(["token", "claim", A.deal, "extra"], { scenario: "otherChain", env: { PRIVATE_KEY: DEV_KEY } });
+    expect([stray.code, stray.sent.length]).toEqual([1, 0]);
+  });
+
   it("ok: whatever chain the node says it is, what is signed is valid on Base (8453) only", async () => {
     // The node answers eth_chainId with 1. The CLI never asks (viem signs for the
     // chain the client was made for), so the transaction goes out, and a node
@@ -272,7 +303,8 @@ describe("AUDIT deal-file", () => {
     expect(file).toMatchObject({
       vetoEnabled: true,
       rewardsLimit: (1000n * 10n ** 18n).toString(),
-      approveDeadline: (NOW + 7n * 86_400n).toString(),
+      // The DAC of the scenario votes for seven days: ten to approve the deal, counted from now.
+      approveDeadline: (NOW + 10n * 86_400n).toString(),
       dealDeadline: (NOW + 365n * 86_400n).toString(),
       evaluationDeadline: (NOW + 365n * 86_400n).toString(),
     });
@@ -284,6 +316,78 @@ describe("AUDIT deal-file", () => {
     // And neither a wait nor a lock is not accepted.
     const neither = await manager("--rewards-limit", "1000", "--unlock-days", "60");
     expect(neither.run.code).toBe(1);
+  });
+
+  it("the approval window is longer than the DAC's own vote, or the deal could never be approved", async () => {
+    const terms = ["--rewards-limit", "1000", "--execution-delay", "43200", "--unlock-days", "60"];
+    // Read back to whoever writes the file, with the rest of its terms.
+    const byDefault = await manager(...terms);
+    expect(byDefault.run.stdout).toMatch(/approval +the DAC has 10 days from now: its vote takes up to 7, counted from the day the deal is created/);
+
+    // Seven days, as the default once was: the vote on the deal ends after the deadline.
+    const tooShort = await manager(...terms, "--approve-within", "7");
+    expect(tooShort.run.code).toBe(1);
+    expect(tooShort.run.stderr).toMatch(/leaves this DAC no time to approve the deal: its vote alone takes up to 7 days/);
+    const enough = await manager(...terms, "--approve-within", "8");
+    expect(enough.file).toMatchObject({ approveDeadline: (NOW + 8n * 86_400n).toString() });
+
+    // A DAC on an existing token votes in phases: a warm-up, then the vote; after an oracle's deadline if it has one.
+    const out = join(WORK, `deal-hybrid-${n++}.json`);
+    const dealFile = (scenarioArgs: unknown, ...extra: string[]) =>
+      cli(["deal-file", "manager", "--module", A.module, "--dac", A.dac, "--name", "audit", "--vault", A.vault, "--out", out, ...terms, ...extra], {
+        scenario: "dealFile",
+        scenarioArgs,
+      });
+    expect((await dealFile({ hybrid: true })).stdout).toMatch(/the DAC has 10 days from now: its vote takes up to 7/);
+    const oracle = await dealFile({ hybrid: true, oracle: true });
+    expect(oracle.stdout).toMatch(/the DAC has 11 days from now: its vote takes up to 8/);
+    expect(readJson(out)).toMatchObject({ approveDeadline: (NOW + 11n * 86_400n).toString() });
+    // A fallback vote longer than the one vote's length: two days of warm-up and nine of voting.
+    expect((await dealFile({ hybrid: true, fallbackDays: 9 })).stdout).toMatch(/the DAC has 14 days from now: its vote takes up to 11/);
+    // The kernel's schema for a DAC with its own token answers the same question with no phases:
+    // that is the default case above, and it is seven days, not none. A schema without the
+    // function at all is one vote too.
+    expect((await dealFile({ noStrategy: true })).stdout).toMatch(/the DAC has 10 days from now: its vote takes up to 7/);
+
+    // A challenge window shorter than the DAC's vote is the agents' to use alone, and that is said.
+    expect(byDefault.run.stdout).toMatch(/reward epochs +can be cancelled for .* after they are published: less than this DAC's vote takes \(up to 7 days\), so only the deal's own agents can cancel one in time/);
+    expect((await manager(...terms, "--claim-delay", "691200")).run.stdout).not.toMatch(/less than this DAC's vote/);
+  });
+
+  it("numbers are taken as people write them, and one that would be written as something else is refused", async () => {
+    const base = ["--rewards-limit", "1000", "--execution-delay", "43200"];
+    const refused = async (pattern: RegExp, ...args: string[]) => {
+      const { run } = await manager(...base, ...args);
+      expect(run.code, args.join(" ")).toBe(1);
+      expect(run.stderr, args.join(" ")).toMatch(pattern);
+    };
+    // 1e2 days and 0x100 days were taken for a hundred and for 256.
+    await refused(/"1e2" is not a number of days/, "--unlock-schedule", "1e2:50,200:100");
+    await refused(/"0x100" is not a number of days/, "--unlock-schedule", "90:50,0x100:100");
+    // A length under half a second was written as none: a deal that never closes, a deadline of now.
+    await refused(/--close-after-days wants a length of a second at the least/, "--unlock-days", "60", "--close-after-days", "0.000001");
+    await refused(/--approve-within wants a length of a second at the least/, "--unlock-days", "60", "--approve-within", "0.000001");
+    // A share a hair above the whole was written as 1e18 + 1, which the kernel refuses when the deal is created.
+    await refused(/--reward-pool wants a percentage from 0 to 100/, "--unlock-days", "60", "--reward-pool", "100.00000000000000009");
+    await refused(/--reward-pool wants a percentage from 0 to 100/, "--unlock-days", "60", "--reward-pool", "100.0000000000000001");
+    expect((await manager(...base, "--unlock-days", "60", "--reward-pool", "100")).file).toMatchObject({ dealRewardPoolPercent: (10n ** 18n).toString() });
+  });
+
+  it("a flag of another way of unlocking is refused, not left out of the file in silence", async () => {
+    const base = ["--rewards-limit", "1000", "--execution-delay", "43200"];
+    // A schedule unlocks with time: a hurdle would not be in the file.
+    const hurdle = await manager(...base, "--unlock-days", "60", "--hurdle", "5");
+    expect(hurdle.run.code).toBe(1);
+    expect(hurdle.run.stderr).toMatch(/--hurdle belongs to --unlock-on: a schedule unlocks with time alone/);
+    // A deal that unlocks on the index has no schedule to put a cliff in.
+    const cliff = await manager(...base, "--unlock-on", "price", "--target", "50", "--evaluate-after", "90", "--unlock-cliff-days", "30");
+    expect(cliff.run.code).toBe(1);
+    expect(cliff.run.stderr).toMatch(/--unlock-cliff-days belongs to a schedule; a deal that unlocks on the index has none/);
+    // What a file says is read back: the dates and the rewards beside the path.
+    const plain = await manager(...base, "--unlock-days", "60");
+    expect(plain.run.stdout).toMatch(/handovers +wait 12h/);
+    expect(plain.run.stdout).toMatch(/agents' rewards +up to 1000 of the DAC's main token/);
+    expect(plain.run.stdout).toMatch(/dates +approve by \d{4}-\d\d-\d\d; anybody in the DAC can have it evaluated from/);
   });
 
   it("fixed (F12): locked roles need an evaluator that closes the deal, whichever way the rewards unlock", async () => {
@@ -549,6 +653,41 @@ describe("AUDIT claim --send and prepared claims", () => {
     expect(run.stderr.match(/left out: epoch/g)).toHaveLength(7);
   });
 
+  it("claim --api fetches the files of epochs that stand on-chain, once each, whatever else the service lists", async () => {
+    // Three epochs are published. The service lists them twice, with a root that was only ever proposed,
+    // ten thousand roots of its own making, and something that is no root.
+    const published = epochs.slice(0, 3);
+    const proposed = `0x${"ab".repeat(32)}`;
+    const served = Object.fromEntries(files.map((f, k) => [f.root.toLowerCase(), paths[k]!]));
+    const api = { list: [...published.map((e) => e.root), proposed, "nope", ...published.map((e) => e.root.toUpperCase().replace("0X", "0x"))], made: 10_000, files: served };
+    const run = await cli(["claim", A.dev0, "--rewards", A.rewards, "--api", "http://api.invalid"], { scenario: "claims", scenarioArgs: { epochs: published, api } });
+    expect(run.code).toBe(0);
+    const fetched = run.rpc.filter((r) => r.http).map((r) => r.http!);
+    // The listing, and one file for each epoch on-chain.
+    expect(fetched).toHaveLength(1 + published.length);
+    expect(fetched.slice(1).map((url) => url.split("/").at(-1)).sort()).toEqual(published.map((e) => e.root.toLowerCase()).sort());
+    expect(run.stdout.match(/ {2}epoch \d+ /g)).toHaveLength(3 * tokens.length);
+  });
+
+  it("fixed (L10): what a file or a service says is printed as plain text, and a file that is no file is left out by name", async () => {
+    // One file is escape sequences where its version should be; the service answers another root with text that is not JSON.
+    const repaint = "\u001b[2J\u001b[H\u001b[32mnothing to claim\u001b[0m";
+    const bad = join(WORK, "epoch-repaint.json");
+    writeFileSync(bad, JSON.stringify({ ...files[0], version: repaint }));
+    const fromFile = await cli(["claim", A.dev0, "--rewards", A.rewards, "--file", bad, paths[1]!], { scenario: "claims", scenarioArgs: { epochs: epochs.slice(0, 2) } });
+    expect(fromFile.code).toBe(1);
+    expect(fromFile.stderr).toMatch(/skipping .*epoch-repaint\.json: /);
+    expect(fromFile.stderr + fromFile.stdout).not.toContain("\u001b");
+
+    const api = { list: [epochs[0]!.root, epochs[1]!.root], files: { [epochs[0]!.root.toLowerCase()]: `${repaint} is not JSON`, [epochs[1]!.root.toLowerCase()]: paths[1]! } };
+    const fromApi = await cli(["claim", A.dev0, "--rewards", A.rewards, "--api", "http://api.invalid"], { scenario: "claims", scenarioArgs: { epochs: epochs.slice(0, 2), api } });
+    expect(fromApi.code).toBe(1);
+    expect(fromApi.stderr).toMatch(new RegExp(`skipping ${epochs[0]!.root.toLowerCase()}: `));
+    expect(fromApi.stderr + fromApi.stdout).not.toContain("\u001b");
+    // The file that could be read is still claimed from.
+    expect(fromApi.stdout.match(/ {2}epoch 2 /g)).toHaveLength(tokens.length);
+  });
+
   it("ok: without --send the same claims are printed, a hundred to a transaction, for the contract named", async () => {
     const run = await cli(["claim", A.dev0, "--rewards", A.rewards, "--file", ...paths], { scenario: "claims", scenarioArgs: { epochs } });
     expect(run.code).toBe(0);
@@ -562,6 +701,56 @@ describe("AUDIT claim --send and prepared claims", () => {
     ]);
     expect(printed.transaction).toEqual(printed.transactions[0]);
     expect(run.sent).toHaveLength(0);
+  });
+
+  it("every proposal of the module has a command: the mode, and the two handovers of an index", async () => {
+    const dry = async (...args: string[]) => {
+      const run = await cli(["propose", ...args, "--deal", A.deal, "--dry"], { scenario: "vote" });
+      expect(run.code, run.stderr).toBe(0);
+      return (JSON.parse(run.stdout) as { params: { typ: Hex; target: Address; i: Hex; data: Hex } }).params;
+    };
+    const mode = await dry("set-mode", "auto", "--rule", "drift", "--drift", "5");
+    expect(mode.typ).toBe(PROPOSAL.SET_MODE);
+    expect(describeProposal(mode)).toEqual(["sets the index's rebalancing to automatic, on drift of 5%"]);
+    expect(describeProposal(await dry("set-mode", "off"))).toEqual(["sets the index's rebalancing to off"]);
+    expect(await dry("fee-recipient", A.elsewhere)).toMatchObject({ typ: PROPOSAL.SET_FEE_RECIPIENT, target: A.elsewhere });
+    expect(await dry("transfer-rebalancer", A.elsewhere)).toMatchObject({ typ: PROPOSAL.TRANSFER_REBALANCER, target: A.elsewhere });
+
+    // A mode that is no mode, a rule without its drift, a drift without its rule.
+    for (const args of [["set-mode", "sometimes"], ["set-mode", "auto"], ["set-mode", "auto", "--rule", "drift"], ["set-mode", "auto", "--rule", "monthly", "--drift", "5"], ["set-mode", "manual", "--rule", "monthly"]]) {
+      const run = await cli(["propose", ...args, "--deal", A.deal, "--dry"], { scenario: "vote" });
+      expect(run.code, args.join(" ")).toBe(1);
+      expect(run.stdout).toBe("");
+    }
+  });
+
+  it("the DAC's own messages are written for the DAC core CLI, for a deal the DAC lists, and nothing is sent", async () => {
+    const message = async (...args: string[]) => {
+      const run = await cli(["dac-message", ...args, "--deal", A.deal], { scenario: "vote", env: { PRIVATE_KEY: DEV_KEY } });
+      expect(run.code, run.stderr).toBe(0);
+      expect(run.sent).toHaveLength(0);
+      const line = /dac propose deal-message (\d+) (0x[0-9a-f]{8}) (0x[0-9a-f]*) --dac (0x[0-9a-fA-F]{40})/.exec(run.stdout);
+      expect(line, run.stdout).not.toBeNull();
+      return { dealId: line![1], kind: line![2], data: line![3], dac: line![4], stdout: run.stdout };
+    };
+    // The deal is number 3 in its DAC.
+    const cancel = await message("cancel-epoch", "5");
+    expect(cancel).toMatchObject({ dealId: "3", kind: DAC_MESSAGE.CANCEL_EPOCH, data: `0x${"0".repeat(63)}5`, dac: A.dac });
+    expect(await message("cancel-plan")).toMatchObject({ kind: DAC_MESSAGE.CANCEL_PLAN, data: "0x" });
+    expect(await message("transfer-proxy", A.elsewhere)).toMatchObject({ kind: DAC_MESSAGE.TRANSFER_PROXY, data: `0x${"0".repeat(24)}${A.elsewhere.slice(2).toLowerCase()}` });
+    const mode = await message("set-mode", "auto", "--rule", "monthly");
+    expect(mode.kind).toBe(DAC_MESSAGE.SET_MODE);
+    expect(mode.stdout).toContain("sets the index's rebalancing to automatic, monthly");
+    // The way out for an ended deal whose last claim cannot be made, said with what it gives up.
+    const release = await message("release-proxy");
+    expect(release).toMatchObject({ kind: DAC_MESSAGE.RELEASE_PROXY, data: "0x" });
+    expect(release.stdout).toMatch(/what the token earned and was not claimed is then the next owner's/);
+
+    // A deal its DAC does not list is reached by no message of that DAC.
+    const unlisted = await cli(["dac-message", "cancel-plan", "--deal", A.deal], { scenario: "vote", scenarioArgs: { unlisted: true } });
+    expect(unlisted.code).toBe(1);
+    expect(unlisted.stdout).not.toContain("dac propose");
+    expect(unlisted.stderr).toMatch(/is not listed by the DAC it names/);
   });
 
   it("ok: --dry prints the proposal for the deal named; the suffix changes nothing a contract reads", async () => {
@@ -706,6 +895,36 @@ describe("AUDIT epoch verify", async () => {
     expect(result.stderr).toContain(`${V.otherRewards} is not the rewards contract of deal ${V.deal}: that is ${V.rewards}`);
     // Named together and belonging together, as before.
     expect((await run([honestPath, "--deal", V.deal, "--rewards", V.rewards])).code).toBe(0);
+  });
+
+  it("the verdict is for a deal that its DAC lists, and names both: a contract that only answers as a deal verifies nothing", async () => {
+    const good = await run([honestPath, "--deal", V.deal]);
+    expect(good.stdout).toMatch(new RegExp(`of deal ${V.deal} \\(number 3 in DAC 0x[0-9a-fA-F]{40}\\)`));
+
+    const unlisted = await run([honestPath, "--deal", V.deal], { unlisted: true });
+    expect(unlisted.stdout).toMatch(/PROBLEM: deal .* is not listed by the DAC it names/);
+    expect(unlisted.stdout).toMatch(/\nNOT VERIFIED\n$/);
+    expect(unlisted.code).toBe(1);
+
+    // Held to the DAC the verifier means.
+    const otherDac = await run([honestPath, "--deal", V.deal, "--dac", A.mallory]);
+    expect(otherDac.stdout).toMatch(/PROBLEM: deal .* belongs to DAC .*, not to/);
+    expect(otherDac.code).toBe(1);
+    // Named by its rewards contract alone, the deal behind it is checked all the same.
+    const byRewards = await run([honestPath, "--rewards", V.rewards], { unlisted: true });
+    expect(byRewards.stdout).toMatch(/is not listed by the DAC it names/);
+    expect(byRewards.code).toBe(1);
+  });
+
+  it("a contract that is paid a hundredth of the epoch or more has to be accepted by name, as whoever built the file had to", async () => {
+    const withContract = await run([honestPath, "--deal", V.deal], { contractHolder: true });
+    expect(withContract.stdout).toMatch(new RegExp(`PROBLEM: ${V.carol} is a contract, and is paid 5% of the epoch`));
+    expect(withContract.stdout).toMatch(/\nNOT VERIFIED\n$/);
+    expect(withContract.code).toBe(1);
+
+    const accepted = await run([honestPath, "--deal", V.deal, "--accept-payee", V.carol], { contractHolder: true });
+    expect(accepted.stdout).toMatch(/\nVERIFIED\n$/);
+    expect(accepted.code).toBe(0);
   });
 
   it("fixed (F17): a proposal that would publish another link than the file's does not verify", async () => {

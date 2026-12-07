@@ -9,7 +9,7 @@ import {
   type Hex,
   type PublicClient,
 } from "viem";
-import { bankrEscrowAbi, bankrLaunchFactoryAbi, bankrLedgerAbi, dopplerFeesAbi, dopplerTokenAbi, feeProxyAbi, moduleAbi } from "./abi.ts";
+import { bankrEscrowAbi, bankrLaunchFactoryAbi, bankrLaunchSettingsAbi, bankrLedgerAbi, dopplerFeesAbi, dopplerTokenAbi, feeProxyAbi, moduleAbi } from "./abi.ts";
 import { withBuilderCodes, type BuilderCodesOption } from "./attribution.ts";
 import { BASE_MAINNET } from "./addresses.ts";
 
@@ -123,6 +123,22 @@ async function readBankrPool(client: PublicClient, token: Address): Promise<Toke
     escrow: getAddress(escrow),
     takeover,
   };
+}
+
+/**
+ * Whether Bankr itself lists `quote` as a currency to launch against (Launch
+ * v4). A launchpad may allow a quote that is not on the list: then the quote
+ * is a contract of the launcher's choosing, and the fees paid in it are worth
+ * what that contract is worth. Undefined when Bankr's settings cannot say.
+ */
+export async function quoteListed(client: PublicClient, quote: Address): Promise<boolean | undefined> {
+  try {
+    const settings = await client.readContract({ address: BASE_MAINNET.bankrLaunchFactory, abi: bankrLaunchFactoryAbi, functionName: "settings" });
+    const list = await client.readContract({ address: settings, abi: bankrLaunchSettingsAbi, functionName: "quoteList" });
+    return list.some((listed) => getAddress(listed) === getAddress(quote));
+  } catch {
+    return undefined;
+  }
 }
 
 export interface Vesting {

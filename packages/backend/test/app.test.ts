@@ -1,8 +1,8 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { decodeFunctionData, type Account } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
-import { DAC_CLOUD_BUILDER_CODE, readBuilderCodes, rewardsAbi, signUpload, UPLOAD_HEADERS } from "@dac-cloud/bankr-index-core";
-import { createApp } from "../src/app.ts";
+import { DAC_CLOUD_BUILDER_CODE, EPOCH_LIMITS, readBuilderCodes, rewardsAbi, signUpload, UPLOAD_HEADERS } from "@dac-cloud/bankr-index-core";
+import { createApp, hasTooManyParts, MAX_WAITING_FILES } from "../src/app.ts";
 import { MemoryStore, type EpochStore } from "../src/store.ts";
 import { ALICE, BOB, CHAIN_ID, epochFile, FakeChain, MAIN, REWARDS, USDC } from "./fixtures.ts";
 import { isolatedStore } from "./pg.ts";
@@ -160,6 +160,21 @@ describe.each(databaseUrl ? ["memory", "postgres"] : ["memory"])("allocations AP
     expect((await uploadAs(STRANGER, second)).status).toBe(403);
   });
 
+  it("lists every live epoch of a contract the operator named as missing, while it has no file at all", async () => {
+    app = createApp({
+      store: await emptyStore(),
+      clientFor: (id) => (id === CHAIN_ID ? chain.client() : undefined),
+      uploadToken: TOKEN,
+      serves: [REWARDS],
+      now: () => now,
+      clock: () => clock,
+    });
+    chain.publish(first, 500);
+    const list = (await (await app.request(`${base}/epochs`)).json()) as { epochs: unknown[]; missing: { epochId: string; root: string }[] };
+    expect(list.epochs).toEqual([]);
+    expect(list.missing).toEqual([expect.objectContaining({ epochId: "1", root: first.root })]);
+  });
+
   it("takes nothing from anybody else, and reads nothing of what they send", async () => {
     await upload(second, TOKEN);
     chain.publish(first, 2_000);
@@ -183,12 +198,27 @@ describe.each(databaseUrl ? ["memory", "postgres"] : ["memory"])("allocations AP
     // A signature that has run out, or is good for longer than an upload takes.
     expect(await error(await uploadAs(AGENT, first, { at: clock - 7_200 }))).toMatch(/run out/);
     expect(await error(await uploadAs(AGENT, first, { headers: { [UPLOAD_HEADERS.deadline]: String(clock + 7_200) } }))).toMatch(/at most 3600 seconds|not this signer's/);
-    // Somebody else's signature under the agent's name.
+    // None of that cost a read of the chain.
+    expect(chain.reads).toBe(reads);
+    // Somebody else's signature under the agent's name: the agent's stake is read (deal, cell,
+    // stake token, balance), and, the name being an agent's, the account is asked itself.
     response = await uploadAs(STRANGER, first, { headers: { [UPLOAD_HEADERS.signer]: AGENT.address } });
     expect(response.status).toBe(401);
     expect(await error(response)).toMatch(/not this signer's/);
-    // None of that cost a read of the chain but the question a contract account would be asked.
-    expect(chain.reads).toBe(reads);
+    expect([chain.reads - reads, chain.asked]).toEqual([4, 1]);
+
+    // Under a name without stake nobody is asked anything: the node runs no call the sender shaped.
+    const OUTSIDER = "0x00000000000000000000000000000000000c0ffe";
+    response = await uploadAs(STRANGER, first, { headers: { [UPLOAD_HEADERS.signer]: OUTSIDER } });
+    expect(response.status).toBe(401);
+    expect(await error(response)).toMatch(/not this signer's/);
+    expect(chain.asked).toBe(1);
+    // A signature that brings code for an account not made yet (ERC-6492) is not looked into at all.
+    const before = chain.reads;
+    const wrapped = `0x${"ab".repeat(96)}${"6492".repeat(16)}`;
+    response = await uploadAs(STRANGER, first, { headers: { [UPLOAD_HEADERS.signer]: AGENT.address, [UPLOAD_HEADERS.signature]: wrapped } });
+    expect(response.status).toBe(401);
+    expect([chain.reads - before, chain.asked]).toEqual([0, 1]);
 
     // A true signature of somebody with no stake in the deal.
     response = await uploadAs(STRANGER, first);
@@ -206,6 +236,67 @@ describe.each(databaseUrl ? ["memory", "postgres"] : ["memory"])("allocations AP
     chain.stake.delete(AGENT.address);
     expect((await uploadAs(AGENT, first)).status).toBe(403);
     expect(((await (await app.request(`${base}/epochs`)).json()) as { epochs: unknown[] }).epochs).toHaveLength(1);
+  });
+
+  it("an agent has room for a few files that wait for a vote, and only for the epoch that comes next", async () => {
+    await upload(second, TOKEN); // served
+    const proposal = (n: number, from = 100, to = 199) => epochFile(from, to, [{ account: ALICE, token: USDC, amount: BigInt(1_000 + n) }]);
+    for (let n = 0; n < MAX_WAITING_FILES; n++) expect((await uploadAs(AGENT, proposal(n))).status).toBe(201);
+
+    // One more of the same agent's is not kept: each could be as large as a file may be.
+    let response = await uploadAs(AGENT, proposal(MAX_WAITING_FILES));
+    expect(response.status).toBe(429);
+    expect(await error(response)).toMatch(/4 files of this signer's wait for a vote/);
+    // Another agent's room is its own, and the operator needs none.
+    chain.stake.set(STRANGER.address, 1n);
+    expect((await uploadAs(STRANGER, proposal(50))).status).toBe(201);
+    expect((await upload(proposal(60), TOKEN)).status).toBe(201);
+
+    // A file that does not start where the next epoch starts could not be published, and is not kept.
+    response = await uploadAs(STRANGER, proposal(70, 150, 199));
+    expect(response.status).toBe(400);
+    expect(await error(response)).toMatch(/the next epoch of this contract starts at block 100: a file from block 150 could not be published/);
+
+    // One of them is voted in. The others can no longer be published; they go when the next proposal comes.
+    chain.publish(proposal(1), 2_000);
+    const roots = async () => ((await (await app.request(`${base}/epochs`)).json()) as { epochs: { root: string; status: string }[] }).epochs.map((e) => e.root);
+    expect(await roots()).toHaveLength(MAX_WAITING_FILES + 3);
+    expect((await uploadAs(AGENT, proposal(80, 200, 299))).status).toBe(201);
+    const kept = await roots();
+    // The published file, the operator's two, and the new proposal.
+    expect(kept.sort()).toEqual([proposal(1).root, second.root, proposal(60).root, proposal(80, 200, 299).root].sort());
+    // A published epoch's file is taken whatever waits: it is no proposal. (Lost and rebuilt, say.)
+    for (let n = 0; n < MAX_WAITING_FILES - 1; n++) expect((await uploadAs(AGENT, proposal(90 + n, 200, 299))).status).toBe(201);
+    expect((await uploadAs(AGENT, proposal(99, 200, 299))).status).toBe(429);
+    chain.publish(proposal(99, 200, 299), 2_000);
+    expect((await uploadAs(AGENT, proposal(99, 200, 299))).status).toBe(201);
+  });
+
+  it("a body with more parts than a file can have is refused before anything is made of it", async () => {
+    const bytes = (text: string) => new TextEncoder().encode(text);
+    // Thirty megabytes of these cost a gigabyte to parse, and were parsed before the missing root was noticed.
+    expect(hasTooManyParts(bytes("[".repeat(EPOCH_LIMITS.allocations + 10_000)))).toBe(true);
+    expect(hasTooManyParts(bytes("{},".repeat(EPOCH_LIMITS.allocations + 10_000)))).toBe(true);
+    expect(hasTooManyParts(bytes(`[${"0,".repeat(3 * EPOCH_LIMITS.allocations + 100_000)}0]`))).toBe(true);
+    // A full file is not: every allocation it may hold, every exclusion, a link of nothing but commas.
+    const allocation = `{"account":"${ALICE}","token":"${USDC}","amount":"1"}`;
+    const full =
+      `{"version":1,"chainId":8453,"rewards":"${REWARDS}","index":"${USDC}","fromBlock":"1","toBlock":"2","windowStart":1,"windowEnd":2,` +
+      `"excluded":[${Array.from({ length: EPOCH_LIMITS.excluded }, () => `"${ALICE}"`).join(",")}],"heldAs":[],` +
+      `"totals":[${Array.from({ length: EPOCH_LIMITS.tokens }, () => `{"token":"${USDC}","total":"1"}`).join(",")}],` +
+      `"floors":[${Array.from({ length: EPOCH_LIMITS.tokens }, () => `{"token":"${USDC}","least":"1","of":"1"}`).join(",")}],` +
+      `"holders":1,"totalWeight":"1","root":"0x${"00".repeat(32)}","uri":"${",".repeat(EPOCH_LIMITS.uri)}",` +
+      `"allocations":[${Array.from({ length: EPOCH_LIMITS.allocations }, () => allocation).join(",")}]}`;
+    expect(hasTooManyParts(bytes(full))).toBe(false);
+
+    // Over the wire: refused as a file, by whoever sends it.
+    const response = await app.request(`${base}/epochs`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${TOKEN}` },
+      body: "[".repeat(EPOCH_LIMITS.allocations + 10_000),
+    });
+    expect(response.status).toBe(400);
+    expect(await error(response)).toMatch(/more parts than a full file has/);
   });
 
   it("is not a browser's business: no page makes its visitors upload", async () => {

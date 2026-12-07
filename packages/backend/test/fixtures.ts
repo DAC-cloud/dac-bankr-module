@@ -45,6 +45,16 @@ export class FakeChain {
   down = false;
   /** Who has how much stake in the deal behind the rewards contract. */
   stake = new Map<Address, bigint>();
+  /** The block the contract was made in: where its first epoch starts. */
+  firstBlock = 100n;
+  /** How many times an account was asked whether a signature is its own (a contract account's check). */
+  asked = 0;
+
+  /** Where the next epoch starts: after the last one that stands, as the contract has it. */
+  get nextFromBlock(): bigint {
+    const standing = this.epochs.filter((e) => !e.cancelled).at(-1);
+    return standing ? standing.toBlock + 1n : this.firstBlock;
+  }
 
   /** Records `file` as published. `over` changes what the contract recorded for it. */
   publish(file: EpochFile, claimableAt: number, over: Partial<OnChainEpoch> = {}): bigint {
@@ -74,6 +84,7 @@ export class FakeChain {
       if (functionName === "epochCount") return BigInt(this.epochs.length);
       // The contract's token, and the way from it to the deal's stake.
       if (functionName === "index") return INDEX;
+      if (functionName === "nextFromBlock") return this.nextFromBlock;
       if (functionName === "deal") return DEAL;
       if (functionName === "getCell") return CELL;
       if (functionName === "stakeToken") return STAKE_TOKEN;
@@ -102,7 +113,10 @@ export class FakeChain {
         return { number: blockNumber, timestamp: blockNumber * 2n };
       },
       // No contract accounts here: a signature that is not an ordinary one is nobody's.
-      verifyTypedData: async () => false,
+      verifyTypedData: async () => {
+        this.asked++;
+        return false;
+      },
     } as unknown as PublicClient;
   }
 }

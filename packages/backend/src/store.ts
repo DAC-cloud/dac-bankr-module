@@ -34,6 +34,8 @@ export interface EpochStore {
   list(chainId: number, rewards: Address): Promise<EpochSummary[]>;
   /** What `account` is allocated, file by file, without the files themselves. */
   holdingsOf(chainId: number, rewards: Address, account: Address): Promise<AccountHolding[]>;
+  /** Lets a file go: one that was proposed and can no longer be published. */
+  remove(chainId: number, rewards: Address, root: Hex): Promise<void>;
 }
 
 const byRange = (a: EpochSummary, b: EpochSummary) => (BigInt(a.fromBlock) < BigInt(b.fromBlock) ? -1 : 1);
@@ -79,6 +81,10 @@ export class MemoryStore implements EpochStore {
 
   async knows(chainId: number, rewards: Address) {
     return this.filesOf(chainId, rewards).length > 0;
+  }
+
+  async remove(chainId: number, rewards: Address, root: Hex) {
+    this.files.delete(this.key(chainId, rewards, root));
   }
 
   async list(chainId: number, rewards: Address) {
@@ -224,6 +230,11 @@ export class PostgresStore implements EpochStore {
       rewards.toLowerCase(),
     ]);
     return rows.length > 0;
+  }
+
+  async remove(chainId: number, rewards: Address, root: Hex) {
+    // The file's allocations go with it (ON DELETE CASCADE).
+    await this.pool.query(`DELETE FROM epochs WHERE ${this.where}`, this.key(chainId, rewards, root));
   }
 
   async list(chainId: number, rewards: Address) {

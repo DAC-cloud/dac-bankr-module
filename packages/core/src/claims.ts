@@ -93,14 +93,21 @@ export class TreeCache {
       this.trees.set(key, hit);
       return hit;
     }
-    const made = make().then(
+    const made: Promise<Uint8Array> = make().then(
       (nodes) => {
+        // Counted only while it is kept. (Nothing lets go of a tree that is
+        // still being made, below; this holds if something ever does.)
+        if (this.trees.get(key) !== made) return nodes;
         this.sizes.set(key, nodes.length);
         this.bytes += nodes.length;
         for (const oldest of this.trees.keys()) {
           if (this.bytes <= this.maxBytes || oldest === key) break;
+          // A tree still being made has no size yet. Letting it go would free
+          // nothing now and leave its bytes counted for good once it arrives.
+          const size = this.sizes.get(oldest);
+          if (size === undefined) continue;
           this.trees.delete(oldest);
-          this.bytes -= this.sizes.get(oldest) ?? 0;
+          this.bytes -= size;
           this.sizes.delete(oldest);
         }
         return nodes;

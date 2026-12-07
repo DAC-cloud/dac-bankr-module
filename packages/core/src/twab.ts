@@ -135,38 +135,58 @@ export function allocate(
   return allocateWithFloors(weights, totals, floors).allocations;
 }
 
+/** What a token's smallest payout leaves unpaid: how many holders, and how much of the epoch's weight they hold. */
+export interface UnderFloor {
+  token: Address;
+  least: bigint;
+  accounts: number;
+  weight: bigint;
+}
+
 export function allocateWithFloors(
   weights: Weights,
   totals: { token: Address; total: bigint }[],
   floors: Floor[] = [],
-): { allocations: Allocation[]; setAside: { token: Address; total: bigint }[]; unpaid: { accounts: number; weight: bigint } } {
+): {
+  allocations: Allocation[];
+  setAside: { token: Address; total: bigint }[];
+  /**
+   * The token whose smallest payout leaves most of the epoch's weight unpaid,
+   * by its numbers: zero when no token has one. Counted token by token. An
+   * account paid a unit of one token is still unpaid in another, and counting
+   * it as paid let a second token hide what the first one's floor withheld.
+   */
+  unpaid: { accounts: number; weight: bigint };
+  /** The same for every token that has a smallest payout. */
+  underFloor: UnderFloor[];
+} {
   if (weights.total === 0n) throw new Error("nobody held the index during this epoch");
   const least = new Map(floors.map((f) => [getAddress(f.token), f.least]));
 
   const allocations: Allocation[] = [];
   const setAside: { token: Address; total: bigint }[] = [];
-  const paid = new Set<Address>();
+  const underFloor: UnderFloor[] = [];
   for (const { token, total } of totals) {
     const floor = least.get(getAddress(token)) ?? 1n;
     let under = 0n;
-    for (const [account, weight] of weights.byAccount) {
-      const amount = (total * weight) / weights.total;
+    let accounts = 0;
+    let weight = 0n;
+    for (const [account, accountWeight] of weights.byAccount) {
+      const amount = (total * accountWeight) / weights.total;
       if (amount >= floor && amount > 0n) {
         allocations.push({ account, token: getAddress(token), amount });
-        paid.add(account);
-      } else if (floor > 1n) under += amount;
+      } else if (floor > 1n) {
+        under += amount;
+        accounts++;
+        weight += accountWeight;
+      }
     }
     setAside.push({ token: getAddress(token), total: total - under });
+    if (floor > 1n) underFloor.push({ token: getAddress(token), least: floor, accounts, weight });
   }
-  let unpaidWeight = 0n;
-  let unpaidAccounts = 0;
-  for (const [account, weight] of weights.byAccount) {
-    if (paid.has(account)) continue;
-    unpaidAccounts++;
-    unpaidWeight += weight;
-  }
+  const worst = underFloor.reduce((a, b) => (b.weight > a.weight ? b : a), { accounts: 0, weight: 0n });
   // A fixed order, so the same inputs always give the same file.
   const key = (a: Allocation) => `${a.account.toLowerCase()}:${a.token.toLowerCase()}`;
   allocations.sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0));
-  return { allocations, setAside, unpaid: { accounts: unpaidAccounts, weight: unpaidWeight } };
+  return { allocations, setAside, unpaid: { accounts: worst.accounts, weight: worst.weight }, underFloor };
 }

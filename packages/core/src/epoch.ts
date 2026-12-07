@@ -1,17 +1,20 @@
 import {
-  BaseError,
-  ContractFunctionRevertedError,
-  ContractFunctionZeroDataError,
+  decodeFunctionResult,
+  encodeFunctionData,
   erc20Abi,
   getAddress,
   isAddress,
   isHex,
+  multicall3Abi,
+  pad,
   type Address,
   type Hex,
   type PublicClient,
 } from "viem";
-import { assetControllerAbi, bankrLaunchFactoryAbi, dacAbi, dealAbi, poolAbi, rewardsAbi, tokenDealAbi } from "./abi.ts";
+import { assetControllerAbi, bankrLaunchFactoryAbi, dacAbi, dealAbi, rewardsAbi, tokenDealAbi } from "./abi.ts";
 import { BASE_MAINNET, DEAD_ADDRESS, ZERO_ADDRESS } from "./addresses.ts";
+import { isMissingFunction, plainText } from "./errors.ts";
+import { POOL_PROBE_CODE, poolProbeAbi } from "./probe.ts";
 import { buildTree, packTree, packedRoot } from "./merkle.ts";
 import { mergeTransfers, transferEvent, type Transfer } from "./transfers.ts";
 import { allocateWithFloors, computeWeights, NoTimeError, type Allocation, type Floor, type Weights } from "./twab.ts";
@@ -137,14 +140,6 @@ export function tokenExclusions(scope: {
   return [...new Set(list.map((a) => getAddress(a)))];
 }
 
-/** True when a call failed because the contract has no such function, not because the RPC did. */
-function isMissingFunction(error: unknown): boolean {
-  return (
-    error instanceof BaseError &&
-    error.walk((e) => e instanceof ContractFunctionRevertedError || e instanceof ContractFunctionZeroDataError) !== null
-  );
-}
-
 /**
  * Who is not a holder, and what else counts as holding the token, read from
  * the deal behind a rewards contract. An index deal and a token deal differ.
@@ -204,9 +199,16 @@ export async function holderScope(
  */
 export const LOOKED_AT_FROM = 10_000n;
 
+/** Accounts asked about in one call to the DAC's treasury and Bankr's launch factory. */
 const PROBE_CHUNK = 300;
-/** Questions asked of each account looked at. */
-const PROBES = 4;
+/**
+ * Accounts asked in one call whether they are pools. Each question has
+ * 100,000 gas of its own (src/tooling/PoolProbe.sol), so a call costs a node
+ * 6.5M at the very most: well under what any node gives an `eth_call`.
+ */
+const POOL_PROBES_AT_ONCE = 32;
+/** Multicall3, at the same address on every chain. */
+const MULTICALL3 = "0xcA11bde05977b3631167028862bE2a173976CA11" as const;
 
 /**
  * Accounts that hold the token for others, found on the chain itself:
@@ -226,6 +228,16 @@ const PROBES = 4;
  * whoever works the epoch out again finds the same accounts. A pooling
  * contract of another kind (a lending market, a vault) is not found this way:
  * it has to be left out by name, and whoever verifies accepts it by name.
+ *
+ * An answer that did not come is never taken for "no", and no account can
+ * keep another from being asked. The DAC's treasury and Bankr's factory are
+ * asked in batches that answer whole or fail whole. What an account says of
+ * itself is asked through a probe that is run, not deployed
+ * (src/tooling/PoolProbe.sol): it gives every question the same gas on every
+ * node and reads one word of the answer. So an account that spends the gas,
+ * fails, or answers with megabytes is an account that is no such pool, here
+ * and for whoever works the epoch out again; and a call that fails is the
+ * node's failure, never an account's doing, and stops the build.
  */
 export async function contractExclusions(
   client: PublicClient,
@@ -236,41 +248,91 @@ export async function contractExclusions(
 ): Promise<Address[]> {
   const tokens = new Set(held.map((a) => getAddress(a)));
   const candidates = [...weights.byAccount].filter(([, weight]) => weight * LOOKED_AT_FROM >= weights.total).map(([account]) => account);
-  const found: Address[] = [];
+  const found = new Set<Address>();
 
   for (let i = 0; i < candidates.length; i += PROBE_CHUNK) {
     const chunk = candidates.slice(i, i + PROBE_CHUNK);
-    const calls = chunk.flatMap(
-      (account) =>
-        [
-          { address: account, abi: poolAbi, functionName: "token0" },
-          { address: account, abi: poolAbi, functionName: "token1" },
-          { address: controller, abi: assetControllerAbi, functionName: "isControlledAddress", args: [account] },
-          { address: BASE_MAINNET.bankrLaunchFactory, abi: bankrLaunchFactoryAbi, functionName: "isSuite", args: [account] },
-        ] as const,
-    );
-    let answers: unknown[];
-    if (typeof client.multicall === "function") {
-      const results = await client.multicall({ contracts: calls, blockNumber, allowFailure: true, batchSize: 1 << 20 });
-      answers = results.map((r) => (r.status === "success" ? r.result : undefined));
-    } else {
-      answers = await Promise.all(
-        calls.map((call) =>
-          client.readContract({ ...call, blockNumber } as Parameters<PublicClient["readContract"]>[0]).catch((error: unknown) => {
-            // An account that is no such contract has no answer; an RPC that fails is another matter.
-            if (isMissingFunction(error)) return undefined;
-            throw error;
-          }),
-        ),
+    const theirs = await ownedBy(client, controller, chunk, blockNumber);
+    chunk.forEach((account, n) => theirs[n] && found.add(account));
+  }
+
+  // A pool names the token in a full word: its address, and nothing above it.
+  const words = new Set([...tokens].map((token) => pad(token).toLowerCase()));
+  const asked = candidates.filter((account) => !found.has(account));
+  for (let i = 0; i < asked.length; i += POOL_PROBES_AT_ONCE) {
+    const chunk = asked.slice(i, i + POOL_PROBES_AT_ONCE);
+    let token0: readonly Hex[];
+    let token1: readonly Hex[];
+    try {
+      [token0, token1] = await client.readContract({ abi: poolProbeAbi, code: POOL_PROBE_CODE, functionName: "ask", args: [chunk], blockNumber });
+    } catch (error) {
+      const reason = plainText(error instanceof Error ? ((error as { shortMessage?: string }).shortMessage ?? error.message) : String(error));
+      throw new Error(
+        `could not ask the chain which of ${chunk.length} holders are liquidity pools of the token (block ${blockNumber}: ${reason}). ` +
+          "No account can cause this by what it answers: it is the node that failed, or one that will not run a call without a contract to call. Try again, or another RPC",
       );
     }
+    if (token0.length !== chunk.length || token1.length !== chunk.length) {
+      throw new Error(`asked about ${chunk.length} holders at block ${blockNumber}, the node answered for ${token0.length}: who is left out of the epoch cannot be told`);
+    }
     chunk.forEach((account, n) => {
-      const [token0, token1, controlled, bankrs] = answers.slice(n * PROBES, n * PROBES + PROBES);
-      const names = (value: unknown) => typeof value === "string" && isAddress(value) && tokens.has(getAddress(value));
-      if (names(token0) || names(token1) || controlled === true || bankrs === true) found.push(account);
+      if (words.has(token0[n]!.toLowerCase()) || words.has(token1[n]!.toLowerCase())) found.add(account);
     });
   }
-  return found;
+  // In the order the accounts were looked at, whichever rule found them.
+  return candidates.filter((account) => found.has(account));
+}
+
+/**
+ * For each account, whether the DAC's treasury or Bankr's launch factory
+ * calls it its own. Both are contracts the tooling trusts to answer, so all
+ * of a batch's answers come in one call, which fails as a whole if it fails.
+ */
+async function ownedBy(client: PublicClient, controller: Address, accounts: Address[], blockNumber: bigint): Promise<boolean[]> {
+  const questions = accounts.flatMap((account) => [
+    { target: controller, abi: assetControllerAbi, functionName: "isControlledAddress", args: [account] } as const,
+    { target: BASE_MAINNET.bankrLaunchFactory, abi: bankrLaunchFactoryAbi, functionName: "isSuite", args: [account] } as const,
+  ]);
+  let answers: (boolean | undefined)[];
+  if (typeof client.multicall === "function") {
+    const results = await client.readContract({
+      address: MULTICALL3,
+      abi: multicall3Abi,
+      functionName: "aggregate3",
+      args: [
+        questions.map((q) => ({
+          target: q.target,
+          allowFailure: true,
+          callData: encodeFunctionData({ abi: q.abi, functionName: q.functionName, args: q.args } as Parameters<typeof encodeFunctionData>[0]),
+        })),
+      ],
+      blockNumber,
+    });
+    answers = results.map((r, n) => {
+      const q = questions[n]!;
+      // A call to an address that had no code yet succeeds and returns nothing:
+      // Bankr's factory before it was deployed, which called nothing its own.
+      if (r.success && r.returnData === "0x" && q.functionName === "isSuite") return false;
+      if (!r.success || r.returnData === "0x") {
+        throw new Error(`${q.target} did not answer ${q.functionName}(${q.args[0]}) at block ${blockNumber}: who is left out of the epoch cannot be told`);
+      }
+      return decodeFunctionResult({ abi: q.abi, functionName: q.functionName, data: r.returnData } as Parameters<typeof decodeFunctionResult>[0]) as boolean;
+    });
+  } else {
+    // A client that cannot batch (a test's stand-in for the chain): one by one, as strictly.
+    answers = await Promise.all(
+      questions.map((q) =>
+        client
+          .readContract({ address: q.target, abi: q.abi, functionName: q.functionName, args: q.args, blockNumber } as Parameters<PublicClient["readContract"]>[0])
+          .then((value) => value as boolean)
+          .catch((error: unknown) => {
+            if (q.functionName === "isSuite" && isMissingFunction(error)) return false;
+            throw error;
+          }),
+      ),
+    );
+  }
+  return accounts.map((_, n) => answers[n * 2] === true || answers[n * 2 + 1] === true);
 }
 
 const BALANCE_CHUNK = 400;
@@ -552,6 +614,11 @@ async function computeEpoch(terms: EpochTerms): Promise<EpochFile> {
     );
   }
   if (allocations.length === 0) throw new Error("no holder's share reaches the smallest payout: nothing to distribute");
+  // The contract takes no epoch that sets nothing of a token aside.
+  const empty = setAside.find((t) => t.total === 0n);
+  if (empty) {
+    throw new Error(`no holder's share of ${empty.token} reaches its smallest payout: leave the token out of this epoch, or lower the payout`);
+  }
   const root = buildTree(allocations).root as Hex;
   const base = new Map(terms.totals.map((t) => [getAddress(t.token), t.total]));
 
@@ -709,8 +776,15 @@ export function allocationsOf(file: EpochFile): Allocation[] {
   }));
 }
 
-/** What an epoch file may hold. The contract takes at most 16 tokens per epoch. */
-export const EPOCH_LIMITS = { tokens: 16, allocations: 200_000, excluded: 1_000, heldAs: 8, uri: 2_048 } as const;
+/**
+ * What an epoch file may hold. The contract takes at most 16 tokens per epoch.
+ * The rules can find up to ten thousand accounts to leave out (every account
+ * with a ten-thousandth of the weight is asked what it is), beside the fixed
+ * list and whatever is named: the limit on `excluded` has room for all of
+ * them, so that nobody can make an epoch unbuildable by holding the token in
+ * many pools.
+ */
+export const EPOCH_LIMITS = { tokens: 16, allocations: 200_000, excluded: 12_000, heldAs: 8, uri: 2_048 } as const;
 
 const MAX_UINT256 = 2n ** 256n - 1n;
 const MAX_UINT64 = 2n ** 64n - 1n;
@@ -750,7 +824,10 @@ export function parseEpochFile(raw: unknown): EpochFile {
 
   const totals = list(f.totals, "totals", EPOCH_LIMITS.tokens).map((t, n) => {
     const e = entry(t, `totals[${n}]`);
-    return { token: address(e.token, `totals[${n}].token`), total: amount(e.total, `totals[${n}].total`) };
+    const total = amount(e.total, `totals[${n}].total`);
+    // The contract takes no epoch that sets nothing of a token aside.
+    if (BigInt(total) === 0n) fail(`totals[${n}].total is zero`);
+    return { token: address(e.token, `totals[${n}].token`), total };
   });
   if (new Set(totals.map((t) => t.token)).size !== totals.length) fail("a token appears twice in totals");
 

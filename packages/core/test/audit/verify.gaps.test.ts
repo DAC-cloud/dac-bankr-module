@@ -108,6 +108,23 @@ describe("an epoch is held to blocks that are final", () => {
     expect(verdict.matches).toBe(true);
     expect(verdict.notes.join(" ")).toMatch(/held to its newest safe block instead/);
   });
+
+  it("an RPC with no word on finality at all: an epoch that ended within the hour does not verify, an older one does", async () => {
+    const chain = indexChain();
+    const file = await buildEpoch({ client: chain.client(), rewards: REWARDS, loadTransfers: chain.loadTransfers, totals: [{ token: USDC, total: 1_000n }], toBlock: 199n });
+    chain.finalized = undefined;
+    chain.noSafe = true;
+    // The fake chain's blocks are a second apart: block 199 is 101 seconds behind the head.
+    const young = await verify(file, chain.client(), chain.loadTransfers, { rewards: REWARDS });
+    expect(young.rootMatches).toBe(true);
+    expect(young.matches).toBe(false);
+    expect(young.problems.join(" ")).toMatch(/does not say which blocks are final, and the epoch's last block is under an hour old/);
+    // An hour on, the same file verifies, and the verdict says what it went by.
+    chain.head = 199n + 3_600n;
+    const old = await verify(file, chain.client(), chain.loadTransfers, { rewards: REWARDS });
+    expect(old.matches).toBe(true);
+    expect(old.notes.join(" ")).toMatch(/over an hour old, which on Base is final/);
+  });
 });
 
 describe("fields of an epoch file that used to say anything", () => {

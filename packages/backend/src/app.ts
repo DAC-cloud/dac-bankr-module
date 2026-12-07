@@ -3,7 +3,17 @@ import { Hono, type Context, type Next } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { cors } from "hono/cors";
 import { HTTPException } from "hono/http-exception";
-import { getAddress, isAddress, isHex, keccak256, recoverTypedDataAddress, type Address, type Hex, type PublicClient } from "viem";
+import {
+  getAddress,
+  isAddress,
+  isErc6492Signature,
+  isHex,
+  keccak256,
+  recoverTypedDataAddress,
+  type Address,
+  type Hex,
+  type PublicClient,
+} from "viem";
 import {
   agentStake,
   allocationsOf,
@@ -11,6 +21,7 @@ import {
   checkEpochFileGently,
   claimTransaction,
   entriesOf,
+  EPOCH_LIMITS,
   packTree,
   packedProof,
   readEpochs,
@@ -53,6 +64,35 @@ export interface AppConfig {
 
 const bad = (message: string) => new HTTPException(400, { message });
 const refused = (message: string) => new HTTPException(401, { message });
+
+/**
+ * Files one agent can have waiting for a vote on a contract's next epoch. A
+ * file whose root is not on-chain is a proposal, and anybody with stake could
+ * otherwise have any number of them kept, of any size a file may be.
+ */
+export const MAX_WAITING_FILES = 4;
+
+/**
+ * Whether a body has more parts than an epoch file can have, told from its
+ * bytes before anything is made of them. Parsing costs memory by the value,
+ * not by the byte: thirty megabytes of nested brackets or of empty objects
+ * take a gigabyte to become what is then refused for having no root. An epoch
+ * file has a known shape, and so a known most of `{`, `[` and `,`; a link is
+ * the one text in it that could hold more of them.
+ */
+export function hasTooManyParts(body: Uint8Array): boolean {
+  const mostOpened = EPOCH_LIMITS.allocations + 2 * EPOCH_LIMITS.tokens + EPOCH_LIMITS.uri + 64;
+  const mostCommas = 3 * EPOCH_LIMITS.allocations + EPOCH_LIMITS.excluded + 3 * EPOCH_LIMITS.tokens + EPOCH_LIMITS.uri + 1_024;
+  let opened = 0;
+  let commas = 0;
+  for (let i = 0; i < body.length; i++) {
+    const byte = body[i];
+    if (byte === 0x7b || byte === 0x5b) {
+      if (++opened > mostOpened) return true;
+    } else if (byte === 0x2c && ++commas > mostCommas) return true;
+  }
+  return false;
+}
 
 function address(value: string, what: string): Address {
   if (!isAddress(value)) throw bad(`${what} is not an address`);
@@ -203,7 +243,10 @@ export function createApp(config: AppConfig) {
   app.get("/v1/:chainId/:rewards/epochs", async (c) => {
     const { chainId, client, rewards } = scope(c.req.param("chainId"), c.req.param("rewards"));
     const files = await store.list(chainId, rewards);
-    if (files.length === 0) return c.json({ rewards, epochs: [] });
+    // A contract the service has no file for and was not told to serve costs no
+    // call to the chain. One its operator named is read, file or no file: its
+    // live epochs are then all missing, and the listing says so.
+    if (files.length === 0 && !named.has(rewards)) return c.json({ rewards, epochs: [] });
 
     const [epochs, now] = await Promise.all([epochsOf(chainId, client, rewards), fromChain(timeOn(client))]);
     // Live epochs this service has no file for: holders are owed something
@@ -389,24 +432,30 @@ export function createApp(config: AppConfig) {
     const ticket: UploadTicket = { root: root as Hex, contentHash: contentHash as Hex, deadline: BigInt(deadline) };
     const typed = uploadTypedData(chainId, rewards, ticket);
     const who = getAddress(signer);
+    const notTheirs = () => refused("the signature is not this signer's for this file");
     let signed = false;
     try {
       signed = (await recoverTypedDataAddress({ ...typed, signature: signature as Hex })) === who;
     } catch {
       signed = false;
     }
-    // A contract account (a multisig, a smart wallet) is asked itself.
-    if (!signed) {
+    // A signature that brings the code of an account not deployed yet (ERC-6492)
+    // would have the node run that code. An agent has staked, so its account exists.
+    if (!signed && isErc6492Signature(signature as Hex)) throw notTheirs();
+    // The stake is read from the deal, by calls of a fixed shape. It comes
+    // first: whoever has none uploads nothing, whatever they signed.
+    const stake = await fromChain(agentStake(client, rewards, who));
+    // A contract account (a multisig, a smart wallet) is asked itself, and only
+    // one with stake is asked: nobody else gets the node to run a call they shaped.
+    if (!signed && stake > 0n) {
       const ask = client.verifyTypedData as (args: unknown) => Promise<boolean>;
       signed = await fromChain(ask({ ...typed, address: who, signature })).catch((error: unknown) => {
         if (error instanceof HTTPException) throw error;
         return false;
       });
     }
-    if (!signed) throw refused("the signature is not this signer's for this file");
-    if ((await fromChain(agentStake(client, rewards, who))) === 0n) {
-      throw new HTTPException(403, { message: "the signer has no stake in this deal" });
-    }
+    if (!signed) throw notTheirs();
+    if (stake === 0n) throw new HTTPException(403, { message: "the signer has no stake in this deal" });
     c.set("upload", { chainId, client, rewards, by: who, ticket });
     return next();
   };
@@ -438,6 +487,7 @@ export function createApp(config: AppConfig) {
 
       const body = new Uint8Array(await c.req.arrayBuffer());
       if (ticket && keccak256(body) !== ticket.contentHash) throw refused("the body is not the one that was signed for");
+      if (hasTooManyParts(body)) throw bad("invalid epoch file: it has more parts than a full file has");
       let raw: unknown;
       try {
         raw = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
@@ -467,12 +517,13 @@ export function createApp(config: AppConfig) {
       }
 
       // What the chain can say of the file's other fields, it says.
-      const [index, startBlock, endBlock, epochs] = await fromChain(
+      const [index, startBlock, endBlock, epochs, nextFromBlock] = await fromChain(
         Promise.all([
           client.readContract({ address: rewards, abi: rewardsAbi, functionName: "index" }),
           client.getBlock({ blockNumber: BigInt(file.fromBlock) }),
           client.getBlock({ blockNumber: BigInt(file.toBlock) + 1n }),
           epochsOf(chainId, client, rewards),
+          client.readContract({ address: rewards, abi: rewardsAbi, functionName: "nextFromBlock" }),
         ]),
       );
       if (getAddress(index) !== file.index) throw bad("the file counts the holders of another token than this contract pays");
@@ -492,6 +543,25 @@ export function createApp(config: AppConfig) {
         const stated = new Map(file.totals.map((t) => [t.token, BigInt(t.total)]));
         if (onChain.size !== stated.size || [...onChain].some(([token, total]) => stated.get(token) !== total)) {
           throw bad("the file's totals are not the ones this root was published with");
+        }
+      }
+
+      // A file whose root was never published for its blocks is a proposal. An
+      // agent's proposal is kept while it can still be published, which is from
+      // the contract's next block and no other, and an agent has room for a few.
+      const onRecord = (f: { root: string; fromBlock: string; toBlock: string }) =>
+        epochs.some((e) => e.root.toLowerCase() === f.root.toLowerCase() && e.fromBlock === BigInt(f.fromBlock) && e.toBlock === BigInt(f.toBlock));
+      if (!trusted && !onRecord(file)) {
+        if (BigInt(file.fromBlock) !== nextFromBlock) {
+          throw bad(`the next epoch of this contract starts at block ${nextFromBlock}: a file from block ${file.fromBlock} could not be published`);
+        }
+        const waiting = (await store.list(chainId, rewards)).filter((f) => f.suppliedBy !== undefined && f.suppliedBy !== "operator" && !onRecord(f));
+        for (const gone of waiting.filter((f) => BigInt(f.fromBlock) !== nextFromBlock)) await store.remove(chainId, rewards, gone.root);
+        const theirs = waiting.filter((f) => f.suppliedBy === by && BigInt(f.fromBlock) === nextFromBlock);
+        if (theirs.length >= MAX_WAITING_FILES) {
+          throw new HTTPException(429, {
+            message: `${theirs.length} files of this signer's wait for a vote on this contract's next epoch already: no more are taken until one is published or the epoch has moved on`,
+          });
         }
       }
 

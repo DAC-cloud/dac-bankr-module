@@ -19,8 +19,14 @@ export interface EpochVerification {
   published: OnChainEpoch[];
   /** How much time the epoch covers, in seconds. */
   seconds: number;
-  /** Holders whose shares all fell under a smallest payout, or under one unit, and the part of the epoch's weight they hold (1e18 = all). */
+  /**
+   * What the file's smallest payouts leave unpaid, for the token where that is
+   * most: how many holders, and the part of the epoch's weight they hold
+   * (1e18 = all). Counted token by token, never across them.
+   */
   unpaid: { accounts: number; share: bigint };
+  /** The same for each token that has a smallest payout, with that payout. */
+  floors: { token: Address; least: bigint; of: bigint; accounts: number; share: bigint }[];
   /** True when the root matches and there are no problems. */
   matches: boolean;
 }
@@ -108,8 +114,21 @@ export async function recomputeEpoch(
 
   // A root for blocks that can still be reorganised describes a history that may not happen.
   const settled = await settledBlock(client).catch(() => undefined);
-  if (!settled) notes.push("this RPC names no final block: whether the epoch's blocks are final was not checked");
-  else if (toBlock > settled.number) {
+  if (!settled) {
+    // The RPC has no word on which blocks are final, or its word did not come.
+    // What is left is the age of the epoch's last block: Base's blocks are
+    // final in about twenty minutes, so one of an hour ago is; a younger one
+    // may not be, and the file is not verified on a maybe.
+    const [head, last] = await Promise.all([client.getBlock(), client.getBlock({ blockNumber: toBlock })]);
+    if (head.timestamp - last.timestamp >= FINAL_BY_AGE_SECONDS) {
+      notes.push("this RPC names no final block: the epoch's last block is over an hour old, which on Base is final");
+    } else {
+      problems.push(
+        "this RPC does not say which blocks are final, and the epoch's last block is under an hour old: " +
+          "whether its blocks can still be reorganised cannot be told. Verify again later, or through an RPC that names its final block",
+      );
+    }
+  } else if (toBlock > settled.number) {
     problems.push(`the epoch ends at block ${toBlock}, and the newest ${settled.tag === "safe" ? "safe" : "final"} block is ${settled.number}: verify again once its blocks are final`);
   } else if (settled.tag === "safe") notes.push("this RPC names no final block: the epoch's blocks were held to its newest safe block instead");
 
@@ -123,7 +142,18 @@ export async function recomputeEpoch(
     if (!(error instanceof NoTimeError)) throw error;
     // The contract takes such a range; nobody can say who held what in it.
     problems.push(error.message);
-    return { root: null, rootMatches: false, extraExclusions: [], problems, notes, published, seconds: 0, unpaid: { accounts: 0, share: 0n }, matches: false };
+    return {
+      root: null,
+      rootMatches: false,
+      extraExclusions: [],
+      problems,
+      notes,
+      published,
+      seconds: 0,
+      unpaid: { accounts: 0, share: 0n },
+      floors: [],
+      matches: false,
+    };
   }
   const { window, weights } = scope;
 
@@ -157,7 +187,7 @@ export async function recomputeEpoch(
   }
 
   const split = splitOf(file);
-  const { allocations, setAside, unpaid } = allocateWithFloors(weights, split.totals, split.floors);
+  const { allocations, setAside, unpaid, underFloor } = allocateWithFloors(weights, split.totals, split.floors);
   const root = allocations.length ? (buildTree(allocations).root as Hex) : null;
   const rootMatches = root !== null && root.toLowerCase() === file.root.toLowerCase();
 
@@ -174,11 +204,31 @@ export async function recomputeEpoch(
   ) {
     problems.push("the allocations listed in the file are not the ones its root stands for");
   }
-  const unpaidShare = weights.total === 0n ? 0n : (unpaid.weight * 10n ** 18n) / weights.total;
-  if (split.floors.length && unpaidShare > (options.maxUnpaidShare ?? MAX_UNPAID_SHARE)) {
+  // Token by token: a holder paid one unit of some other token is still unpaid in this one.
+  const shareOf = (weight: bigint) => (weights.total === 0n ? 0n : (weight * 10n ** 18n) / weights.total);
+  const worked = new Map(split.totals.map((t) => [t.token, t.total]));
+  const floors = underFloor.map((u) => ({ token: u.token, least: u.least, of: worked.get(u.token)!, accounts: u.accounts, share: shareOf(u.weight) }));
+  const unpaidShare = shareOf(unpaid.weight);
+  const most = options.maxUnpaidShare ?? MAX_UNPAID_SHARE;
+  for (const floor of floors) {
+    if (floor.share <= most) continue;
     problems.push(
-      `the file's smallest payouts leave ${unpaid.accounts} holders with ${Number(unpaidShare / 10n ** 14n) / 100}% of the epoch's weight unpaid: accept that by saying so, if it is justified`,
+      `the smallest payout of ${floor.token} (${floor.least}) leaves ${floor.accounts} holders with ${Number(floor.share / 10n ** 14n) / 100}% of the epoch's weight unpaid in it: accept that by saying so, if it is justified`,
     );
+  }
+  // What a smallest payout withholds stays in the budget for a later epoch,
+  // which takes a split worked out from no more than the budget. Worked out
+  // from more, the holders above the smallest payout take the others' part
+  // with their own. Only before publication can that be held to the contract.
+  if (!same) {
+    for (const floor of floors) {
+      const budget = await client.readContract({ ...read, functionName: "budget", args: [floor.token] });
+      if (floor.of > budget) {
+        problems.push(
+          `the split of ${floor.token} is worked out from ${floor.of}, and the contract has ${budget} to give: what its smallest payout withholds would not be there for a later epoch`,
+        );
+      }
+    }
   }
   if (file.holders !== weights.byAccount.size || BigInt(file.totalWeight) !== weights.total) {
     problems.push(
@@ -195,8 +245,38 @@ export async function recomputeEpoch(
     published,
     seconds,
     unpaid: { accounts: unpaid.accounts, share: unpaidShare },
+    floors,
     matches: rootMatches && problems.length === 0,
   };
+}
+
+/** Each payee's largest part of any of the file's tokens, in parts per ten thousand of what the token sets aside, largest first. */
+function payeeShares(file: EpochFile): [Address, bigint][] {
+  const totals = new Map(file.totals.map((t) => [getAddress(t.token), BigInt(t.total)]));
+  const share = new Map<Address, bigint>();
+  for (const a of file.allocations) {
+    const total = totals.get(getAddress(a.token));
+    if (!total) continue;
+    const bps = (BigInt(a.amount) * 10_000n) / total;
+    const account = getAddress(a.account);
+    if (bps > (share.get(account) ?? -1n)) share.set(account, bps);
+  }
+  return [...share].sort((a, b) => (a[1] === b[1] ? (a[0] < b[0] ? -1 : 1) : a[1] > b[1] ? -1 : 1));
+}
+
+async function withCode(
+  client: PublicClient,
+  file: EpochFile,
+  payees: [Address, bigint][],
+): Promise<{ account: Address; bps: number; contract: boolean }[]> {
+  const out: { account: Address; bps: number; contract: boolean }[] = [];
+  // A few at a time: there can be a hundred of them to a token.
+  for (let i = 0; i < payees.length; i += 16) {
+    const chunk = payees.slice(i, i + 16);
+    const code = await Promise.all(chunk.map(([account]) => client.getCode({ address: account, blockNumber: BigInt(file.toBlock) })));
+    chunk.forEach(([account, bps], n) => out.push({ account, bps: Number(bps), contract: isContract(code[n]) }));
+  }
+  return out;
 }
 
 /**
@@ -211,18 +291,31 @@ export async function largestPayees(
   file: EpochFile,
   count = 5,
 ): Promise<{ account: Address; bps: number; contract: boolean }[]> {
-  const totals = new Map(file.totals.map((t) => [getAddress(t.token), BigInt(t.total)]));
-  const share = new Map<Address, bigint>();
-  for (const a of file.allocations) {
-    const total = totals.get(getAddress(a.token));
-    if (!total) continue;
-    const bps = (BigInt(a.amount) * 10_000n) / total;
-    const account = getAddress(a.account);
-    if (bps > (share.get(account) ?? -1n)) share.set(account, bps);
-  }
-  const top = [...share].sort((a, b) => (a[1] === b[1] ? (a[0] < b[0] ? -1 : 1) : a[1] > b[1] ? -1 : 1)).slice(0, count);
-  const code = await Promise.all(top.map(([account]) => client.getCode({ address: account, blockNumber: BigInt(file.toBlock) })));
-  return top.map(([account, bps], n) => ({ account, bps: Number(bps), contract: isContract(code[n]) }));
+  return withCode(client, file, payeeShares(file).slice(0, count));
+}
+
+/** With an RPC that names no final block, a block this old is taken for final: three times what Base takes. */
+export const FINAL_BY_AGE_SECONDS = 3_600n;
+
+/** A contract paid this part of an epoch or more is to be looked at by name, by whoever builds and whoever verifies: 1%. */
+export const CONTRACT_PAYEE_FROM_BPS = 100;
+
+/**
+ * Every account an epoch file pays at least `fromBps` parts in ten thousand of
+ * one of its tokens, largest first, and whether each is a contract: all of
+ * them, however many, not the few at the top. There are at most ten thousand
+ * over `fromBps` to a token.
+ */
+export async function payeesFrom(
+  client: PublicClient,
+  file: EpochFile,
+  fromBps = CONTRACT_PAYEE_FROM_BPS,
+): Promise<{ account: Address; bps: number; contract: boolean }[]> {
+  return withCode(
+    client,
+    file,
+    payeeShares(file).filter(([, bps]) => bps >= BigInt(fromBps)),
+  );
 }
 
 /**

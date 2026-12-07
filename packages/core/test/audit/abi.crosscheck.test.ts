@@ -47,6 +47,8 @@ import {
   knownErrorsAbi,
   lensAbi,
   moduleAbi,
+  POOL_PROBE_CODE,
+  poolProbeAbi,
   proposalAbi,
   rebalancerAbi,
   rewardsAbi,
@@ -118,16 +120,29 @@ const PAIRS: [name: string, ours: Abi, file: string, contract: string, skip?: st
   // The kernel emits DealManagementProposalCreated from a linked library, so it is in that library's ABI, not the deal's.
   ["dealAbi (manager deal)", dealAbi, "BnkrIndexManagerDeal.sol", "BnkrIndexManagerDeal", ["DealManagementProposalCreated"]],
   // Only a manager deal takes an index with a fee recipient of somebody else's, and so only it notes one.
-  ["dealAbi (index deal)", dealAbi, "BnkrIndexDeal.sol", "BnkrIndexDeal", ["DealManagementProposalCreated", "noteFeeRecipient"]],
-  ["dealAbi's event", dealAbi.filter((item) => item.type === "event"), "DACEventsLib.sol", "DACEventsLib"],
+  [
+    "dealAbi (index deal)",
+    dealAbi,
+    "BnkrIndexDeal.sol",
+    "BnkrIndexDeal",
+    // What a manager deal asks of the index it takes over is the manager deal's alone.
+    ["DealManagementProposalCreated", "noteFeeRecipient", "requireFeeRecipient", "expectedFeeBps", "expectedCreatorShareBps"],
+  ],
+  [
+    "dealAbi's kernel event",
+    dealAbi.filter((item) => item.type === "event" && item.name === "DealManagementProposalCreated"),
+    "DACEventsLib.sol",
+    "DACEventsLib",
+  ],
   // Each token deal kind names what its token is paired with its own way: an index, or a quote.
   ["tokenDealAbi", tokenDealAbi, "BnkrTokenDeal.sol", "BnkrTokenDeal", ["quote"]],
   ["tokenDealAbi (Launch v4)", tokenDealAbi, "BnkrTokenV4Deal.sol", "BnkrTokenV4Deal", ["index"]],
   ["feeProxyAbi", feeProxyAbi, "BnkrFeeProxy.sol", "BnkrFeeProxy"],
   ["moduleAbi", moduleAbi, "BnkrIndexModuleFactory.sol", "BnkrIndexModuleFactory"],
-  ["indexEvaluatorAbi (price)", indexEvaluatorAbi, "IndexPriceEvaluator.sol", "IndexPriceEvaluator", ["basket"]],
+  ["indexEvaluatorAbi (price)", indexEvaluatorAbi, "IndexPriceEvaluator.sol", "IndexPriceEvaluator", ["basket", "basketShares"]],
   ["indexEvaluatorAbi (basket)", indexEvaluatorAbi, "IndexBasketEvaluator.sol", "IndexBasketEvaluator", ["startPrice"]],
   ["proposalAbi", proposalAbi, "DealManagementProposal.sol", "DealManagementProposal"],
+  ["poolProbeAbi", poolProbeAbi, "PoolProbe.sol", "PoolProbe"],
   ["dacAbi", dacAbi, "DACCell.sol", "DACCell"],
   ["dealManagerAbi", dealManagerAbi, "DealManager.sol", "DealManager"],
   ["dealCellAbi", dealCellAbi, "DealCell.sol", "DealCell"],
@@ -206,6 +221,25 @@ function solidityBlock(source: string, kind: "struct" | "interface", name: strin
   if (!match) throw new Error(`no ${kind} ${name}`);
   return match[1]!.replace(/\s+/g, " ").trim();
 }
+
+describe("AUDIT probe.ts: the code the tooling runs in a call is the compiler's, of the source in this repository", () => {
+  // The last two bytes of a contract's code say how long the compiler's own note at its end is.
+  const withoutNote = (code: string) => code.slice(0, code.length - 2 * (parseInt(code.slice(-4), 16) + 2));
+
+  it("POOL_PROBE_CODE is what src/tooling/PoolProbe.sol compiles to", (ctx) => {
+    const built = artifact("PoolProbe.sol", "PoolProbe");
+    if ("stale" in built) {
+      console.log(`  SKIPPED POOL_PROBE_CODE: ${built.stale}`);
+      return ctx.skip();
+    }
+    const json = JSON.parse(readFileSync(`${ROOT}out/PoolProbe.sol/PoolProbe.json`, "utf8")) as { bytecode: { object: Hex } };
+    // The code itself, byte for byte. The note after it names the build, not what the code does.
+    expect(withoutNote(POOL_PROBE_CODE)).toBe(withoutNote(json.bytecode.object));
+    expect(POOL_PROBE_CODE.length).toBe(json.bytecode.object.length);
+    // Nothing to link, nothing to fill in: the bytes are all hex.
+    expect(POOL_PROBE_CODE).toMatch(/^0x[0-9a-f]+$/);
+  });
+});
 
 describe("AUDIT deals.ts and governance.ts against the text of src/BnkrIndexTypes.sol", () => {
   const types = readFileSync(`${ROOT}src/BnkrIndexTypes.sol`, "utf8");

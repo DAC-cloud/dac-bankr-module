@@ -13,6 +13,7 @@ import {
   proposals,
   withBuilderCodes,
   DAC_MESSAGE,
+  dacMessages,
   PROPOSAL,
   type Allocation,
   type EpochFile,
@@ -20,6 +21,8 @@ import {
 
 const USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913" as Address;
 const MAIN = "0x1111111111111111111111111111111111111111" as Address;
+/** Whom the fixture's messages hand a role or the proxy to. */
+const MESSAGE_TARGET = "0x00000000000000000000000000000000000B0b0b" as Address;
 const holder = (n: number) => `0x${n.toString(16).padStart(40, "0")}` as Address;
 
 /** Tree sizes the contract is shown proofs for: one leaf, powers of two and their neighbours. */
@@ -177,6 +180,19 @@ describe("the Solidity side reads what this side writes", () => {
       // Every type and message kind, in the order the Forge test lists them.
       proposalTypes: Object.values(PROPOSAL),
       dacMessages: Object.values(DAC_MESSAGE),
+      // What each of the DAC's messages carries, for the Forge test to read as a deal reads it.
+      messageData: {
+        cancelPlan: dacMessages.cancelPlan().data,
+        setMode: dacMessages.setMode({ mode: 2, rule: 2, driftBps: 500 }).data,
+        transferRebalancer: dacMessages.transferRebalancer(MESSAGE_TARGET).data,
+        setFeeRecipient: dacMessages.setFeeRecipient(MESSAGE_TARGET).data,
+        cancelEpoch: dacMessages.cancelEpoch(7n).data,
+        publishEpoch: dacMessages.publishEpoch(file).data,
+        transferProxy: dacMessages.transferProxy(MESSAGE_TARGET).data,
+        releaseProxy: dacMessages.releaseProxy().data,
+        // The same mode as an agents' proposal carries it.
+        proposedMode: proposals.setMode({ mode: 2, rule: 2, driftBps: 500 }).data,
+      },
     };
     fixture("epoch.json", content);
   });

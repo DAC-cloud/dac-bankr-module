@@ -5,6 +5,7 @@ import "forge-std/Test.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IndexHolderRewards} from "../src/rewards/IndexHolderRewards.sol";
 import {BnkrProposalType, BnkrDealMessage} from "../src/BnkrIndexTypes.sol";
+import {ModeConfig} from "../src/bankr/IBankr.sol";
 import {TestToken} from "./IndexHolderRewards.t.sol";
 
 /// @notice The off-chain tooling (packages/core) and the contracts must agree on
@@ -197,19 +198,44 @@ contract EpochFixtureTest is Test {
             assertEq(bytes4(offChainTypes[i]), types[i]);
         }
 
-        bytes4[7] memory messages = [
+        bytes4[8] memory messages = [
             BnkrDealMessage.CANCEL_PLAN,
             BnkrDealMessage.SET_MODE,
             BnkrDealMessage.TRANSFER_REBALANCER,
             BnkrDealMessage.SET_FEE_RECIPIENT,
             BnkrDealMessage.CANCEL_EPOCH,
             BnkrDealMessage.TRANSFER_PROXY,
-            BnkrDealMessage.PUBLISH_EPOCH
+            BnkrDealMessage.PUBLISH_EPOCH,
+            BnkrDealMessage.RELEASE_PROXY
         ];
         bytes[] memory offChainMessages = vm.parseJsonBytesArray(json, ".dacMessages");
         assertEq(offChainMessages.length, messages.length);
         for (uint256 i = 0; i < messages.length; i++) {
             assertEq(bytes4(offChainMessages[i]), messages[i]);
         }
+    }
+
+    /// What the tooling writes for each of the DAC's messages
+    /// (`bnkr-index dac-message`, `dacMessages` in packages/core), read the
+    /// way a deal's `_onMessageDeal` reads it.
+    function test_messageDataReadsAsADealReadsIt() public view {
+        address target = 0x00000000000000000000000000000000000b0B0b;
+        assertEq(abi.decode(vm.parseJsonBytes(json, ".messageData.transferRebalancer"), (address)), target);
+        assertEq(abi.decode(vm.parseJsonBytes(json, ".messageData.setFeeRecipient"), (address)), target);
+        assertEq(abi.decode(vm.parseJsonBytes(json, ".messageData.transferProxy"), (address)), target);
+        assertEq(abi.decode(vm.parseJsonBytes(json, ".messageData.cancelEpoch"), (uint256)), 7);
+
+        ModeConfig memory mode = abi.decode(vm.parseJsonBytes(json, ".messageData.setMode"), (ModeConfig));
+        assertEq(mode.mode, 2);
+        assertEq(mode.rule, 2);
+        assertEq(mode.driftBps, 500);
+        // An agents' SET_MODE proposal carries the same bytes.
+        assertEq(vm.parseJsonBytes(json, ".messageData.proposedMode"), vm.parseJsonBytes(json, ".messageData.setMode"));
+
+        // A published epoch is the same data whoever publishes it.
+        assertEq(vm.parseJsonBytes(json, ".messageData.publishEpoch"), vm.parseJsonBytes(json, ".proposalData"));
+        // The two that carry nothing.
+        assertEq(vm.parseJsonBytes(json, ".messageData.cancelPlan").length, 0);
+        assertEq(vm.parseJsonBytes(json, ".messageData.releaseProxy").length, 0);
     }
 }

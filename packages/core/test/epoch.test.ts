@@ -588,6 +588,28 @@ describe("readEpochs", () => {
 });
 
 describe("TreeCache", () => {
+  it("a tree that gave way while it was still being made is not counted for good", async () => {
+    // Room for two trees of 80 bytes. One is slow to make; three more arrive meanwhile.
+    const cache = new TreeCache(200);
+    const bytes = () => new Uint8Array(80);
+    let arrive!: (nodes: Uint8Array) => void;
+    const slow = cache.get("slow", () => new Promise<Uint8Array>((resolve) => (arrive = resolve)));
+    for (const key of ["a", "b", "c"]) await cache.get(key, async () => bytes());
+    arrive(bytes());
+    await slow;
+    // Counted for good, the slow tree's bytes left room for one tree only: "x" would give way to "y".
+    let made = 0;
+    const make = async () => {
+      made++;
+      return bytes();
+    };
+    await cache.get("x", make);
+    await cache.get("y", make);
+    await cache.get("x", make);
+    await cache.get("y", make);
+    expect(made).toBe(2);
+  });
+
   it("makes a tree once, forgets the least recently used, and does not keep one that failed", async () => {
     const tree = (leaves: number) => new Uint8Array((2 * leaves - 1) * 32);
     const cache = new TreeCache(tree(10).length); // room for one tree of ten leaves

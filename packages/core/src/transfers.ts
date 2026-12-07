@@ -45,6 +45,7 @@ export async function fetchTransfersAlchemy(
 ): Promise<Transfer[]> {
   const transfers: Transfer[] = [];
   let pageKey: string | undefined;
+  const seen = new Set<string>();
 
   do {
     const params: Record<string, unknown> = {
@@ -80,7 +81,12 @@ export async function fetchTransfersAlchemy(
         value: BigInt(t.rawContract.value),
       });
     }
+    // A provider that hands the same page out again would be asked for it for ever.
+    if (body.pageKey !== undefined && (body.pageKey === pageKey || seen.has(body.pageKey))) {
+      throw new Error("the transfers API repeats a page it already gave: the history cannot be read to its end");
+    }
     pageKey = body.pageKey;
+    if (pageKey) seen.add(pageKey);
   } while (pageKey);
 
   return transfers.sort(byPosition);
