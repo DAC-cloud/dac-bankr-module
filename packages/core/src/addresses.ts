@@ -12,9 +12,14 @@ export const BASE_MAINNET = {
   // proxies. A deal or a proxy that another factory made is not this module's,
   // whatever it says of itself.
   module: "0xeac9B53B63B6fdaCDAbd76bD378f958F5c405DE3",
+  // The flash filler for Bankr's rebalance auctions (src/periphery/BnkrFlashFiller.sol), deployed 2026-12-12.
+  // No part of the module: anybody's to call, and anybody can deploy another.
+  filler: "0x76D2027014b9649384D9A81D8c3c646A0759cDa4",
   factory: "0x49a3A6D33110425099A9f070d22f576f592b46eB",
   hook: "0x2Fd0ba044Faa96A9d1B0f010C0Dac3F696aA2888",
   rebalancer: "0x6Eb0384bFA45dC637ec27f96Ba8898620a3Dcb66",
+  // Bankr's component registry: which tokens an index may hold, and the venues its auctions are priced on.
+  registry: "0xDE72f09Bf147d241854A3D554D763C35774c92B6",
   feeSplitter: "0x9a926c8435074B18D14EC8c11C3912681a112d99",
   lens: "0x0E19BDeB4EF2443413926b9Daa72E484f63BB72b",
   poolManager: "0x498581fF718922c3f8e6A244956aF099B2652b2b",

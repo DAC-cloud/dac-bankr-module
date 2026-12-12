@@ -1,6 +1,7 @@
 {
   "coreModule": "0xEFDe33E4f400fA76301e5d1acEEE9b02a43Ee10b",
   "evaluatorFactory": "0xC347ad5a71b20d3C8F80d975FE0Cc719430013ef",
+  "flashFiller": "0x76D2027014b9649384D9A81D8c3c646A0759cDa4",
   "indexDealImpl": "0xfd8a51DDBaA424F93dE7e344fffe0FB046Cde5e2",
   "managerDealImpl": "0x587B4f5e23C04563Ab7562716518F81AC09Cd938",
   "module": "0xeac9B53B63B6fdaCDAbd76bD378f958F5c405DE3",

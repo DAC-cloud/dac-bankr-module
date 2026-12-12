@@ -42,6 +42,7 @@ import {
   encodeTokenDealConfig,
   feeProxyAbi,
   feeSplitterAbi,
+  fillerAbi,
   hookAbi,
   indexEvaluatorAbi,
   knownErrorsAbi,
@@ -159,6 +160,7 @@ const PAIRS: [name: string, ours: Abi, file: string, contract: string, skip?: st
   ["vaultAbi", vaultAbi, "IBankr.sol", "IIndexVault", ["name", "symbol", "Transfer"]],
   ["dopplerFeesAbi", dopplerFeesAbi, "IDoppler.sol", "IDopplerFees"],
   ["dopplerTokenAbi", dopplerTokenAbi, "IDoppler.sol", "IDopplerToken", ["vestingStart", "vestingSchedules"]],
+  ["fillerAbi", fillerAbi, "BnkrFlashFiller.sol", "BnkrFlashFiller"],
 ];
 
 describe("AUDIT abi.ts against the compiled contracts", () => {
@@ -192,6 +194,7 @@ describe("AUDIT abi.ts against the compiled contracts", () => {
       ["IndexBasketEvaluator.sol", "IndexBasketEvaluator"],
       ["TimeUnlockEvaluator.sol", "TimeUnlockEvaluator"],
       ["BnkrIndexLib.sol", "BnkrIndexLib"],
+      ["BnkrFlashFiller.sol", "BnkrFlashFiller"],
     ];
     const sig = (e: { name: string; inputs: readonly AbiParameter[] }) => `${e.name}(${e.inputs.map(canon).join(",")})`;
     const module = new Set<string>();

@@ -13,3 +13,4 @@ export * from "./errors.ts";
 export * from "./attribution.ts";
 export * from "./uploads.ts";
 export * from "./probe.ts";
+export * from "./auction.ts";

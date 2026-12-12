@@ -9,17 +9,17 @@ A [DAC.cloud](https://dac.cloud) module that puts a Bankr index, and the tokens 
 
 | Path | What it is |
 | --- | --- |
-| `src/` | The module's contracts (Solidity, Foundry). `src/tooling` holds a probe the off-chain tooling runs inside a call; nobody deploys it |
+| `src/` | The module's contracts (Solidity, Foundry). `src/periphery` holds a flash filler for Bankr's rebalance auctions, which is no part of the module; `src/tooling` a probe the off-chain tooling runs inside a call, which nobody deploys |
 | `test/` | Unit tests, and fork tests against live Bankr contracts on Base |
 | `script/` | Deployment (`Deploy.s.sol`), the wiring it shares with the tests, and the end-to-end runs on a local fork |
 | `packages/core` | TypeScript library: transfer history → time-weighted balances → Merkle epoch; proposal and claim encoders |
-| `packages/cli` | `bnkr-index`: inspect an index, token or deal, hand a token's income over, build and publish reward epochs, claim |
+| `packages/cli` | `bnkr-index`: inspect an index, token or deal, hand a token's income over, run a rebalance plan, build and publish reward epochs, claim |
 | `packages/backend` | Small public API that serves published allocations and ready-made claim transactions |
 
 ### Contracts
 
 - `BnkrIndexManagerDeal` takes over an existing index. The owner offers the rebalancer role at Bankr; the deal accepts it inside the DAC's approval, and only if the live index matches the terms the DAC voted on. The index has to exist, under the rebalancer the terms name, when the deal is proposed: no deal can be written for an index that is yet to be made. Before offering anything to a deal, check that it is what it says: `bnkr-index deal <deal> --dac <the DAC you mean>` shows whether that DAC lists it, and which module's factory made it by the DAC's own record. A plan the owner proposed before handing the index over keeps running under the deal until its agents (`CANCEL_PLAN`) or the DAC (by message) cancel it: `bnkr-index index <vault>` shows one, and the DAC should look before it approves.
-- `BnkrIndexDeal` creates the index inside `createDealProposal`, paid by a sponsor who authorized `(dac, proposer, amount)` on the module factory.
+- `BnkrIndexDeal` creates the index inside `createDealProposal`, paid by a sponsor who authorized `(dac, proposer, amount)` on the module factory. The seed shares are the sponsor's: the deal holds them through Bankr's 24-hour lock on a new index's seed, and anyone can send them on afterwards (`bnkr-index claim-seed <deal>`).
 - `BnkrTokenDeal` and `BnkrTokenV4Deal` take over a Bankr token's creator income through a `BnkrFeeProxy`: the first for a token Bankr launched through Doppler (paired with an index), the second for one launched through Bankr's own contracts (Launch v4, the Launch SDK). They share everything but how they read a launch (`BnkrTokenDealBase`). A deal attaches inside the DAC's approval, and only if the proxy then holds what the terms promise. Trading fees are split between the token's holders and the DAC treasury; vested tokens go to the treasury whole. `claim` passes everything on or nothing; `claimFees` and `claimToken` pass on one currency each, so that one which cannot move just now (a quote its issuer has paused, say) does not hold up the other.
 - `BnkrFeeProxy` is the address a token is launched to before any DAC exists, through either launch path. It passes everything it earns to its owner: the creator at first, later the deal of the DAC the creator named. Its address follows from who made it and how many they made before, so nobody else can make the proxy at the address a creator is about to launch to.
 - `IndexHolderRewards` holds the holders' budget and pays it out by Merkle epochs. Anything sent to it is budget. Each epoch covers the blocks since the previous one and names them, so a proposal made for other blocks is refused; it sets its amounts aside, and can never pay more than that. Claims open after a challenge window and pay the holder whoever sends the transaction; a claim that was paid already is passed over, so a batch does not fail because somebody else sent one of its claims first.
@@ -240,6 +240,31 @@ pnpm bnkr-index evaluator <evaluator>
 - **`basket` needs a price for every asset it started with**, including one the index has long sold. A missing price is never taken for zero, or an asset without a price for an hour would look like a gain. An asset that loses its price for good therefore stops this evaluator from unlocking more. It suits indexes of assets that keep their price feeds.
 - **No fresh price, no reading.** When Bankr has no complete NAV (a stock outside its session, a signer that stopped pushing), an evaluation unlocks nothing and can be asked for again later. The start is taken inside the DAC's approval, when the kernel activates the evaluator; if the index had no complete price in that block, the first complete reading afterwards is the start, and anyone can take it (`bnkr-index evaluator <evaluator> --start`).
 - **Give the deal an end.** Only the kernel closes a deal, on an evaluator's word or when every reward is converted, and the second cannot be counted on: a tranche that adds rewards on the way keeps it from ever happening. `--close-after-days` makes an evaluation after that time close the deal; one with locked roles gives the index or the proxy back only then, so `deal-file` asks for it, whichever way the rewards unlock.
+
+## Running a rebalance
+
+A rebalance proposal (`bnkr-index propose rebalance`) only opens a plan at Bankr. The plan waits out a notice of 48 hours and then trades by auction: Bankr's rebalancer sells one component for another, a tranche at a time, at a price that starts above its reference and falls. Nobody is appointed to run any of that. Every step is open to anyone, and until somebody takes them the index stays as it was. These commands are how a deal's agents, or anybody else, take them:
+
+```bash
+bnkr-index plan show <vault>       # where the plan stands, what is left to trade, the running tranche, the next step
+bnkr-index plan poke <vault>       # record the prices of everything the plan holds and wants
+bnkr-index plan activate <vault>   # once the notice is over
+bnkr-index plan start <vault>      # the next tranche: the rebalancer picks the pair and the size
+bnkr-index plan fill <vault>       # fill it through the flash filler; --dry says what a fill would do now
+bnkr-index plan end <vault>        # when every target is within its tolerance and every exit is sold
+```
+
+- **A plan that lapses changes nothing but the holdings.** The index takes a plan's targets only when the plan is ended as done (`plan end`): every target within a tenth of itself (or 25 bps), every exit sold down to nothing. A plan lapses 14 days after its notice, and one that lapses half-traded leaves the index holding the new basket under the old targets, by which it goes on buying. Whoever starts a plan's trades should see them through.
+- **Record prices first, and for everything.** A tranche starts only between tokens whose price the rebalancer recorded 30 to 90 minutes before (`NoReferenceHistory` otherwise), and it records nothing by itself before the first tranche. `plan poke` records every component and every target. An earlier plan on Bankr lapsed with two of its three exits unsold: their prices were never recorded, and each new tranche passed them over.
+- **The pace is Bankr's.** An active plan trades 5% of the index at once at the most, and as much again over each 24 hours (a tranche outside the stocks' session can count double). A change of a twelfth of the basket takes two days. `plan show` says how much can trade now.
+- **The price.** A tranche runs 30 minutes in the stocks' session (45 or 60 outside it). Its ask starts 1% above the reference (2% or 3% outside the session), meets it after 15% of the time, and falls to a floor of 0.75% plus the venues' fees under it (2% plus fees outside the session). What a filler gains under the reference, the index's holders give up.
+- **Filling takes a contract, and no capital.** A fill hands the filler the token the index sells and wants the token it buys before the call returns. `BnkrFlashFiller` (`src/periphery`) does that for anybody who calls it: it swaps the one for the other along the route Bankr's registry priced the auction on, pays the index its ask, and splits what is left between the index and the caller as the caller says (`--index-share <percent>`; nothing by default). A fill the venues do not pay for reverts, and `plan fill` says so, and when the ask will have fallen far enough, before it sends anything. It routes over Uniswap v3 and Slipstream venues; a pair whose route crosses a Uniswap v4 venue it does not fill.
+- **Outside the session the order changes.** The rebalancer starts the pairs with the best prices first. In the session that is the plan's main trade; outside it, the pairs of two tokens that are priced around the clock come first, down to a tranche of a cent, and a pair with a stock after them, priced from its pool at weekends: an hour long, 3% over the reference at its start, and counted double against the day's turnover.
+- **A step's gas moves from block to block** with the prices and pools it reads, by a few percent within a minute. The commands send with 30% over the node's estimate; a limit set to the estimate itself runs out.
+- **Prices have to be live.** Starting and filling need a fresh price for both tokens. In the US session stocks have one from their feeds; outside it they depend on prices Bankr's signer pushes, which a fill wants no older than 30 seconds. For an index of stocks, run a plan in the session.
+- **Bankr has a filler of its own**, run by its operators, that has filled tranches others started. It is not something to count on: a tranche that nobody fills ends empty, and its pair then waits and starts smaller.
+
+The filler is no part of the module: no deal knows it, and a DAC approves nothing to use it. It has no owner and holds nothing between calls. It is deployed on Base at `0x76D2027014b9649384D9A81D8c3c646A0759cDa4` (2026-12-12, block 69,227,081; sources on Sourcify), which is the one `plan fill` means unless `--filler` names another; anybody can deploy one with `forge script script/DeployFiller.s.sol --rpc-url base --broadcast --private-key <key>`.
 
 ## Holder rewards, step by step
 

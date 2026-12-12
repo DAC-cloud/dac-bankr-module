@@ -173,6 +173,15 @@ If one of these is upgraded or misbehaves, the deals built on it are affected.
 
 ## Known limits
 
+- **The flash filler is outside the module, and unaudited like it.** `BnkrFlashFiller` holds no role and no
+  funds, and no deal calls it. It trades on the venues Bankr's registry names for a pair, so it is as good as
+  that registry; a fill that does not pay the index its ask reverts in the index's own vault, whatever the
+  filler does. What a caller can lose to it is the gas of a fill, and a share of the surplus it asked for and
+  did not bound (`minKept`). Tokens sent to it by mistake stay there.
+- **A rebalance is run by whoever runs it.** A plan's steps at Bankr are open to anyone and owed by nobody. A
+  filler takes the difference between a tranche's ask and the market, at the holders' cost, down to the floor
+  Bankr sets; a plan nobody runs to its end lapses and leaves the index its old targets over whatever was
+  traded.
 - **The tooling trusts its RPC.** `bnkr-index` and the library read the chain
   through the RPC they are given, and sign for what it shows them: a hostile
   one decides what a vote is cast on and who an epoch pays. Use one you trust,

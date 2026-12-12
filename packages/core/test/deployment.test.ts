@@ -15,6 +15,8 @@ describe("the module as deployed on Base", () => {
     const record = JSON.parse(readFileSync(RECORD, "utf8")) as Record<string, string>;
     expect(isAddress(record.module ?? "")).toBe(true);
     expect(BASE_MAINNET.module).toBe(getAddress(record.module!));
+    // The flash filler is no part of the module, and was deployed after it (script/DeployFiller.s.sol); its address is kept in the same record.
+    expect(BASE_MAINNET.filler).toBe(getAddress(record.flashFiller!));
     // Every address of the record is one, in its checksummed spelling.
     for (const [name, address] of Object.entries(record)) expect(address, name).toBe(getAddress(address));
   });

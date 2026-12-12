@@ -21,12 +21,16 @@ import { privateKeyToAccount } from "viem/accounts";
 import { base } from "viem/chains";
 import {
   accountEntries,
+  auctionAbi,
+  auctionRefusal,
   BASE_MAINNET,
   buildEpoch,
   chainNow,
   checkEpochFile,
   claimTransaction,
   commitTransactions,
+  curveBps,
+  curveReaches,
   CURVES,
   dacAbi,
   dealAbi,
@@ -52,6 +56,7 @@ import {
   explainRevert,
   feeProxyAbi,
   feeSplitterAbi,
+  fillerAbi,
   fetchTransfersAlchemy,
   fetchTransfersLogs,
   findBlockByTimestamp,
@@ -82,12 +87,16 @@ import {
   rebalancerAbi,
   rebuildEpoch,
   recomputeEpoch,
+  REF_TIERS,
   rewardsAbi,
+  settled,
   signUpload,
   statusOf,
   timeUnlockAbi,
   tokenDealAbi,
+  TRANCHE_ENDS,
   vaultAbi,
+  vaultBookAbi,
   withBuilderCodes,
   type ClaimInput,
   type DealKind,
@@ -159,7 +168,13 @@ function wallet() {
   return { account, client: createWalletClient({ account, chain: base, transport: transport() }) };
 }
 
-async function send(to: Address, call: Hex, what: string): Promise<Hex> {
+/**
+ * `headroom`: gas to carry beyond the node's estimate, in percent. For calls
+ * whose cost moves from block to block with what they read (Bankr's
+ * rebalancer walks price samples and pools): an estimate taken a block
+ * earlier is then a limit a little too low, and the transaction runs out.
+ */
+async function send(to: Address, call: Hex, what: string, headroom = 0): Promise<Hex> {
   deciding();
   const { account, client } = wallet();
   const reader = publicClient();
@@ -172,7 +187,8 @@ async function send(to: Address, call: Hex, what: string): Promise<Hex> {
   const data = withBuilderCodes(call);
   // A dry run first: a revert shows its reason before any gas is spent.
   await reader.call({ account: account.address, to, data });
-  const hash = await client.sendTransaction({ to, data });
+  const gas = headroom === 0 ? undefined : ((await reader.estimateGas({ account: account.address, to, data })) * BigInt(100 + headroom)) / 100n;
+  const hash = await client.sendTransaction({ to, data, gas });
   const receipt = await reader.waitForTransactionReceipt({ hash });
   if (receipt.status !== "success") throw new Error(`${what} reverted in ${hash}`);
   console.log(`${what}: ${hash} (block ${receipt.blockNumber}, gas ${receipt.gasUsed})`);
@@ -528,6 +544,18 @@ program
     }
     console.log(`  invests           the DAC's USDC at up to ${tolerance / 100}% from the index's value`);
     console.log(`  DAC shares held   ${formatUnits(invested, 18)}  (USDC still to invest: ${formatUnits(pendingInvestment, 6)})`);
+    // The seed of an index the deal created is its sponsor's, and stays with the deal until somebody sends it on.
+    const [seed, seedUnlockAt] = await Promise.all([
+      client.readContract({ ...read, functionName: "seedShares" }),
+      client.readContract({ ...read, functionName: "seedUnlockAt" }),
+    ]);
+    if (seed > 0n) {
+      const locked = BigInt(await chainNow(client)) <= seedUnlockAt;
+      console.log(
+        `  sponsor's seed    ${formatUnits(seed, 18)} shares, held for ${handoverFrom}: ` +
+          (locked ? `locked by Bankr until ${date(Number(seedUnlockAt))}` : `anyone can send them on (bnkr-index claim-seed ${deal})`),
+      );
+    }
     console.log(`  reward pool       ${formatUnits(pendingPool, 18)} MAIN unlocked, not yet moved to the budget`);
     await printGovernance(client, deal, "index roles");
 
@@ -2111,6 +2139,29 @@ program
   });
 
 program
+  .command("claim-seed <deal>")
+  .description(
+    "send the seed shares of an index a deal created to the sponsor who paid for them. Anyone can send it, once Bankr's 24-hour lock on a new index's seed has passed; the destination is fixed",
+  )
+  .action(async (dealArg: string) => {
+    const client = publicClient();
+    const deal = getAddress(dealArg);
+    const read = { address: deal, abi: dealAbi } as const;
+    const [shares, unlockAt, sponsor, now] = await Promise.all([
+      client.readContract({ ...read, functionName: "seedShares" }),
+      client.readContract({ ...read, functionName: "seedUnlockAt" }),
+      client.readContract({ ...read, functionName: "handoverFrom" }),
+      chainNow(client),
+    ]);
+    if (shares === 0n) throw new Error("nothing to claim: the deal holds no seed shares (they were claimed, or the deal did not create its index)");
+    // Bankr refuses the transfer until then. Say when, rather than send a transaction that can only revert.
+    if (BigInt(now) <= unlockAt) {
+      throw new Error(`not yet: Bankr locks a new index's seed for 24 hours, until ${new Date(Number(unlockAt) * 1000).toISOString()}`);
+    }
+    await send(deal, encodeFunctionData({ abi: dealAbi, functionName: "claimSeed" }), `${formatUnits(shares, 18)} seed shares sent to ${sponsor}`);
+  });
+
+program
   .command("take-back <deal>")
   .description(
     "have an index deal accept the rebalancer role again, where whoever holds the index now has offered it: a deal that handed its index on, or one that a deal with locked roles gives it back to. Anyone can send it",
@@ -2145,6 +2196,425 @@ program
       return;
     }
     await send(deal, encodeFunctionData({ abi: dealAbi, functionName: "noteFeeRecipient" }), `noted ${recipient} as the holder of the fee role`);
+  });
+
+/*//////////////////////////////////////////////////////////////
+                       RUNNING A REBALANCE PLAN
+//////////////////////////////////////////////////////////////*/
+
+// A deal's rebalance proposal only opens a plan at Bankr. After its notice the
+// plan trades by auction, and every step of that is open to anyone: record
+// prices, activate the plan, start a tranche, fill it, end the plan. Nobody is
+// appointed to take them; these commands are how a deal's agents, or anybody
+// else, do.
+const planCommand = program
+  .command("plan")
+  .description("run an index's rebalance plan at Bankr once its notice is over: record prices, activate, start and fill its tranches, end it");
+
+const REBALANCER = { address: BASE_MAINNET.rebalancer, abi: auctionAbi } as const;
+const PLAN_LIVE = (status: number) => status >= 1 && status <= 3;
+/** Gas beyond the estimate for a step of a plan, in percent: one start cost 2% more a minute after it was estimated, and ran out. */
+const PLAN_HEADROOM = 30;
+const clock = (unix: number | bigint) => new Date(Number(unix) * 1000).toISOString().slice(11, 19) + "Z";
+const minutes = (seconds: number) => (seconds >= 90 ? `${Math.round(seconds / 60)} min` : `${Math.max(0, Math.round(seconds))} s`);
+const signed = (bps: number) => `${bps >= 0 ? "+" : ""}${bps.toFixed(0)}`;
+
+interface Holding {
+  token: Address;
+  symbol: string;
+  decimals: number;
+  held: bigint;
+  /** Bankr's auction reference, USD with 18 decimals; zero when it has none just now. */
+  ref: bigint;
+  value: number;
+  targetBps: number;
+  weightBps: number;
+  /** When the asset's price was recorded for the start guards: the ring's samples, newest first. */
+  sampledAt: number[];
+}
+
+/**
+ * What the index holds against what its plan wants: every component and every
+ * target, valued at the references the rebalancer itself trades on.
+ */
+async function planBook(client: PublicClient, vault: Address) {
+  const [plan, components] = await Promise.all([
+    client.readContract({ address: BASE_MAINNET.rebalancer, abi: rebalancerAbi, functionName: "planOf", args: [vault] }),
+    client.readContract({ address: vault, abi: vaultAbi, functionName: "components" }),
+  ]);
+  const live = PLAN_LIVE(plan.status);
+  const tokens = [...new Set([...components, ...(live ? plan.targets.map((t) => t.token) : [])].map((t) => getAddress(t)))];
+  const rows: Holding[] = await Promise.all(
+    tokens.map(async (token) => {
+      const planned = plan.targets.find((t) => getAddress(t.token) === token);
+      const [label, held, ref, samples, vaultTarget] = await Promise.all([
+        tokenLabel(client, token),
+        client.readContract({ address: vault, abi: vaultBookAbi, functionName: "heldBalance", args: [token] }),
+        client.readContract({ ...REBALANCER, functionName: "referenceOf", args: [token] }),
+        client.readContract({ ...REBALANCER, functionName: "referenceSamples", args: [token] }),
+        client.readContract({ address: vault, abi: vaultAbi, functionName: "targetWeightBps", args: [token] }),
+      ]);
+      return {
+        token,
+        ...label,
+        held,
+        ref: ref[0],
+        value: Number(formatUnits(held * ref[0], 18 + label.decimals)),
+        // A live plan's targets are what is traded towards; a token it does not name is on its way out.
+        targetBps: live ? (planned?.weightBps ?? 0) : vaultTarget,
+        weightBps: 0,
+        sampledAt: samples[3].map(Number).filter((at) => at !== 0),
+      };
+    }),
+  );
+  const nav = rows.reduce((sum, row) => sum + row.value, 0);
+  for (const row of rows) row.weightBps = nav === 0 ? 0 : (row.value / nav) * 10_000;
+  return { plan, rows, nav };
+}
+
+/** A tranche as the rebalancer holds it; undefined when none was ever started. */
+async function readTranche(client: PublicClient, vault: Address) {
+  const tranche = await client.readContract({ ...REBALANCER, functionName: "trancheOf", args: [vault] });
+  return tranche.id === 0n ? undefined : tranche;
+}
+
+/** The sell and buy token of a pair, by name and decimals. */
+async function pairLabels(client: PublicClient, sell: Address, buy: Address) {
+  const [s, b] = await Promise.all([tokenLabel(client, sell), tokenLabel(client, buy)]);
+  return { sell: s, buy: b };
+}
+
+planCommand
+  .command("show <vault>")
+  .description("show an index's plan: where it stands, what is left to trade, the running tranche and its price, and the next step")
+  .action(async (vaultArg: string) => {
+    const client = publicClient();
+    const vault = getAddress(vaultArg);
+    const [{ plan, rows, nav }, label, now, paused] = await Promise.all([
+      planBook(client, vault),
+      tokenLabel(client, vault),
+      chainNow(client),
+      client.readContract({ ...REBALANCER, functionName: "auctionsPaused" }),
+    ]);
+    const status = PLAN_STATUSES[plan.status] ?? String(plan.status);
+
+    console.log(`${label.symbol}  ${vault}`);
+    if (plan.id === 0n) {
+      console.log("  plan              none: no rebalance was ever proposed for this index");
+      return;
+    }
+    if (!PLAN_LIVE(plan.status)) {
+      console.log(`  plan              #${plan.id} ${status}: no plan is running`);
+      return;
+    }
+    const due = now >= Number(plan.startAt);
+    console.log(
+      `  plan              #${plan.id} ${status}${plan.status === 1 ? (due ? `, due since ${date(Number(plan.startAt))}` : `, in notice until ${date(Number(plan.startAt))}`) : ""}; ` +
+        `it lapses ${date(Number(plan.expiresAt))}, and a plan that lapses leaves the index its old targets`,
+    );
+    if (paused) console.log("                    Bankr has paused its auctions: nothing can start or fill");
+
+    // A holding without a price cannot be weighed, and neither can the others against it.
+    const unpriced = rows.filter((row) => row.held > 0n && row.ref === 0n);
+    const open: Holding[] = [];
+    if (unpriced.length > 0) {
+      console.log(`  holdings          Bankr has no price just now for ${unpriced.map((row) => row.symbol).join(", ")}: the weights cannot be judged until it has`);
+      for (const row of rows) {
+        open.push(row);
+        console.log(`    ${row.symbol.padEnd(8)} target ${String(row.targetBps).padStart(4)} bps  ${row.ref === 0n ? "NO PRICE just now" : `$${row.value.toFixed(2)}`}`);
+      }
+    } else {
+      console.log(`  holdings          at Bankr's auction references, $${nav.toFixed(2)} in all`);
+      for (const row of rows) {
+        const done = settled(row.weightBps, row.targetBps);
+        if (!done) open.push(row);
+        const off = row.weightBps - row.targetBps;
+        console.log(
+          `    ${row.symbol.padEnd(8)} ${row.weightBps.toFixed(0).padStart(5)} bps, target ${String(row.targetBps).padStart(4)}  ${signed(off).padStart(5)}  ` +
+            (done ? "settled" : `${off > 0 ? "to sell" : "to buy"} about $${Math.abs((off * nav) / 10_000).toFixed(2)}`),
+        );
+      }
+      console.log(
+        open.length === 0
+          ? "                    every holding is within its tolerance: the plan can be ended"
+          : "                    (settled: within 25 bps or a tenth of the target; an exit, sold down to nothing. The rebalancer has the last word)",
+      );
+    }
+
+    // An active plan trades 5% of the index at once at the most, and as much again over each 24 hours.
+    if (plan.status === 2) {
+      const supply = await client.readContract({ address: vault, abi: vaultAbi, functionName: "circulatingSupply" });
+      const cap = (plan.navPerShareStartE18 * 500n) / 10_000n;
+      const elapsed = BigInt(Math.max(0, now - Number(plan.bucketUpdatedAt)));
+      const bucket = plan.bucketPerShareE18 >= cap || elapsed >= 86_400n ? cap : plan.bucketPerShareE18 + (cap * elapsed) / 86_400n;
+      const dollars = (perShare: bigint) => Number(formatUnits(perShare * supply, 36));
+      const left = bucket > cap ? cap : bucket;
+      console.log(
+        `  turnover          $${dollars(left).toFixed(2)} can trade now` +
+          (left < cap ? `, $${(dollars(cap) / 24).toFixed(2)} more with every hour up to $${dollars(cap).toFixed(2)}` : "") +
+          " (5% of the index at once, refilling over 24 hours; a tranche outside the stocks' session can count double)",
+      );
+    }
+
+    // A tranche starts only between tokens that have a price recorded 30 to 90 minutes before; any sample of the ring will do.
+    const inWindow = (row: Holding) => row.sampledAt.filter((at) => now - at >= 1_800 && now - at <= 5_400);
+    const ready = (row: Holding) => inWindow(row).length > 0;
+    const sampled = new Map<string, string[]>();
+    for (const row of open) {
+      const fresh = row.sampledAt.filter((at) => now - at < 1_800);
+      const state = ready(row)
+        ? `ready until ${clock(Math.max(...inWindow(row)) + 5_400)}`
+        : fresh.length > 0
+          ? `ready from ${clock(Math.min(...fresh) + 1_800)}`
+          : "not recorded";
+      sampled.set(state, [...(sampled.get(state) ?? []), row.symbol]);
+    }
+    if (sampled.size > 0) console.log(`  prices recorded   ${[...sampled].map(([state, symbols]) => `${symbols.join(", ")}: ${state}`).join("; ")}`);
+
+    const tranche = await readTranche(client, vault);
+    const running = tranche !== undefined && tranche.ended === 0;
+    if (running) {
+      const names = await pairLabels(client, tranche.sellToken, tranche.buyToken);
+      const over = now >= Number(tranche.endAt);
+      console.log(
+        `  tranche           #${tranche.id} sells ${names.sell.symbol} for ${names.buy.symbol} (${REF_TIERS[tranche.tier] ?? tranche.tier}), ` +
+          `${clock(tranche.startAt)} to ${clock(tranche.endAt)}${over ? ": over" : `, ${minutes(Number(tranche.endAt) - now)} left`}`,
+      );
+      console.log(
+        `                    ${formatUnits(tranche.remainingSell, names.sell.decimals)} ${names.sell.symbol} left of $${Number(formatUnits(tranche.valueUsdE18, 18)).toFixed(2)}; ` +
+          `the ask starts ${tranche.premiumBps} bps over its reference, meets it at ${clock(curveReaches(tranche, 0)!)}, ` +
+          `stands ${tranche.kneeBps} under at ${clock(curveReaches(tranche, tranche.kneeBps)!)} and ${tranche.floorBps} under from ${clock(curveReaches(tranche, tranche.floorBps)!)}`,
+      );
+      if (!over) {
+        const covers = curveReaches(tranche, tranche.feePartBps);
+        console.log(
+          `                    now ${signed(curveBps(tranche, now))} bps; the venues between the two cost about ${tranche.feePartBps} bps, ` +
+            `which the ask covers ${covers === undefined ? "at no point" : covers <= now ? "already" : `from ${clock(covers)}`}`,
+        );
+      }
+    } else {
+      console.log(`  tranche           none running${tranche ? ` (the last, #${tranche.id}, ended ${TRANCHE_ENDS[tranche.ended] ?? tranche.ended})` : ""}`);
+    }
+
+    // What comes next, in the order the steps are taken.
+    let next: string;
+    if (plan.status === 3) next = "the plan is frozen: Bankr's guardians froze it, or a trigger of its own did; only Bankr's admin resumes it";
+    else if (plan.status === 1) {
+      next = due ? `activate it:  bnkr-index plan activate ${vault}` : `nothing until ${date(Number(plan.startAt))}; then  bnkr-index plan activate ${vault}`;
+      if (open.some((row) => !ready(row))) next += `\n                    and record the prices a tranche will need half an hour ahead:  bnkr-index plan poke ${vault}`;
+    } else if (running && now < Number(tranche.endAt)) next = `fill it:  bnkr-index plan fill ${vault}`;
+    else {
+      const [sell, buy, value, tier, refusal] = await client.readContract({ ...REBALANCER, functionName: "previewStart", args: [vault] });
+      if (/^0x0{8}$/.test(refusal)) {
+        const names = await pairLabels(client, sell, buy);
+        next = `start the next tranche, ${names.sell.symbol} for ${names.buy.symbol}, $${Number(formatUnits(value, 18)).toFixed(2)} (${REF_TIERS[tier] ?? tier}):  bnkr-index plan start ${vault}`;
+      } else if (open.length === 0) next = `end the plan:  bnkr-index plan end ${vault}`;
+      else {
+        // Recorded, but not half an hour ago yet: that is a wait, not something to do again.
+        const waiting = open.filter((row) => !ready(row)).map((row) => row.sampledAt.filter((at) => now - at < 1_800));
+        if (waiting.length > 0 && waiting.every((fresh) => fresh.length > 0)) {
+          next = `wait: a tranche can start from ${clock(Math.max(...waiting.map((fresh) => Math.min(...fresh))) + 1_800)}, half an hour after its tokens' prices were recorded;  then  bnkr-index plan start ${vault}`;
+        } else {
+          next = `no tranche can start now: ${auctionRefusal(refusal)}`;
+          if (waiting.length > 0) next += `\n                    record prices:  bnkr-index plan poke ${vault}`;
+        }
+      }
+    }
+    console.log(`  next              ${next}`);
+  });
+
+planCommand
+  .command("poke <vault>")
+  .description("record the prices of everything the plan holds and wants. A tranche starts only between tokens recorded 30 to 90 minutes before; a token is recorded at most once in 15 minutes")
+  .option("--token <address...>", "these tokens only (default: every component and every target)")
+  .action(async (vaultArg: string, opts: { token?: string[] }) => {
+    const client = publicClient();
+    const vault = getAddress(vaultArg);
+    const tokens = opts.token ? opts.token.map((t) => getAddress(t)) : (await planBook(client, vault)).rows.map((row) => row.token);
+    const hash = await send(BASE_MAINNET.rebalancer, encodeFunctionData({ abi: auctionAbi, functionName: "pokeReferences", args: [tokens] }), `prices recorded for ${tokens.length} token(s)`, PLAN_HEADROOM);
+    const receipt = await client.getTransactionReceipt({ hash });
+    const block = await client.getBlock({ blockNumber: receipt.blockNumber });
+    // The call never fails for a token: it passes over one it recorded lately, or has no price for.
+    const skipped: string[] = [];
+    for (const token of tokens) {
+      const samples = await client.readContract({ ...REBALANCER, functionName: "referenceSamples", args: [token], blockNumber: receipt.blockNumber });
+      if (samples[3][0] !== block.timestamp) skipped.push((await tokenLabel(client, token)).symbol);
+    }
+    if (skipped.length > 0) console.log(`  not recorded now (recorded within the last 15 minutes, or without a price at this moment): ${skipped.join(", ")}`);
+    console.log(`  a tranche between these tokens can start from ${clock(block.timestamp + 1_800n)} until ${clock(block.timestamp + 5_400n)}; record again to keep that open`);
+  });
+
+planCommand
+  .command("activate <vault>")
+  .description("activate a plan whose notice has run out. Anyone can; from then on it trades, at most 5% of the index at once and as much again over each 24 hours")
+  .action(async (vaultArg: string) => {
+    const vault = getAddress(vaultArg);
+    const hash = await send(BASE_MAINNET.rebalancer, encodeFunctionData({ abi: auctionAbi, functionName: "activatePlan", args: [vault] }), "plan activated", PLAN_HEADROOM);
+    const receipt = await publicClient().getTransactionReceipt({ hash });
+    for (const log of parseEventLogs({ abi: auctionAbi, logs: receipt.logs, eventName: "PlanActivated" })) {
+      console.log(`  plan #${log.args.planId}: the index stood at $${Number(formatUnits(log.args.navPerShareE18, 18)).toFixed(4)} a share; the plan may sell ${log.args.soldCapBps / 100}% of it in all`);
+    }
+  });
+
+planCommand
+  .command("start <vault>")
+  .description("start the plan's next tranche: the rebalancer picks the pair and the size, and its ask falls from then on. Closes a tranche that is over first")
+  .action(async (vaultArg: string) => {
+    deciding();
+    const client = publicClient();
+    const vault = getAddress(vaultArg);
+    // A start that meets one of Bankr's triggers does not fail: it freezes the plan, or stops it for good, and
+    // says so in what it returns. Only Bankr's admin resumes a frozen plan, so such a start is not sent.
+    const { result } = await client.simulateContract({ ...REBALANCER, functionName: "startTranche", args: [vault], account: wallet().account.address });
+    if (result[3]) {
+      throw new Error(
+        "not sent: a start at this moment would freeze the plan or stop it, instead of starting a tranche (an asset whose status is not clean, a signer or a listing that changed, or the plan's loss budget spent). Look again later: bnkr-index plan show",
+      );
+    }
+    const hash = await send(BASE_MAINNET.rebalancer, encodeFunctionData({ abi: auctionAbi, functionName: "startTranche", args: [vault] }), "tranche started", PLAN_HEADROOM);
+    const receipt = await client.getTransactionReceipt({ hash });
+    const logs = parseEventLogs({ abi: auctionAbi, logs: receipt.logs });
+    let started = false;
+    for (const log of logs) {
+      if (log.eventName === "TrancheClosed") console.log(`  tranche #${log.args.trancheId} closed ${TRANCHE_ENDS[log.args.reason] ?? log.args.reason}, ${log.args.filledBps / 100}% filled`);
+      if (log.eventName === "StartSkipped") {
+        const names = await pairLabels(client, log.args.sellToken, log.args.buyToken);
+        console.log(`  passed over ${names.sell.symbol} for ${names.buy.symbol}: ${auctionRefusal(log.args.reason)}`);
+      }
+      if (log.eventName === "PlanFrozen") console.log(`  the plan froze instead (reason ${log.args.reason}, asset ${log.args.asset}): only Bankr's admin resumes it`);
+      if (log.eventName === "PlanEnded") console.log(`  the plan ended ${PLAN_STATUSES[log.args.status] ?? log.args.status}: its loss budget is spent`);
+      if (log.eventName === "TrancheStarted") {
+        started = true;
+        const a = log.args;
+        const names = await pairLabels(client, a.sellToken, a.buyToken);
+        console.log(
+          `  tranche #${a.trancheId}: ${formatUnits(a.sellAmount, names.sell.decimals)} ${names.sell.symbol} ($${Number(formatUnits(a.valueUsdE18, 18)).toFixed(2)}) for ${names.buy.symbol}, ` +
+            `${REF_TIERS[a.tier] ?? a.tier}, until ${clock(a.endAt)}`,
+        );
+        const covers = curveReaches(a, a.feePartBps);
+        console.log(
+          `  its ask starts ${a.premiumBps} bps over the reference and falls to ${a.floorBps} under; the venues between the two cost about ${a.feePartBps} bps, ` +
+            `which it covers ${covers === undefined ? "at no point" : `from about ${clock(covers)}`}:  bnkr-index plan fill ${vault}`,
+        );
+      }
+    }
+    if (!started) {
+      console.log("  no tranche started");
+      failed();
+    } else process.exitCode = 0;
+  });
+
+planCommand
+  .command("fill <vault>")
+  .description(
+    "fill the running tranche through the flash filler: it takes the token the index sells, swaps it on Bankr's own venues for the one it buys, and pays the index. No capital is needed; a fill the venues do not pay for is refused before it is sent",
+  )
+  .option("--filler <address>", "the flash filler to fill through, if not the one deployed on Base", BASE_MAINNET.filler)
+  .option("--amount <tokens>", "how much of the sell token to take, in whole tokens (default: all that is left)")
+  .option("--index-share <percent>", "share of what the venues yield above the ask that goes to the index; the rest goes to --to", "0")
+  .option("--min-kept <tokens>", "least the caller's share may come to, in whole tokens of the buy token", "0")
+  .option("--to <address>", "who receives the caller's share (default: the sender)")
+  .option("--dry", "work out what the fill would do now, and send nothing")
+  .action(async (vaultArg: string, opts: { filler: string; amount?: string; indexShare: string; minKept: string; to?: string; dry?: boolean }) => {
+    deciding();
+    const client = publicClient();
+    const vault = getAddress(vaultArg);
+    const filler = getAddress(opts.filler);
+    // A filler bound to another rebalancer would be refused by the vault only after the transaction is sent.
+    const bound = await client.readContract({ address: filler, abi: fillerAbi, functionName: "REBALANCER" }).catch(() => undefined);
+    if (!bound || getAddress(bound) !== getAddress(BASE_MAINNET.rebalancer)) throw new Error(`${filler} is not a flash filler of Bankr's rebalancer`);
+
+    const [tranche, now] = await Promise.all([readTranche(client, vault), chainNow(client)]);
+    if (!tranche || tranche.ended !== 0) throw new Error(`no tranche is running: start one (bnkr-index plan start ${vault})`);
+    if (now >= Number(tranche.endAt)) throw new Error(`tranche #${tranche.id} is over: start the next one (bnkr-index plan start ${vault})`);
+    const names = await pairLabels(client, tranche.sellToken, tranche.buyToken);
+    const amount = opts.amount === undefined ? tranche.remainingSell : amountOf(opts.amount, names.sell.decimals, "--amount");
+    const share = Number(shareOf(opts.indexShare, "--index-share") / 10n ** 14n);
+    const minKept = amountOf(opts.minKept, names.buy.decimals, "--min-kept");
+    const sender = opts.dry && !process.env.PRIVATE_KEY?.trim() ? undefined : wallet().account.address;
+    const to = opts.to ? getAddress(opts.to) : sender;
+    if (!to) throw new Error("say who would receive the caller's share: --to <address>, or set PRIVATE_KEY");
+
+    const usd = (units: bigint) => `$${Number(formatUnits(units * tranche.refBuyUsdE18, 18 + names.buy.decimals)).toFixed(4)}`;
+    const at = curveBps(tranche, now);
+    console.log(
+      `tranche #${tranche.id}: ${formatUnits(tranche.remainingSell, names.sell.decimals)} ${names.sell.symbol} left for ${names.buy.symbol}; ` +
+        `the ask stands ${signed(at)} bps against its reference, ${minutes(Number(tranche.endAt) - now)} left`,
+    );
+
+    const args = [vault, tranche.id, amount, share, minKept, to] as const;
+    try {
+      const { result } = await client.simulateContract({ address: filler, abi: fillerAbi, functionName: "fill", args, account: sender ?? to });
+      const [sold, paid, kept] = result;
+      // Only Bankr's admin resumes a frozen plan: such a fill is not sent.
+      if (sold === 0n) throw new Error("not sent: a fill at this moment would freeze the plan instead of selling (a trigger of Bankr's own stands against one of the two tokens). Look again later: bnkr-index plan show");
+      else {
+        console.log(
+          `a fill now takes ${formatUnits(sold, names.sell.decimals)} ${names.sell.symbol}, pays the index ${formatUnits(paid, names.buy.decimals)} ${names.buy.symbol} (${usd(paid)}) ` +
+            `and leaves ${formatUnits(kept, names.buy.decimals)} ${names.buy.symbol} (${usd(kept)}) to ${to}`,
+        );
+      }
+    } catch (error) {
+      const data = /RouteShort\((\d+), (\d+)\)/.exec(explainRevert(error) ?? "");
+      if (!data) throw error;
+      // How far the ask has to fall yet for the venues to pay it, and when the curve gets there.
+      const [routed, asked] = [BigInt(data[1]!), BigInt(data[2]!)];
+      const short = Number(((asked - routed) * 1_000_000n) / asked) / 100;
+      const when = curveReaches(tranche, short - at);
+      throw new Error(
+        `not yet: the venues give ${formatUnits(routed, names.buy.decimals)} ${names.buy.symbol} for it and the auction asks ${formatUnits(asked, names.buy.decimals)}, ${short.toFixed(0)} bps more. ` +
+          (when === undefined ? "Its ask does not fall that far in this tranche" : `Its ask falls that far by about ${clock(when + 5)}`),
+      );
+    }
+    if (opts.dry) {
+      process.exitCode = 0;
+      return;
+    }
+
+    const hash = await send(filler, encodeFunctionData({ abi: fillerAbi, functionName: "fill", args }), `tranche #${tranche.id} filled`, PLAN_HEADROOM);
+    const receipt = await client.getTransactionReceipt({ hash });
+    for (const log of parseEventLogs({ abi: fillerAbi, logs: receipt.logs, eventName: "Filled" })) {
+      const a = log.args;
+      console.log(
+        `  sold ${formatUnits(a.sold, names.sell.decimals)} ${names.sell.symbol}; the auction asked ${formatUnits(a.asked, names.buy.decimals)} ${names.buy.symbol}, ` +
+          `the index received ${formatUnits(a.paid, names.buy.decimals)} (${usd(a.paid)}), ${a.to} ${formatUnits(a.kept, names.buy.decimals)} (${usd(a.kept)})`,
+      );
+    }
+    const closed = parseEventLogs({ abi: auctionAbi, logs: receipt.logs, eventName: "TrancheClosed" })[0];
+    if (closed) console.log(`  tranche #${closed.args.trancheId} is ${TRANCHE_ENDS[closed.args.reason] ?? closed.args.reason}: see what is next with  bnkr-index plan show ${vault}`);
+    else if (parseEventLogs({ abi: fillerAbi, logs: receipt.logs, eventName: "Filled" }).length === 0) {
+      console.log("  nothing was sold: the fill froze the plan instead");
+      failed();
+    }
+  });
+
+planCommand
+  .command("close <vault>")
+  .description("close a tranche that is over or filled, so the next can start (starting one does this too)")
+  .action(async (vaultArg: string) => {
+    const vault = getAddress(vaultArg);
+    const hash = await send(BASE_MAINNET.rebalancer, encodeFunctionData({ abi: auctionAbi, functionName: "closeTranche", args: [vault] }), "tranche closed", PLAN_HEADROOM);
+    const receipt = await publicClient().getTransactionReceipt({ hash });
+    for (const log of parseEventLogs({ abi: auctionAbi, logs: receipt.logs, eventName: "TrancheClosed" })) {
+      const a = log.args;
+      console.log(`  tranche #${a.trancheId} ${TRANCHE_ENDS[a.reason] ?? a.reason}, ${a.filledBps / 100}% filled${a.misses > 0 ? `; its pair waits until ${clock(a.nextStartAt)} and starts smaller` : ""}`);
+    }
+  });
+
+planCommand
+  .command("end <vault>")
+  .description("end a plan that is done, or one that has lapsed. Done: every target within its tolerance and every exit sold; only then does the index take the plan's targets")
+  .action(async (vaultArg: string) => {
+    const vault = getAddress(vaultArg);
+    const hash = await send(BASE_MAINNET.rebalancer, encodeFunctionData({ abi: auctionAbi, functionName: "endPlan", args: [vault] }), "plan ended", PLAN_HEADROOM);
+    const receipt = await publicClient().getTransactionReceipt({ hash });
+    for (const log of parseEventLogs({ abi: auctionAbi, logs: receipt.logs, eventName: "PlanEnded" })) {
+      const status = PLAN_STATUSES[log.args.status] ?? String(log.args.status);
+      console.log(
+        `  plan #${log.args.planId} ${status}: ` +
+          (log.args.status === 4 ? "the index now holds, and buys by, the plan's targets" : "the index keeps the targets it had before the plan"),
+      );
+    }
   });
 
 /*//////////////////////////////////////////////////////////////
